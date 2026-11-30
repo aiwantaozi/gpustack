@@ -6,7 +6,7 @@ import logging
 import asyncio
 from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
 from sqlalchemy import or_
-from sqlmodel import select
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -48,6 +48,7 @@ from gpustack.schemas.models import ModelInstance
 from gpustack.utils.model_instance_workers import (
     get_model_instance_worker_match,
 )
+from gpustack.schemas.post_training import PostTrainingJob
 from gpustack.schemas.workers import (
     WorkerCreate,
     WorkerListParams,
@@ -1004,13 +1005,30 @@ async def update_worker(
     id: int,
     worker_in: WorkerUpdate,
 ):
-    worker = await Worker.one_by_id(session, id)
+    worker = await Worker.one_by_id(
+        session, id, for_update=worker_in.labels is not None
+    )
     if worker is not None and worker.deleted_at is not None:
         worker = None
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     assert_org_owned_writable(ctx, worker, resource_label="worker")
 
     patch = worker_in.model_dump(exclude_unset=True)
+    if (
+        worker_in.labels is not None
+        and (worker.labels or {}).get("post-training") == "enabled"
+        and worker_in.labels.get("post-training") != "enabled"
+    ):
+        active = await session.exec(
+            select(PostTrainingJob.id)
+            .where(
+                PostTrainingJob.worker_id == id,
+                col(PostTrainingJob.state).in_(("claimed", "running", "cancelling")),
+            )
+            .limit(1)
+        )
+        if active.first() is not None:
+            raise ConflictException(message="Wait for the active training attempt to exit")
     if worker_in.maintenance is not None:
         worker.maintenance = worker_in.maintenance
         worker.compute_state()

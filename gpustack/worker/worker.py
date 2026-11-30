@@ -48,6 +48,7 @@ from gpustack.utils.process import add_signal_handlers_in_loop
 from gpustack.utils.system_check import check_glibc_version
 from gpustack.utils.task import run_periodically_in_thread
 from gpustack.worker.benchmark_manager import BenchmarkManager
+from gpustack.worker.post_training_manager import PostTrainingManager
 from gpustack.worker.cache_provider_manager import CacheProviderManager
 from gpustack.worker.cache_service_manager import CacheServiceManager
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
@@ -79,6 +80,7 @@ class Worker:
     _worker_manager: WorkerManager
     _serve_manager: ServeManager
     _benchmark_manager: BenchmarkManager
+    _post_training_manager: PostTrainingManager
     _cache_service_manager: CacheServiceManager
     _workload_cleaner: WorkloadCleaner
     _config: Config
@@ -162,6 +164,10 @@ class Worker:
             worker_id_getter=self.worker_id,
             clientset_getter=self.clientset,
             cfg=self._config,
+        )
+
+        self._post_training_manager = PostTrainingManager(
+            self.worker_id, self.clientset, cfg
         )
 
         self._cache_provider_manager = CacheProviderManager(self.clientset)
@@ -321,6 +327,7 @@ class Worker:
             self._workload_cleaner.cleanup_orphan_workloads, 120, 15
         )
         run_periodically_in_thread(self._benchmark_manager.sync_benchmark_state, 3, 15)
+        run_periodically_in_thread(self._post_training_manager.sync, 3, 5)
         run_periodically_in_thread(
             self._cache_service_manager.sync_cache_service_instances_state, 3, 3
         )

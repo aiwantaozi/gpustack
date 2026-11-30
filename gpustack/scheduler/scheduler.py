@@ -85,6 +85,7 @@ from gpustack.schemas.models import (
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.principals import _platform_principal_id
+from gpustack.utils.post_training import is_training_worker
 from gpustack.utils.unit import byte_to_gib
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
@@ -669,6 +670,7 @@ def _worker_admitted(worker, model, requires_managed, *, require_ready=True):
     return (
         worker is not None
         and worker.deleted_at is None
+        and not is_training_worker(worker)
         and (not require_ready or worker.state == WorkerStateEnum.READY)
         and worker.cluster_id == model.cluster_id
         and (not requires_managed or worker_supports_model_instance_workloads(worker))
@@ -1242,6 +1244,7 @@ async def find_candidate(
 
     managed_sglang = managed_sglang and role is None and sglang_smg_mode(model)
 
+    workers = [worker for worker in workers if not is_training_worker(worker)]
     # Filter workers.
     filters = [
         ClusterFilter(model),

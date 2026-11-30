@@ -11,6 +11,7 @@ from gpustack.client.generated_clientset import ClientSet
 from gpustack.utils import network
 from gpustack.utils.datetimex import parse_iso8601_to_utc
 from gpustack.schemas.benchmark import BenchmarkStateEnum
+from gpustack.utils.post_training import is_training_workload
 from gpustack.utils.runtime import is_benchmark_workload, is_cache_service_workload
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 
@@ -114,6 +115,7 @@ class WorkloadCleaner:
 
     def cleanup_orphan_workloads(self):
         workloads = list_workloads()
+        workloads = [w for w in workloads if not is_training_workload(w)]
         if not workloads:
             return
 

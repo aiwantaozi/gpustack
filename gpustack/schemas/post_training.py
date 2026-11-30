@@ -1,0 +1,211 @@
+from datetime import datetime
+from pathlib import PurePosixPath
+from typing import Annotated, Literal, Optional
+
+from pydantic import BaseModel, Field as InputField, FiniteFloat, field_validator
+from sqlalchemy import Column, Double, JSON, String, Text, UniqueConstraint
+from sqlmodel import Field, SQLModel
+
+from gpustack.mixins import BaseModelMixin
+
+RecipeName = Literal["sft-lora", "grpo", "opd", "dpo"]
+ReportState = Literal["running", "succeeded", "failed", "cancelled"]
+
+
+class TrainingMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str = InputField(min_length=1, max_length=16384)
+
+    @field_validator("content")
+    @classmethod
+    def nonblank_content(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Message content must not be blank")
+        return value
+
+
+class TrainingRecord(BaseModel):
+    messages: list[TrainingMessage] = InputField(min_length=1, max_length=64)
+    answer: Optional[str] = InputField(None, max_length=16384)
+    chosen: Optional[str] = InputField(None, max_length=16384)
+    rejected: Optional[str] = InputField(None, max_length=16384)
+
+    @field_validator("messages")
+    @classmethod
+    def has_user_turn(cls, value: list[TrainingMessage]) -> list[TrainingMessage]:
+        if not any(message.role == "user" for message in value):
+            raise ValueError("A record must include a user message")
+        return value
+
+
+class PostTrainingDatasetCreate(BaseModel):
+    name: str = InputField(min_length=1, max_length=120)
+    rows: list[TrainingRecord] = InputField(min_length=1, max_length=1000)
+    validation_rows: list[TrainingRecord] = InputField(
+        default_factory=list, max_length=1000
+    )
+    evaluation_rows: list[TrainingRecord] = InputField(
+        default_factory=list, max_length=1000
+    )
+
+
+class PostTrainingDataset(SQLModel, BaseModelMixin, table=True):
+    __tablename__ = "post_training_datasets"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    owner_principal_id: Optional[int] = Field(
+        default=None, foreign_key="principals.id", ondelete="SET NULL"
+    )
+    name: str = Field(max_length=120)
+    row_count: int
+    validation_row_count: int
+    evaluation_row_count: int
+    rows: list[dict] = Field(sa_column=Column(JSON, nullable=False))
+    validation_rows: list[dict] = Field(sa_column=Column(JSON, nullable=False))
+    evaluation_rows: list[dict] = Field(sa_column=Column(JSON, nullable=False))
+
+
+class PostTrainingDatasetPublic(BaseModel):
+    id: int
+    name: str
+    row_count: int
+    validation_row_count: int
+    evaluation_row_count: int
+    created_at: datetime
+
+
+class PostTrainingDatasetInput(BaseModel):
+    id: int
+    rows: list[TrainingRecord]
+    validation_rows: list[TrainingRecord]
+    evaluation_rows: list[TrainingRecord]
+
+
+class PostTrainingRecipe(BaseModel):
+    id: RecipeName
+    name: str
+    model_id: str
+
+
+class PostTrainingJobCreate(BaseModel):
+    name: str = InputField(min_length=1, max_length=120)
+    dataset_id: int = InputField(gt=0)
+    recipe: RecipeName
+    model_id: Optional[str] = InputField(None, min_length=1, max_length=512)
+    cluster_id: Optional[int] = InputField(None, gt=0)
+    max_steps: int = InputField(default=5, ge=1, le=200)
+
+
+class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
+    __tablename__ = "post_training_jobs"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    owner_principal_id: Optional[int] = Field(
+        default=None, foreign_key="principals.id", ondelete="SET NULL", index=True
+    )
+    cluster_id: Optional[int] = Field(
+        default=None, foreign_key="clusters.id", ondelete="SET NULL", index=True
+    )
+    dataset_id: int = Field(foreign_key="post_training_datasets.id")
+    worker_id: Optional[int] = Field(
+        default=None, foreign_key="workers.id", ondelete="SET NULL", index=True
+    )
+    name: str = Field(max_length=120)
+    recipe: str = Field(max_length=32)
+    model_id: str = Field(max_length=512)
+    teacher_model_id: Optional[str] = Field(default=None, max_length=512)
+    max_steps: int
+    state: str = Field(default="queued", max_length=16, index=True)
+    attempt: int = 0
+    error: Optional[str] = Field(default=None, sa_column=Column(Text))
+    artifact: Optional[str] = Field(default=None, max_length=256)
+    checkpoint: Optional[str] = Field(default=None, max_length=256)
+
+
+class TrainingMetricInput(BaseModel):
+    seq: Optional[int] = InputField(None, ge=1)
+    step: int = InputField(ge=0)
+    name: str = InputField(min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9/_\-.]+$")
+    value: FiniteFloat
+
+
+class TrainingMetricPublic(BaseModel):
+    attempt: int
+    seq: int
+    step: int
+    name: str
+    value: float
+
+
+class PostTrainingMetric(SQLModel, table=True):
+    __tablename__ = "post_training_metrics"
+    __table_args__ = (
+        UniqueConstraint(
+            "job_id", "attempt", "seq", name="uq_post_training_metric_seq"
+        ),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    job_id: int = Field(
+        foreign_key="post_training_jobs.id", ondelete="CASCADE", index=True
+    )
+    attempt: int
+    seq: int
+    step: int
+    name: str = Field(sa_column=Column(String(96), nullable=False))
+    value: float = Field(sa_column=Column(Double, nullable=False))
+
+
+class PostTrainingJobPublic(BaseModel):
+    id: int
+    name: str
+    dataset_id: int
+    cluster_id: Optional[int]
+    recipe: RecipeName
+    model_id: str
+    teacher_model_id: Optional[str]
+    max_steps: int
+    state: str
+    attempt: int
+    worker_id: Optional[int]
+    error: Optional[str]
+    artifact: Optional[str]
+    checkpoint: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+
+
+class PostTrainingClaim(PostTrainingJobPublic):
+    dataset: PostTrainingDatasetInput
+
+
+class PostTrainingClaimRequest(BaseModel):
+    worker_id: int = InputField(gt=0)
+
+
+RelativeOutput = Annotated[
+    str, InputField(min_length=1, max_length=256, pattern=r"^[a-zA-Z0-9/_\-.]+$")
+]
+
+
+class PostTrainingWorkerReport(PostTrainingClaimRequest):
+    job_id: int = InputField(gt=0)
+    attempt: int = InputField(gt=0)
+    state: ReportState
+    metrics: list[TrainingMetricInput] = InputField(
+        default_factory=list, max_length=10000
+    )
+    artifact: Optional[RelativeOutput] = None
+    checkpoint: Optional[RelativeOutput] = None
+    error: Optional[str] = InputField(None, max_length=2000)
+
+    @field_validator("artifact", "checkpoint")
+    @classmethod
+    def in_output_directory(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            path = PurePosixPath(value)
+            if path.is_absolute() or ".." in path.parts or not path.parts:
+                raise ValueError("An output path must be relative to the job directory")
+            if path.as_posix() != value:
+                raise ValueError("An output path must be normalized")
+        return value

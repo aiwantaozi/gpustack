@@ -101,6 +101,11 @@ from gpustack.schemas.resource_events import (  # noqa: F401  table registration
     ResourceEventArchive,
 )
 from gpustack.schemas.common import PaginatedList
+from gpustack.schemas.post_training import (  # noqa: F401 table registration
+    PostTrainingDataset,
+    PostTrainingJob,
+    PostTrainingMetric,
+)
 from gpustack.schemas.benchmark_monitoring_payload import (  # noqa: F401 table registration
     BenchmarkMonitoringPayload,
 )

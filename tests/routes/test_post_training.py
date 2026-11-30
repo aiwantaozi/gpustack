@@ -1,0 +1,265 @@
+from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from zipfile import ZipFile
+
+import pytest
+from pydantic import ValidationError
+
+from gpustack.api.exceptions import (
+    ConflictException,
+    ForbiddenException,
+    InvalidException,
+)
+from gpustack.routes import post_training
+from gpustack.schemas.post_training import (
+    PostTrainingClaimRequest,
+    PostTrainingDataset,
+    PostTrainingDatasetCreate,
+    PostTrainingJob,
+    PostTrainingWorkerReport,
+)
+from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.workers import WorkerStateEnum
+
+_ROWS = [{"messages": [{"role": "user", "content": "1 + 1?"}]}]
+
+
+def _job(**updates):
+    fields = dict(
+        id=8,
+        cluster_id=2,
+        dataset_id=3,
+        name="Smoke",
+        recipe="sft-lora",
+        model_id="owner/model",
+        max_steps=2,
+        state="claimed",
+        attempt=1,
+        worker_id=9,
+    )
+    return PostTrainingJob(**(fields | updates))
+
+
+def _report(**updates):
+    fields = dict(worker_id=9, job_id=8, attempt=1, state="running")
+    return PostTrainingWorkerReport.model_validate(fields | updates)
+
+
+def test_schema_validates_prompt_and_artifact_path():
+    with pytest.raises(ValidationError, match="must include a user message"):
+        PostTrainingDatasetCreate(
+            name="Example",
+            rows=[{"messages": [{"role": "assistant", "content": "Result"}]}],
+        )
+    with pytest.raises(ValidationError, match="relative to the job directory"):
+        _report(checkpoint="../previous/adapter")
+
+
+def test_recipe_specific_validation():
+    post_training._validate_job_dataset("opd", _ROWS, [])
+    with pytest.raises(InvalidException) as error:
+        post_training._validate_job_dataset("sft-lora", _ROWS, [])
+    assert 'end with an assistant' in error.value.message
+    with pytest.raises(InvalidException) as error:
+        post_training._validate_job_dataset("grpo", _ROWS, [])
+    assert 'reference answer' in error.value.message
+    post_training._validate_job_dataset("grpo", [_ROWS[0] | {"answer": "2"}], [])
+
+
+@pytest.mark.asyncio
+async def test_a_worker_cannot_claim_for_another_worker():
+    session = SimpleNamespace(
+        exec=AsyncMock(
+            return_value=SimpleNamespace(
+                first=lambda: SimpleNamespace(id=9, system_principal_id=77)
+            )
+        )
+    )
+    caller = SimpleNamespace(id=99, kind=PrincipalType.SYSTEM)
+    with pytest.raises(ForbiddenException) as error:
+        await post_training._worker(session, caller, 9)
+
+    assert 'Worker identity' in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_claim_freezes_assignment_and_returns_dataset(monkeypatch):
+    worker = SimpleNamespace(
+        id=9,
+        name="trainer",
+        state=WorkerStateEnum.READY,
+        unreachable=False,
+        labels={"post-training": "enabled"},
+        cluster_id=2,
+    )
+    job = _job(state="queued", worker_id=None, attempt=0)
+    dataset = PostTrainingDataset(
+        id=3,
+        name="Fixture",
+        rows=_ROWS,
+        validation_rows=[],
+        evaluation_rows=[],
+        row_count=1,
+        validation_row_count=0,
+        evaluation_row_count=0,
+    )
+    monkeypatch.setattr(post_training, "_worker", AsyncMock(return_value=worker))
+    monkeypatch.setattr(
+        post_training, "_busy_with_inference", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(post_training, "_saved", AsyncMock())
+    session = SimpleNamespace(
+        exec=AsyncMock(
+            side_effect=[
+                SimpleNamespace(first=lambda: None),
+                SimpleNamespace(first=lambda: job),
+            ]
+        ),
+        get=AsyncMock(return_value=dataset),
+    )
+    payload = await post_training.claim_training_job(
+        PostTrainingClaimRequest(worker_id=9), session, Mock()
+    )
+    assert payload["state"] == "claimed" and payload["attempt"] == 1
+    assert payload["worker_id"] == 9
+    assert payload["dataset"].rows[0].messages[0].content == "1 + 1?"
+
+
+@pytest.mark.asyncio
+async def test_inference_ownership_blocks_training_admission(monkeypatch):
+    worker = SimpleNamespace(
+        id=9,
+        name="trainer",
+        state=WorkerStateEnum.READY,
+        unreachable=False,
+        labels={"post-training": "enabled"},
+        cluster_id=2,
+    )
+    monkeypatch.setattr(post_training, "_worker", AsyncMock(return_value=worker))
+    monkeypatch.setattr(
+        post_training, "_busy_with_inference", AsyncMock(return_value=True)
+    )
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=SimpleNamespace(first=lambda: None))
+    )
+    result = await post_training.claim_training_job(
+        PostTrainingClaimRequest(worker_id=9), session, Mock()
+    )
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_resumes_on_worker_with_committed_checkpoint(monkeypatch):
+    job = _job(state="running")
+    monkeypatch.setattr(post_training, "_visible_job", AsyncMock(return_value=job))
+    monkeypatch.setattr(post_training, "_job", AsyncMock(return_value=job))
+    monkeypatch.setattr(
+        post_training,
+        "_worker",
+        AsyncMock(return_value=SimpleNamespace(id=9, cluster_id=2)),
+    )
+    monkeypatch.setattr(
+        post_training, "_saved", AsyncMock(side_effect=lambda session, obj: obj)
+    )
+    session, actor = Mock(), Mock()
+    pending = await post_training.cancel_training_job(8, session, actor)
+    assert pending.state == "cancelling" and pending.worker_id == 9
+    with pytest.raises(ConflictException) as error:
+        await post_training.resume_training_job(8, session, actor)
+    assert 'committed checkpoint' in error.value.message
+    finished = await post_training.report_training_job(
+        _report(state="cancelled", checkpoint="checkpoint-1"), session, actor
+    )
+    assert finished.state == "cancelled"
+    resumed = await post_training.resume_training_job(8, session, actor)
+    assert resumed.state == "queued" and resumed.worker_id == 9
+    assert resumed.checkpoint == "checkpoint-1"
+    with pytest.raises(ConflictException) as error:
+        await post_training.report_training_job(_report(), session, actor)
+
+    assert 'no longer active' in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_repeated_metrics_are_idempotent_and_distinct_events_survive():
+    already_written = SimpleNamespace(seq=1, step=2, name="eval/loss", value=0.27)
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [already_written])),
+        add=Mock(),
+    )
+    report = _report(
+        metrics=[
+            {"seq": 1, "step": 2, "name": "eval/loss", "value": 0.27},
+            {"seq": 2, "step": 2, "name": "eval/loss", "value": 0.22},
+        ]
+    )
+    await post_training._append_metrics(session, _job(), report)
+    stored = [call.args[0] for call in session.add.call_args_list]
+    assert [(row.seq, row.step, row.value) for row in stored] == [(2, 2, 0.22)]
+    report.metrics[0].value = 0.11
+    with pytest.raises(ConflictException) as error:
+        await post_training._append_metrics(session, _job(), report)
+
+    assert 'cannot be overwritten' in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_artifact_upload_limits_and_verified_retry(monkeypatch, tmp_path):
+    content = BytesIO()
+    with ZipFile(content, "w") as archive:
+        archive.writestr("adapter_config.json", "{}")
+    data = content.getvalue()
+
+    async def stream():
+        yield data
+
+    request = SimpleNamespace(stream=stream)
+    temporary = tmp_path / "incoming"
+    final = tmp_path / "result.zip"
+    monkeypatch.setattr(post_training, "_ARTIFACT_BYTES", len(data) - 1)
+    with pytest.raises(InvalidException) as error:
+        await post_training._write_upload(request, temporary)
+    assert 'exceeds' in error.value.message
+    monkeypatch.setattr(post_training, "_ARTIFACT_BYTES", len(data))
+    await post_training._write_upload(request, temporary)
+    assert post_training._promote_archive(temporary, final) == len(data)
+    await post_training._write_upload(request, temporary)
+    assert post_training._promote_archive(temporary, final) == len(data)
+    temporary.write_bytes(b"different")
+    with pytest.raises(ConflictException) as error:
+        post_training._promote_archive(temporary, final)
+    assert 'immutable' in error.value.message
+
+
+def test_dpo_is_opt_in(monkeypatch):
+    monkeypatch.delenv("GPUSTACK_POST_TRAINING_RECIPES", raising=False)
+    assert "dpo" not in post_training._enabled_recipes()
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora,dpo")
+    assert post_training._enabled_recipes()["dpo"] == "DPO"
+
+
+@pytest.mark.parametrize(
+    "chosen,rejected",
+    [(None, "Wrong"), ("Right", None), (" ", "Wrong"), ("Same", " Same ")],
+)
+def test_dpo_rejects_missing_or_identical_responses(chosen, rejected):
+    row = _ROWS[0] | {"chosen": chosen, "rejected": rejected}
+    with pytest.raises(InvalidException) as error:
+        post_training._validate_job_dataset("dpo", [row], [])
+    assert "distinct chosen and rejected" in error.value.message
+
+
+def test_dpo_accepts_preference_pair_with_user_prompt():
+    payload = PostTrainingDatasetCreate(
+        name="Preferences",
+        rows=[_ROWS[0] | {"chosen": "2", "rejected": "3"}],
+    )
+    rows = payload.model_dump()["rows"]
+    post_training._validate_job_dataset("dpo", rows, [])
+    bad_prompt = rows[0] | {
+        "messages": [*rows[0]["messages"], {"role": "assistant", "content": "2"}]
+    }
+    with pytest.raises(InvalidException) as error:
+        post_training._validate_job_dataset("dpo", rows, [bad_prompt])
+    assert "DPO validation record 1 must end with a user" in error.value.message

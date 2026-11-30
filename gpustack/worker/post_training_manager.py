@@ -23,6 +23,11 @@ from gpustack_runtime.deployer import (
     get_workload,
 )
 
+from gpustack.schemas.post_training import (
+    MAX_TRAJECTORY_EVENTS,
+    MAX_TRAJECTORY_LINE_BYTES,
+    TrainingTrajectoryEvent,
+)
 from gpustack.utils.post_training import is_training_worker
 from gpustack.utils.runtime import transform_workload_plan
 
@@ -59,6 +64,26 @@ def _points(path: Path, attempt: int) -> list[dict]:
             except (ValueError, TypeError, KeyError):
                 logger.warning("Ignoring an invalid training metric")
     return observations
+
+
+def _trajectories(path: Path, attempt: int) -> list[dict]:
+    if not path.is_file():
+        return []
+    events = []
+    with path.open("rb") as stream:
+        while len(events) < MAX_TRAJECTORY_EVENTS:
+            line = stream.readline(MAX_TRAJECTORY_LINE_BYTES)
+            # Keep an incomplete final line for the next poll.
+            if not line.endswith(b"\n"):
+                break
+            try:
+                event = TrainingTrajectoryEvent.model_validate_json(line)
+            except ValueError:
+                logger.warning("Ignoring an invalid training trajectory event")
+                break
+            if event.attempt == attempt:
+                events.append(event.model_dump())
+    return events
 
 
 def _contained_path(root: Path, value: str) -> Path:
@@ -280,6 +305,9 @@ class PostTrainingManager:
                 "attempt": job["attempt"],
                 "state": state,
                 "metrics": _points(output / "metrics.jsonl", job["attempt"]),
+                "trajectories": _trajectories(
+                    output / "trajectories.jsonl", job["attempt"]
+                ),
                 "checkpoint": _checkpoint(output),
                 "artifact": artifact,
                 "error": error,

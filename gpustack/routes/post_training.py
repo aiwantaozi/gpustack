@@ -26,6 +26,7 @@ from gpustack.config.config import get_global_config
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import ModelInstance
 from gpustack.schemas.post_training import (
+    MAX_TRAJECTORY_LINE_BYTES,
     PostTrainingClaim,
     PostTrainingClaimRequest,
     PostTrainingDataset,
@@ -39,6 +40,7 @@ from gpustack.schemas.post_training import (
     PostTrainingRecipe,
     PostTrainingWorkerReport,
     TrainingMetricPublic,
+    TrainingTrajectoryEvent,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker, WorkerStateEnum
@@ -52,6 +54,7 @@ _RECIPE_NAMES = {
     "grpo": "GRPO",
     "opd": "OPD",
     "dpo": "DPO",
+    "agentic-grpo": "Agentic GRPO",
 }
 _DATASET_BYTES = 1024**2
 _ARTIFACT_BYTES = 256 * 1024**2
@@ -78,7 +81,11 @@ router = APIRouter(dependencies=[Depends(_require_enabled), Depends(_require_use
 worker_router = APIRouter(dependencies=[Depends(_require_enabled)])
 
 
-def _configured_model() -> str:
+def _configured_model(recipe: str) -> str:
+    if recipe == "agentic-grpo":
+        agentic_model = os.getenv("GPUSTACK_POST_TRAINING_AGENTIC_MODEL_ID")
+        if agentic_model:
+            return agentic_model
     return os.getenv(
         "GPUSTACK_POST_TRAINING_MODEL_ID", "HuggingFaceTB/SmolLM2-135M-Instruct"
     )
@@ -112,15 +119,20 @@ def _validate_job_dataset(
                 raise InvalidException(
                     message=f"SFT {split} record {idx} must end with an assistant message"
                 )
-            if recipe in ("grpo", "opd", "dpo") and last_role != "user":
+            if recipe in ("grpo", "agentic-grpo", "opd", "dpo") and last_role != "user":
                 raise InvalidException(
                     message=f"{recipe.upper()} {split} record {idx} must end "
                     "with a user message"
                 )
-            if recipe == "grpo" and not (row.get("answer") or "").strip():
+            if (
+                recipe in ("grpo", "agentic-grpo")
+                and not (row.get("answer") or "").strip()
+            ):
                 raise InvalidException(
-                    message=f"GRPO {split} record {idx} needs a reference answer"
+                    message=f"{recipe.upper()} {split} record {idx} needs a reference answer"
                 )
+            if recipe == "agentic-grpo":
+                _validate_agentic_record(row, split, idx)
             if recipe == "dpo":
                 chosen = (row.get("chosen") or "").strip()
                 rejected = (row.get("rejected") or "").strip()
@@ -131,6 +143,21 @@ def _validate_job_dataset(
                             "chosen and rejected responses"
                         )
                     )
+
+
+def _validate_agentic_record(row: dict, split: str, index: int) -> None:
+    answer = row["answer"].strip()
+    facts = row.get("facts") or {}
+    if not facts:
+        raise InvalidException(
+            message=f"Agentic GRPO {split} record {index} needs tool facts"
+        )
+    if len(row["answer"]) > 4096 or not any(
+        text.strip() == answer for text in facts.values()
+    ):
+        raise InvalidException(
+            message=f"Agentic GRPO {split} record {index} needs the reference in a fact"
+        )
 
 
 async def _saved(session: SessionDep, obj):
@@ -239,7 +266,7 @@ async def _target_cluster(
 @router.get("/recipes", response_model=list[PostTrainingRecipe])
 async def list_training_recipes():
     return [
-        {"id": key, "name": name, "model_id": _configured_model()}
+        {"id": key, "name": name, "model_id": _configured_model(key)}
         for key, name in _enabled_recipes().items()
     ]
 
@@ -316,7 +343,7 @@ async def create_training_job(
 ):
     if payload.recipe not in _enabled_recipes():
         raise InvalidException(message="Training recipe is not enabled")
-    model = _configured_model()
+    model = _configured_model(payload.recipe)
     if payload.model_id is not None and payload.model_id != model:
         raise InvalidException(message="Choose the server-configured base model")
     dataset = await session.get(PostTrainingDataset, payload.dataset_id)
@@ -389,12 +416,51 @@ async def get_training_metrics(job_id: int, session: SessionDep, ctx: TenantCont
     return (await session.exec(statement)).all()
 
 
+def _trajectory_directory(job_id: int) -> Path:
+    data_dir = Path(get_global_config().data_dir)
+    return data_dir / "post-training-trajectories" / str(job_id)
+
+
+def _read_trajectory_file(path: Path) -> list[TrainingTrajectoryEvent]:
+    if not path.is_file():
+        return []
+    return [
+        TrainingTrajectoryEvent.model_validate_json(line)
+        for line in path.read_bytes().split(b"\n")
+        if line
+    ]
+
+
+def _read_job_trajectories(job_id: int, attempt: int) -> list[TrainingTrajectoryEvent]:
+    directory = _trajectory_directory(job_id)
+    attempts = sorted(
+        int(path.stem)
+        for path in directory.glob("*.jsonl")
+        if path.stem.isdecimal() and int(path.stem) <= attempt
+    )
+    return [
+        event
+        for number in attempts
+        for event in _read_trajectory_file(directory / f"{number}.jsonl")
+    ]
+
+
+@router.get("/jobs/{job_id}/trajectories", response_model=list[TrainingTrajectoryEvent])
+async def get_training_trajectories(
+    job_id: int, session: SessionDep, ctx: TenantContextDep
+):
+    job = await _visible_job(session, ctx, job_id)
+    return await run_in_threadpool(_read_job_trajectories, job_id, job.attempt)
+
+
 async def _claim_payload(session: SessionDep, job: PostTrainingJob) -> dict:
     dataset = await session.get(PostTrainingDataset, job.dataset_id)
     return {
         **job.model_dump(),
-        "dataset": PostTrainingDatasetInput.model_validate(
-            dataset, from_attributes=True
+        "dataset": PostTrainingDatasetInput(
+            id=dataset.id,
+            rows=dataset.rows,
+            validation_rows=dataset.validation_rows,
         ),
     }
 
@@ -510,6 +576,41 @@ async def _append_metrics(
         )
 
 
+def _save_trajectories(job: PostTrainingJob, report: PostTrainingWorkerReport) -> None:
+    if job.recipe != "agentic-grpo":
+        raise InvalidException(
+            message="This training recipe does not emit trajectories"
+        )
+    events = report.trajectories
+    lines = [event.model_dump_json().encode("utf-8") for event in events]
+    if any(len(line) >= MAX_TRAJECTORY_LINE_BYTES for line in lines):
+        raise InvalidException(message="A trajectory event exceeds 8 KiB")
+    if any(
+        event.attempt != job.attempt or event.sequence != sequence
+        for sequence, event in enumerate(events, 1)
+    ):
+        raise InvalidException(
+            message="Trajectory events must follow the attempt sequence"
+        )
+    directory = _trajectory_directory(job.id)
+    destination = directory / f"{job.attempt}.jsonl"
+    existing = _read_trajectory_file(destination)
+    shared = min(len(existing), len(events))
+    if existing[:shared] != events[:shared]:
+        raise ConflictException(message="Reported trajectory events are immutable")
+    if len(events) <= len(existing):
+        return
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=directory, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(b"\n".join(lines) + b"\n")
+            stream.flush()
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 @worker_router.post("/worker/report", response_model=PostTrainingJobPublic)
 async def report_training_job(
     report: PostTrainingWorkerReport, session: SessionDep, principal: _WorkerPrincipal
@@ -546,6 +647,8 @@ async def report_training_job(
             message="Upload the training artifact before reporting success"
         )
     await _append_metrics(session, job, report)
+    if report.trajectories:
+        await run_in_threadpool(_save_trajectories, job, report)
     if report.checkpoint is not None:
         job.checkpoint = report.checkpoint
     if job.state == "cancelling":

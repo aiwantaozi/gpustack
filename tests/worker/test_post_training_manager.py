@@ -8,6 +8,7 @@ from gpustack.worker.post_training_manager import (
     _checkpoint,
     _contained_path,
     _points,
+    _trajectories,
 )
 
 
@@ -23,6 +24,14 @@ def test_metrics_ignore_partial_lines_and_other_attempts(tmp_path):
         dict(seq=2, step=2, name="train/loss", value=0.4),
         dict(seq=3, step=2, name="eval/loss", value=0.6),
     ]
+
+
+def test_trajectories_ignore_partial_lines_and_other_attempts(tmp_path):
+    path = tmp_path / "trajectories.jsonl"
+    start = dict(attempt=1, sequence=1, event="rollout_started", rollout_id="r1")
+    next_attempt = start | {"attempt": 2, "rollout_id": "r2"}
+    path.write_text("\n".join(map(json.dumps, (start, next_attempt))) + '\n{"attempt":')
+    assert _trajectories(path, 2) == [next_attempt | {"step": None, "detail": {}}]
 
 
 def test_checkpoint_visibility_requires_commit_marker(tmp_path):

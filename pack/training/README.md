@@ -38,9 +38,12 @@ Set `model_revision` to the full commit hash to pin a Hugging Face model. The im
 | `sft-lora` | Message sequence ending with the assistant answer. The loss is computed over the final answer. |
 | `dpo` | Prompt messages ending with the user turn, plus separate and distinct `chosen` and `rejected` answer strings. |
 | `grpo` | Prompt messages and a separate string `answer`. The trainer samples four replies and scores exact matches, including the final boxed answer if present. |
+| `agentic-grpo` | Prompt messages, a string `answer`, and a `facts` map with 1–32 string entries. The answer must match a fact value. Each of the four samples gets an independent copy of the same data. |
 | `opd` | Prompt messages and a job-level `teacher_model_id`. Teacher and student must share the same token ID mapping. The teacher is frozen and scores the student's sampled answers. |
 
 `validation_rows` optionally supplies a separate validation set. The downstream task evaluator can consume `evaluation_rows`.
+
+For `agentic-grpo`, the model needs a tool-calling chat template and response parser. The environment exposes `list_fact_keys()` and `lookup(key)`. An exact final answer earns `1.0` after a lookup returns the reference value. A grounded lookup alone earns `0.25`. TRL runs up to four tool-call rounds and excludes tool observations from the loss. `trajectories.jsonl` stores the rollout start, tool results and final score, up to 512 events per attempt. Previews can be clipped to fit the Worker transport.
 
 The process appends metric points to `metrics.jsonl`, with `step`, `attempt`, `name` and `value`. Checkpoints under `checkpoints` include optimizer, scheduler, RNG and trainer state. A `.complete` marker identifies a checkpoint eligible for continuation. Each job owns one writable output directory. Rerunning the same job continues from the latest complete checkpoint, and a new attempt must have one available. On SIGTERM, the trainer requests a checkpoint at the next completed update. A successful process commits a PEFT adapter in a new job-relative directory and atomically writes `result.json` with its path.
 

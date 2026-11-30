@@ -8,7 +8,7 @@ from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
 
-RecipeName = Literal["sft-lora", "grpo", "opd", "dpo"]
+RecipeName = Literal["sft-lora", "grpo", "opd", "dpo", "agentic-grpo"]
 ReportState = Literal["running", "succeeded", "failed", "cancelled"]
 
 
@@ -29,6 +29,23 @@ class TrainingRecord(BaseModel):
     answer: Optional[str] = InputField(None, max_length=16384)
     chosen: Optional[str] = InputField(None, max_length=16384)
     rejected: Optional[str] = InputField(None, max_length=16384)
+    facts: Optional[
+        dict[
+            Annotated[str, InputField(min_length=1, max_length=128)],
+            Annotated[str, InputField(min_length=1, max_length=4096)],
+        ]
+    ] = InputField(None, min_length=1, max_length=32)
+
+    @field_validator("facts")
+    @classmethod
+    def nonblank_facts(
+        cls, value: Optional[dict[str, str]]
+    ) -> Optional[dict[str, str]]:
+        if value and any(
+            not key.strip() or not text.strip() for key, text in value.items()
+        ):
+            raise ValueError("Fact names and values must not be blank")
+        return value
 
     @field_validator("messages")
     @classmethod
@@ -78,7 +95,6 @@ class PostTrainingDatasetInput(BaseModel):
     id: int
     rows: list[TrainingRecord]
     validation_rows: list[TrainingRecord]
-    evaluation_rows: list[TrainingRecord]
 
 
 class PostTrainingRecipe(BaseModel):
@@ -188,12 +204,35 @@ RelativeOutput = Annotated[
 ]
 
 
+MAX_TRAJECTORY_EVENTS = 512
+MAX_TRAJECTORY_LINE_BYTES = 8192
+
+TraceLabel = Annotated[
+    str, InputField(min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9/_\-.]+$")
+]
+
+
+class TrainingTrajectoryEvent(BaseModel):
+    attempt: int = InputField(gt=0)
+    sequence: int = InputField(ge=1, le=MAX_TRAJECTORY_EVENTS)
+    event: TraceLabel
+    rollout_id: TraceLabel
+    step: Optional[int] = InputField(None, ge=0)
+    detail: dict[
+        TraceLabel,
+        Annotated[str, InputField(max_length=4096)] | bool | int | FiniteFloat | None,
+    ] = InputField(default_factory=dict, max_length=12)
+
+
 class PostTrainingWorkerReport(PostTrainingClaimRequest):
     job_id: int = InputField(gt=0)
     attempt: int = InputField(gt=0)
     state: ReportState
     metrics: list[TrainingMetricInput] = InputField(
         default_factory=list, max_length=10000
+    )
+    trajectories: list[TrainingTrajectoryEvent] = InputField(
+        default_factory=list, max_length=MAX_TRAJECTORY_EVENTS
     )
     artifact: Optional[RelativeOutput] = None
     checkpoint: Optional[RelativeOutput] = None

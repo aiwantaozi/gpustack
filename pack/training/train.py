@@ -11,7 +11,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-RECIPES = {"sft-lora", "dpo", "grpo", "opd"}
+from agentic_rl import ToolUseGame, TrajectoryWriter, grounded_reward, validated_facts
+
+RECIPES = {"sft-lora", "dpo", "grpo", "opd", "agentic-grpo"}
 MODEL_ID = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 REVISION = re.compile(r"[a-f0-9]{40}")
 CHECKPOINT_NAME = re.compile(r"checkpoint-([1-9][0-9]*)")
@@ -78,11 +80,14 @@ def format_online(row, recipe):
     if not messages or messages[-1]["role"] != "user":
         raise ValueError("Online training requires a final user prompt.")
     result = {"prompt": messages}
-    if recipe == "grpo":
+    if recipe in {"grpo", "agentic-grpo"}:
         answer = row.get("answer")
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("GRPO requires a nonempty answer for each prompt.")
         result["answer"] = answer
+    if recipe == "agentic-grpo":
+        # One string column preserves heterogeneous key sets when Arrow builds the dataset.
+        result["facts_json"] = json.dumps(validated_facts(row.get("facts"), answer))
     return result
 
 
@@ -295,18 +300,23 @@ def build_trainer(job, output, refs, callback):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    def dataset_for(rows):
+    def dataset_for(rows, split):
         if not rows:
             return None
-        return Dataset.from_list([format_row(row, recipe) for row in rows])
+        formatted = [format_row(row, recipe) for row in rows]
+        if recipe == "agentic-grpo":
+            for index, row in enumerate(formatted):
+                row["task_id"] = f"{split}:{index}"
+        return Dataset.from_list(formatted)
 
-    training = dataset_for(job["dataset"]["rows"])
-    validation = dataset_for(job["dataset"].get("validation_rows"))
+    training = dataset_for(job["dataset"]["rows"], "train")
+    validation = dataset_for(job["dataset"].get("validation_rows"), "validation")
+    uses_grpo = recipe in {"grpo", "agentic-grpo"}
     options = {
         "output_dir": str(output / "checkpoints"),
         "max_steps": job["max_steps"],
-        "per_device_train_batch_size": 4 if recipe == "grpo" else 1,
-        "per_device_eval_batch_size": 4 if recipe == "grpo" else 1,
+        "per_device_train_batch_size": 4 if uses_grpo else 1,
+        "per_device_eval_batch_size": 4 if uses_grpo else 1,
         "learning_rate": 2e-4,
         "use_cpu": use_cpu,
         "bf16": use_bf16,
@@ -350,16 +360,24 @@ def build_trainer(job, output, refs, callback):
             **trainer_args,
         )
         validate_dpo_targets(trainer, training, validation, max_length)
-    elif recipe == "grpo":
+    elif uses_grpo:
+        agentic = recipe == "agentic-grpo"
+        environment_args = {}
+        if agentic:
+            writer = TrajectoryWriter(output / "trajectories.jsonl", job["attempt"])
+            environment_args["environment_factory"] = lambda: ToolUseGame(writer)
         trainer = GRPOTrainer(
             args=GRPOConfig(
                 **options,
                 num_generations=4,
-                max_completion_length=96,
+                max_completion_length=512 if agentic else 96,
+                max_tool_calling_iterations=4 if agentic else None,
                 use_vllm=False,
+                remove_unused_columns=False,
                 mask_truncated_completions=False,
             ),
-            reward_funcs=exact_reward,
+            reward_funcs=grounded_reward if agentic else exact_reward,
+            **environment_args,
             **trainer_args,
         )
     else:

@@ -68,6 +68,66 @@ def test_recipe_specific_validation():
 
 
 @pytest.mark.asyncio
+async def test_agentic_recipe_can_use_its_own_tool_calling_model(monkeypatch):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora,agentic-grpo")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_MODEL_ID", "owner/small")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_AGENTIC_MODEL_ID", "owner/tool-calling")
+    recipes = await post_training.list_training_recipes()
+    assert {row["id"]: row["model_id"] for row in recipes} == {
+        "sft-lora": "owner/small",
+        "agentic-grpo": "owner/tool-calling",
+    }
+
+
+def test_agentic_training_requires_grounded_reference():
+    row = _ROWS[0] | {"answer": "2"}
+    with pytest.raises(InvalidException) as error:
+        post_training._validate_job_dataset("agentic-grpo", [row], [])
+    assert "needs tool facts" in error.value.message
+    with pytest.raises(InvalidException) as error:
+        post_training._validate_job_dataset(
+            "agentic-grpo", [row | {"facts": {"wrong": "3"}}], []
+        )
+    assert "reference in a fact" in error.value.message
+    post_training._validate_job_dataset(
+        "agentic-grpo", [row | {"facts": {"correct": "2", "wrong": "3"}}], []
+    )
+    with pytest.raises(ValidationError, match="must not be blank"):
+        PostTrainingDatasetCreate(name="Invalid", rows=[row | {"facts": {" ": "2"}}])
+
+
+def test_trajectories_are_append_only_and_kept_across_attempts(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        post_training, "get_global_config", lambda: SimpleNamespace(data_dir=tmp_path)
+    )
+    job = _job(recipe="agentic-grpo")
+    start = dict(attempt=1, sequence=1, rollout_id="1-1", event="rollout_started")
+    finish = start | {
+        "sequence": 2,
+        "event": "rollout_finished",
+        "detail": {"reward": 1},
+    }
+    post_training._save_trajectories(job, _report(trajectories=[start]))
+    post_training._save_trajectories(job, _report(trajectories=[start, finish]))
+    post_training._save_trajectories(job, _report(trajectories=[start]))
+    with pytest.raises(ConflictException):
+        post_training._save_trajectories(
+            job, _report(trajectories=[start | {"event": "rewritten"}])
+        )
+    stale = _report(trajectories=[start])
+    job.attempt = 2
+    with pytest.raises(InvalidException):
+        post_training._save_trajectories(job, stale)
+    post_training._save_trajectories(
+        job, _report(attempt=2, trajectories=[start | {"attempt": 2}])
+    )
+    assert [
+        (event.attempt, event.sequence)
+        for event in post_training._read_job_trajectories(job.id, 2)
+    ] == [(1, 1), (1, 2), (2, 1)]
+
+
+@pytest.mark.asyncio
 async def test_a_worker_cannot_claim_for_another_worker():
     session = SimpleNamespace(
         exec=AsyncMock(
@@ -99,10 +159,10 @@ async def test_claim_freezes_assignment_and_returns_dataset(monkeypatch):
         name="Fixture",
         rows=_ROWS,
         validation_rows=[],
-        evaluation_rows=[],
+        evaluation_rows=[_ROWS[0] | {"answer": "holdout"}],
         row_count=1,
         validation_row_count=0,
-        evaluation_row_count=0,
+        evaluation_row_count=1,
     )
     monkeypatch.setattr(post_training, "_worker", AsyncMock(return_value=worker))
     monkeypatch.setattr(
@@ -124,6 +184,7 @@ async def test_claim_freezes_assignment_and_returns_dataset(monkeypatch):
     assert payload["state"] == "claimed" and payload["attempt"] == 1
     assert payload["worker_id"] == 9
     assert payload["dataset"].rows[0].messages[0].content == "1 + 1?"
+    assert "evaluation_rows" not in payload["dataset"].model_dump()
 
 
 @pytest.mark.asyncio

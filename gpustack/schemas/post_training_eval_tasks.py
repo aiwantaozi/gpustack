@@ -14,6 +14,14 @@ from gpustack.schemas.common import UTCDateTime
 EvaluationMode = Literal["baseline", "custom"]
 EvaluationState = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 EvaluationScorer = Literal["text", "json", "numeric"]
+EvaluationCaseDownloadFormat = Literal["evidence", "dataset"]
+EvaluationCaseOutcome = Literal[
+    "completed",
+    "inference_error",
+    "scoring_error",
+    "judge_error",
+    "judge_failed",
+]
 EvaluationLogLevel = Literal["info", "warning", "error"]
 EvaluationLogEvent = Literal[
     "task_submitted",

@@ -1,9 +1,15 @@
 """Platform administrator API for standalone post-training evaluations."""
 
+import json
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response, StreamingResponse
+from pydantic import ValidationError
+from sqlalchemy import ColumnElement, LargeBinary, cast, func, literal, or_
+from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 
 from gpustack.api.exceptions import (
@@ -13,13 +19,17 @@ from gpustack.api.exceptions import (
 )
 from gpustack.api.tenant import tenant_list_conditions
 from gpustack.routes.post_training import (
+    _DATASET_BYTES,
     _require_enabled,
     _require_user,
     require_active_training_dataset,
 )
 from gpustack.schemas.common import PaginatedList
+from gpustack.schemas.post_training import TrainingRecord
 from gpustack.schemas.post_training_eval_tasks import (
     BaselineBenchmarkPublic,
+    EvaluationCaseDownloadFormat,
+    EvaluationCaseOutcome,
     EvaluationCasePage,
     EvaluationCasePublic,
     EvaluationJudgePreview,
@@ -256,21 +266,214 @@ async def get_evaluation_cases(
     ctx: TenantContextDep,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
-):
+    suite: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    outcome: EvaluationCaseOutcome | None = None,
+) -> EvaluationCasePage:
     task = await _task(task_id, session, ctx)
+    conditions = _case_conditions(task, session, suite, outcome)
+    total = task.case_count
+    if suite is not None or outcome is not None:
+        total = (
+            await session.exec(
+                select(func.count())
+                .select_from(PostTrainingEvaluationCase)
+                .where(*conditions)
+            )
+        ).one()
     cases = (
         await session.exec(
             select(PostTrainingEvaluationCase)
-            .where(
-                PostTrainingEvaluationCase.task_id == task.id,
-                PostTrainingEvaluationCase.position >= offset,
-                PostTrainingEvaluationCase.position
-                < min(offset + limit, task.case_count),
-            )
+            .where(*conditions)
             .order_by(col(PostTrainingEvaluationCase.position))
+            .offset(offset)
+            .limit(limit)
         )
     ).all()
     return EvaluationCasePage(
         items=[EvaluationCasePublic.from_case(case) for case in cases],
-        total=task.case_count,
+        total=total,
+    )
+
+
+def _case_conditions(
+    task: PostTrainingEvaluationTask,
+    session: SessionDep,
+    suite: str | None,
+    outcome: EvaluationCaseOutcome | None,
+) -> list[ColumnElement[bool]]:
+    conditions = [
+        col(PostTrainingEvaluationCase.task_id) == task.id,
+        col(PostTrainingEvaluationCase.position) < task.case_count,
+    ]
+    if suite is not None:
+        column = col(PostTrainingEvaluationCase.suite)
+        if session.get_bind().dialect.name == "mysql":
+            # Match dataset groups exactly on case-insensitive collations.
+            conditions.append(
+                cast(column, LargeBinary) == cast(literal(suite), LargeBinary)
+            )
+        else:
+            conditions.append(column == suite)
+    if outcome is not None:
+        # Reuse seeds stored outputs before any cases have been rescored.
+        conditions.append(
+            col(PostTrainingEvaluationCase.position) < task.completed_cases
+        )
+        if outcome != "completed":
+            results = col(PostTrainingEvaluationCase.results)
+            conditions.append(
+                or_(
+                    *(
+                        _arm_outcome(results[index], outcome)
+                        for index in range(len(task.targets))
+                    )
+                )
+            )
+    return conditions
+
+
+def _arm_outcome(
+    arm: ColumnElement, outcome: EvaluationCaseOutcome
+) -> ColumnElement[bool]:
+    if outcome == "judge_error":
+        return arm["judge_error"].as_string() != ""
+    if outcome == "judge_failed":
+        passed = arm["judge"]["passed"]
+        # MySQL's JSON boolean cast can return false for an absent path.
+        return passed.as_string().is_not(None) & passed.as_boolean().is_(False)
+    error = arm["error"].as_string() != ""
+    output = arm["output"].as_string()
+    if outcome == "inference_error":
+        return error & output.is_(None)
+    return error & output.is_not(None)
+
+
+async def _stream_case_evidence(
+    task: PostTrainingEvaluationTask,
+    session: SessionDep,
+    conditions: list[ColumnElement[bool]],
+) -> AsyncIterator[str]:
+    dataset_id = task.config.get("dataset_id")
+    provenance = {
+        "task_id": task.id,
+        "source_task_id": task.config.get("source_task_id"),
+        "dataset_id": dataset_id,
+        "dataset_split": "evaluation_rows" if dataset_id is not None else None,
+    }
+    rows = await session.stream(
+        select(
+            PostTrainingEvaluationCase,
+            col(PostTrainingEvaluationCase.position)
+            < col(PostTrainingEvaluationTask.completed_cases),
+        )
+        .join(
+            PostTrainingEvaluationTask,
+            col(PostTrainingEvaluationCase.task_id)
+            == col(PostTrainingEvaluationTask.id),
+        )
+        .where(*conditions)
+        .order_by(col(PostTrainingEvaluationCase.position))
+        .execution_options(yield_per=32)
+    )
+    try:
+        async for case, completed in rows:
+            evidence = EvaluationCasePublic.from_case(case).model_dump(mode="json")
+            evidence.update(
+                provenance,
+                completed=bool(completed),
+                metadata=case.case_metadata,
+            )
+            yield json.dumps(evidence, ensure_ascii=False, separators=(",", ":")) + "\n"
+    finally:
+        await rows.close()
+
+
+def _case_dataset_record(case: PostTrainingEvaluationCase) -> TrainingRecord:
+    if not isinstance(case.reference, str) or not case.reference.strip():
+        raise InvalidException(
+            message=f"Case {case.position + 1} needs a saved text reference"
+        )
+    values = {"messages": case.messages, "answer": case.reference}
+    group = case.suite.strip()
+    if 0 < len(group) <= 80:
+        values["group"] = group
+    if case.case_metadata.get("critical") is True:
+        values["critical"] = True
+    error_message = f"Case {case.position + 1} is not a valid held-out dataset row"
+    try:
+        record = TrainingRecord.model_validate(values)
+    except ValidationError:
+        raise InvalidException(message=error_message) from None
+    if record.messages[-1].role != "user":
+        raise InvalidException(message=error_message)
+    return record
+
+
+async def _export_case_dataset(
+    session: SessionDep, conditions: list[ColumnElement[bool]]
+) -> bytes:
+    rows = await session.stream_scalars(
+        select(PostTrainingEvaluationCase)
+        .options(
+            load_only(
+                PostTrainingEvaluationCase.position,
+                PostTrainingEvaluationCase.suite,
+                PostTrainingEvaluationCase.messages,
+                PostTrainingEvaluationCase.reference,
+                PostTrainingEvaluationCase.case_metadata,
+            )
+        )
+        .where(*conditions)
+        .order_by(col(PostTrainingEvaluationCase.position))
+        .execution_options(yield_per=32)
+    )
+    # Validate the entire selection before sending the attachment.
+    content = bytearray()
+    try:
+        async for case in rows:
+            record = _case_dataset_record(case)
+            line = record.model_dump_json(exclude_unset=True).encode("utf-8") + b"\n"
+            if len(content) + len(line) > _DATASET_BYTES:
+                raise InvalidException(
+                    message="Held-out JSONL exceeds the 1 MiB import limit. Filter to fewer cases."
+                )
+            content.extend(line)
+    finally:
+        await rows.close()
+    if not content:
+        raise InvalidException(message="No cases match the held-out dataset filters")
+    return bytes(content)
+
+
+@router.get("/{task_id}/cases/download", response_class=StreamingResponse)
+async def download_evaluation_cases(
+    task_id: int,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    suite: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    outcome: EvaluationCaseOutcome | None = None,
+    format: EvaluationCaseDownloadFormat = "evidence",
+) -> Response:
+    task = await _task(task_id, session, ctx)
+    conditions = _case_conditions(task, session, suite, outcome)
+    suffix = "held-out" if format == "dataset" else "cases"
+    filename = f"evaluation-{task_id}-{suffix}.jsonl"
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": "private, no-store",
+    }
+    if format == "dataset":
+        if task.mode != "custom":
+            raise InvalidException(
+                message="Held-out dataset export is available for custom evaluations only"
+            )
+        return Response(
+            await _export_case_dataset(session, conditions),
+            media_type="application/x-ndjson",
+            headers=headers,
+        )
+    return StreamingResponse(
+        _stream_case_evidence(task, session, conditions),
+        media_type="application/x-ndjson",
+        headers=headers,
     )

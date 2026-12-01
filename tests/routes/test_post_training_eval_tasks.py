@@ -23,7 +23,7 @@ from gpustack.api.exceptions import (
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import post_training_eval_tasks as routes
 from gpustack.routes.routes import api_router
-from gpustack.schemas.post_training import PostTrainingDataset
+from gpustack.schemas.post_training import PostTrainingDataset, TrainingRecord
 from gpustack.schemas.post_training_eval_tasks import (
     EvaluationTaskCreate,
     PostTrainingEvaluationCase,
@@ -233,6 +233,13 @@ async def test_rescore_frozen_two_target_outputs_with_coverage(
         assert reused.summary["generation_calls"] == 0
         assert reused.summary["models"][1]["available_outputs"] == 1
         assert reused.summary["models"][1]["missing_outputs"] == 1
+        pending_cases = await routes.get_evaluation_cases(reused.id, session, _ctx())
+        assert pending_cases.items[0].results[0].output is not None
+        assert (
+            await routes.get_evaluation_cases(
+                reused.id, session, _ctx(), outcome="completed"
+            )
+        ).total == 0
         stored_source = await session.get(PostTrainingEvaluationTask, source.id)
         await session.delete(stored_source)
         await session.commit()
@@ -344,6 +351,12 @@ async def test_rescore_judges_only_saved_outputs_using_the_new_frozen_rubric(
     async with session_factory() as session:
         task = await routes.get_evaluation(reused.id, session, _ctx(1))
         report = await routes.get_evaluation_cases(reused.id, session, _ctx(1))
+        below_threshold = await routes.get_evaluation_cases(
+            reused.id, session, _ctx(1), outcome="judge_failed"
+        )
+        missing_output = await routes.get_evaluation_cases(
+            reused.id, session, _ctx(1), outcome="inference_error"
+        )
     assert (task.state, task.completed_cases) == ("succeeded", 2)
     assert task.judge.model_dump() == rubric
     assert task.summary["models"][0]["score_counts"] == {
@@ -354,6 +367,8 @@ async def test_rescore_judges_only_saved_outputs_using_the_new_frozen_rubric(
     assert passed.judge.passed is False
     assert missing.output is None and missing.error == "Source response is missing"
     assert missing.judge is None and missing.scores == {}
+    assert below_threshold.items == report.items[:1]
+    assert missing_output.items == report.items[1:]
     assert resolve_ids == [31, 31, 31]
     grade.assert_awaited_once()
     generate.assert_not_awaited()
@@ -990,6 +1005,324 @@ async def test_lookup_and_listing_respect_the_selected_tenant(
             await routes.get_evaluation_cases(task.id, session, scoped)
         with pytest.raises(NotFoundException):
             await routes.create_evaluation(_request(), session, scoped)
+
+
+@pytest.mark.asyncio
+async def test_case_filters_and_download_share_the_tenant_scoped_evidence(
+    session_factory, monkeypatch
+):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_ENABLED", "true")
+
+    async def override_session():
+        async with session_factory() as session:
+            yield session
+
+    output = {
+        "model_id": 10,
+        "output": "答案\nwith a second line",
+        "scores": {"loose": 0.5},
+    }
+    comparator = {"model_id": 20, "output": "", "scores": {"loose": 0.0}}
+    task = PostTrainingEvaluationTask(
+        name="Mixed report",
+        owner_principal_id=1,
+        mode="custom",
+        state="running",
+        config={
+            "system_prompt": None,
+            "dataset_id": 7,
+            "source_task_id": 11,
+            "judge": _judge(),
+            "judge_runtime": {"token": "private-judge-token"},
+        },
+        targets=[{"model_id": 10}, {"model_id": 20}],
+    )
+    async with session_factory() as session:
+        session.add(task)
+        await session.flush()
+        service.add_cases(
+            session,
+            task,
+            [
+                {
+                    "id": f"case-{index}",
+                    "suite": suite,
+                    "messages": [{"role": "user", "content": "原文\nPrompt"}],
+                    "reference": "reference",
+                    "metadata": {"critical": True},
+                    "results": results,
+                }
+                for index, (suite, results) in enumerate(
+                    [
+                        ("math", [output, comparator]),
+                        (
+                            "format",
+                            [output, comparator | {"judge_error": "Judge timeout"}],
+                        ),
+                        (
+                            "math",
+                            [
+                                output,
+                                comparator
+                                | {
+                                    "judge": {
+                                        "score": 1,
+                                        "passed": False,
+                                        "reason": "Below threshold",
+                                    },
+                                    "scores": {"judge_score": 1, "judge_pass": 0},
+                                },
+                            ],
+                        ),
+                        (
+                            "math",
+                            [
+                                output,
+                                comparator
+                                | {
+                                    "output": None,
+                                    "error": "Inference timed out",
+                                    "scores": {},
+                                },
+                            ],
+                        ),
+                        (
+                            "format",
+                            [
+                                output | {"error": "Scorer failed for this case"},
+                                comparator,
+                            ],
+                        ),
+                        ("Math", [output, comparator]),
+                        *(("math", [output, comparator]) for _ in range(105)),
+                        (
+                            "math",
+                            [output | {"scores": {}}, comparator | {"scores": {}}],
+                        ),
+                    ]
+                )
+            ],
+        )
+        task.completed_cases = task.case_count - 1
+        await session.commit()
+
+    app = FastAPI()
+    app.include_router(api_router)
+    register_handlers(app)
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=1, kind=PrincipalType.USER, is_admin=True
+    )
+    sheet = f"/v2/post-training/evaluations/{task.id}/cases"
+    app.dependency_overrides[get_tenant_context] = lambda: _ctx(1)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://server"
+    ) as client:
+
+        async def page(**params):
+            response = await client.get(sheet, params=params)
+            assert response.status_code == 200
+            assert "private-judge-token" not in response.text
+            return response.json()
+
+        for outcome, key in [
+            ("judge_error", "case-1"),
+            ("judge_failed", "case-2"),
+            ("inference_error", "case-3"),
+            ("scoring_error", "case-4"),
+        ]:
+            filtered = await page(outcome=outcome)
+            assert filtered["total"] == 1
+            assert [row["id"] for row in filtered["items"]] == [key]
+        assert (await page(suite="math", outcome="judge_error"))["total"] == 0
+        first = await page(suite="math", outcome="completed", limit=2)
+        assert first["total"] == 108
+        assert [row["id"] for row in first["items"]] == ["case-0", "case-2"]
+        second = await page(suite="math", outcome="completed", offset=2, limit=2)
+        assert second["total"] == first["total"]
+        assert [row["id"] for row in second["items"]] == ["case-3", "case-6"]
+        assert await page(suite="math", outcome="completed", offset=108) == {
+            "items": [],
+            "total": 108,
+        }
+        assert (
+            await client.get(sheet, params={"outcome": "failed"})
+        ).status_code == 422
+
+        download_path = f"{sheet}/download"
+        response = await client.get(
+            download_path, params={"suite": "math", "outcome": "completed"}
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/x-ndjson"
+        assert response.headers["cache-control"] == "private, no-store"
+        assert response.headers["content-disposition"] == (
+            f'attachment; filename="evaluation-{task.id}-cases.jsonl"'
+        )
+        assert "private-judge-token" not in response.text
+        rows = [json.loads(line) for line in response.text.splitlines()]
+        assert len(rows) == 108
+        assert [row["id"] for row in rows[:4]] == [
+            "case-0",
+            "case-2",
+            "case-3",
+            "case-6",
+        ]
+        assert rows[0]["input"] == [{"role": "user", "content": "原文\nPrompt"}]
+        assert rows[0]["reference"] == "reference"
+        assert rows[0]["results"][0]["output"] == output["output"]
+        assert rows[0]["results"][0]["scores"] == output["scores"]
+        assert rows[1]["results"][1]["judge"]["passed"] is False
+        assert rows[2]["results"][1]["error"] == "Inference timed out"
+        assert rows[0]["metadata"] == {"critical": True}
+        assert (
+            rows[0]["task_id"],
+            rows[0]["source_task_id"],
+            rows[0]["dataset_id"],
+        ) == (task.id, 11, 7)
+        assert rows[0]["dataset_split"] == "evaluation_rows"
+        assert all(row["completed"] for row in rows)
+        empty = await client.get(download_path, params={"suite": "unknown"})
+        assert empty.status_code == 200 and empty.content == b""
+
+        held_out = await client.get(
+            download_path,
+            params={"suite": "math", "outcome": "judge_failed", "format": "dataset"},
+        )
+        assert held_out.status_code == 200
+        assert held_out.headers["content-disposition"] == (
+            f'attachment; filename="evaluation-{task.id}-held-out.jsonl"'
+        )
+        assert held_out.headers["cache-control"] == "private, no-store"
+        dataset_row = json.loads(held_out.content)
+        assert dataset_row == {
+            "messages": [{"role": "user", "content": "原文\nPrompt"}],
+            "answer": "reference",
+            "group": "math",
+            "critical": True,
+        }
+        TrainingRecord.model_validate(dataset_row)
+        imported = await client.post(
+            "/v2/post-training/datasets",
+            json={
+                "name": "Review dataset",
+                "rows": [{"messages": [{"role": "user", "content": "Train prompt"}]}],
+                "evaluation_rows": [dataset_row],
+            },
+        )
+        assert imported.status_code == 201
+        preview = await client.get(
+            f"/v2/post-training/datasets/{imported.json()['id']}/preview",
+            params={"split": "evaluation_rows"},
+        )
+        assert preview.status_code == 200
+        assert TrainingRecord.model_validate(preview.json()["rows"][0]) == (
+            TrainingRecord.model_validate(dataset_row)
+        )
+        for params in [
+            {"format": "dataset", "suite": "unknown"},
+            {"format": "unsupported"},
+        ]:
+            assert (await client.get(download_path, params=params)).status_code == 422
+        with monkeypatch.context() as overrides:
+            overrides.setattr(routes, "_DATASET_BYTES", 64)
+            oversized = await client.get(
+                download_path, params={"format": "dataset", "suite": "math"}
+            )
+            assert oversized.status_code == 422
+            assert "1 MiB import limit" in oversized.text
+
+        app.dependency_overrides[get_tenant_context] = lambda: _ctx(99)
+        assert (
+            await client.get(sheet, params={"outcome": "completed"})
+        ).status_code == 404
+        assert (await client.get(download_path)).status_code == 404
+        assert (
+            await client.get(download_path, params={"format": "dataset"})
+        ).status_code == 404
+
+        app.dependency_overrides[get_tenant_context] = lambda: _ctx(1)
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+            id=1, kind=PrincipalType.USER, is_admin=False
+        )
+        assert (await client.get(sheet)).status_code == 403
+        assert (await client.get(download_path)).status_code == 403
+        assert (
+            await client.get(download_path, params={"format": "dataset"})
+        ).status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,case_overrides,error_message",
+    [
+        ("baseline", {}, "custom evaluations"),
+        ("custom", {"reference": None}, "saved text reference"),
+        ("custom", {"reference": "   "}, "saved text reference"),
+        ("custom", {"reference": {"answer": "value"}}, "saved text reference"),
+        ("custom", {"reference": "a" * 16385}, "valid held-out dataset row"),
+        (
+            "custom",
+            {"messages": [{"role": "system", "content": "No user message"}]},
+            "valid held-out dataset row",
+        ),
+        ("custom", {"suite": "x" * 81}, None),
+    ],
+)
+async def test_held_out_export_rejects_unsupported_rows_and_omits_invalid_groups(
+    session_factory, mode, case_overrides, error_message
+):
+    case = {
+        "id": "second",
+        "suite": "group",
+        "messages": [{"role": "user", "content": "Review prompt"}],
+        "reference": "Saved answer",
+        "metadata": {},
+        "results": [{"model_id": 10, "output": "Model output", "scores": {}}],
+    } | case_overrides
+
+    async with session_factory() as session:
+        task = PostTrainingEvaluationTask(
+            name="Mixed cases",
+            mode=mode,
+            config={"system_prompt": None},
+            targets=[{"model_id": 10}],
+        )
+        session.add(task)
+        await session.flush()
+        service.add_cases(
+            session,
+            task,
+            [
+                case
+                | {
+                    "id": "first",
+                    "reference": "Other answer",
+                    "messages": [{"role": "user", "content": "Earlier prompt"}],
+                },
+                case,
+            ],
+        )
+        await session.commit()
+
+        if error_message:
+            with pytest.raises(InvalidException) as error:
+                await routes.download_evaluation_cases(
+                    task.id, session, _ctx(), format="dataset"
+                )
+            assert error_message in error.value.message
+        else:
+            response = await routes.download_evaluation_cases(
+                task.id, session, _ctx(), format="dataset"
+            )
+            assert [json.loads(line) for line in response.body.splitlines()] == [
+                {
+                    "messages": [{"role": "user", "content": "Earlier prompt"}],
+                    "answer": "Other answer",
+                },
+                {"messages": case["messages"], "answer": "Saved answer"},
+            ]
 
 
 @pytest.mark.asyncio

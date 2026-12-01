@@ -39,6 +39,7 @@ from gpustack.schemas.post_training import (
     DatasetSourceFiles,
     DatasetSourceSearch,
     DatasetSplit,
+    OpdOptions,
     PostTrainingClaim,
     PostTrainingClaimRequest,
     PostTrainingDataset,
@@ -304,6 +305,7 @@ async def list_training_recipes():
         recipe = {"id": key, "name": name, "model_id": models[0], "model_ids": models}
         if key == "opd":
             recipe["teacher_model_id"] = _teacher_model()
+            recipe["opd_options"] = OpdOptions().model_dump()
         recipes.append(recipe)
     return recipes
 
@@ -520,6 +522,9 @@ async def create_training_job(
     name = payload.name.strip()
     if not name:
         raise InvalidException(message="Job name must not be blank")
+    opd_options = None
+    if payload.recipe == "opd":
+        opd_options = (payload.opd_options or OpdOptions()).model_dump()
     return await _saved(
         session,
         PostTrainingJob(
@@ -530,6 +535,7 @@ async def create_training_job(
             recipe=payload.recipe,
             model_id=model,
             teacher_model_id=_teacher_model() if payload.recipe == "opd" else None,
+            opd_options=opd_options,
             max_steps=payload.max_steps,
         ),
     )

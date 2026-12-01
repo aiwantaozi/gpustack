@@ -1,16 +1,20 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from train import (
+    build_trainer,
     checkpoint_complete,
     exact_reward,
     format_dpo,
     format_online,
     format_row,
     format_sft,
+    input_key,
     last_checkpoint,
     load_job,
     write_result,
@@ -18,6 +22,85 @@ from train import (
 
 
 class TrainingContractTests(unittest.TestCase):
+    def test_opd_options_are_passed_to_the_distillation_trainer(self):
+        job = {
+            "recipe": "opd",
+            "model_id": "owner/student",
+            "teacher_model_id": "owner/teacher",
+            "max_steps": 5,
+            "dataset": {"rows": [{"messages": [{"role": "user", "content": "2 + 2"}]}]},
+            "opd_options": {
+                "learning_rate": 0.0001,
+                "per_device_train_batch_size": 2,
+                "gradient_accumulation_steps": 3,
+                "lora_rank": 4,
+                "lora_alpha": 8,
+                "max_completion_length": 48,
+                "temperature": 0.8,
+                "top_p": 0.9,
+                "beta": 0.3,
+            },
+        }
+        tokenizer = SimpleNamespace(
+            pad_token="<pad>",
+            eos_token_id=2,
+            bos_token_id=1,
+            get_vocab=lambda: {"x": 0},
+        )
+        options = Mock()
+        lora = Mock()
+        teacher = Mock(config=SimpleNamespace())
+        modules = {
+            "torch": SimpleNamespace(cuda=Mock(), bfloat16="bf16", float32="fp32"),
+            "datasets": SimpleNamespace(Dataset=Mock()),
+            "peft": SimpleNamespace(LoraConfig=lora),
+            "transformers": SimpleNamespace(
+                AutoModelForCausalLM=Mock(
+                    from_pretrained=Mock(
+                        side_effect=[Mock(config=SimpleNamespace()), teacher]
+                    )
+                ),
+                AutoTokenizer=Mock(from_pretrained=Mock(return_value=tokenizer)),
+            ),
+            "trl": SimpleNamespace(
+                DistillationConfig=options,
+                DistillationTrainer=Mock(
+                    return_value=SimpleNamespace(model=SimpleNamespace(peft_config={}))
+                ),
+                DPOConfig=Mock(),
+                DPOTrainer=Mock(),
+                GRPOConfig=Mock(),
+                GRPOTrainer=Mock(),
+                SFTConfig=Mock(),
+                SFTTrainer=Mock(),
+            ),
+        }
+        with patch.dict(sys.modules, modules):
+            build_trainer(
+                job,
+                Path("output"),
+                {"model_revision": None, "teacher_model_revision": None},
+                None,
+            )
+        for name, value in job["opd_options"].items():
+            if name not in {"lora_rank", "lora_alpha"}:
+                self.assertEqual(options.call_args.kwargs.get(name), value, name)
+        self.assertEqual(lora.call_args.kwargs["r"], 4)
+        self.assertEqual(lora.call_args.kwargs["lora_alpha"], 8)
+        self.assertEqual(options.call_args.kwargs["per_device_eval_batch_size"], 1)
+        teacher.requires_grad_.assert_called_once_with(False)
+
+    def test_opd_checkpoint_identity_tracks_options_and_preserves_legacy_hashes(self):
+        legacy = {"recipe": "opd", "id": 42}
+        old_key = "ab5609900200f3f9211deb4c69d48f66bf844a0a914c38f0bbb129e7422015cc"
+        self.assertEqual(input_key(legacy), old_key)
+        self.assertEqual(input_key({**legacy, "opd_options": None}), old_key)
+        first = {**legacy, "opd_options": {"lora_rank": 4, "beta": 0.5}}
+        second = {**first, "opd_options": {"lora_rank": 8, "beta": 0.5}}
+        self.assertNotEqual(input_key(first), old_key)
+        self.assertNotEqual(input_key(first), input_key(second))
+        self.assertEqual(input_key(first), input_key({**first, "attempt": 2}))
+
     def test_agentic_separates_hidden_facts_and_reference_from_the_prompt(self):
         row = {
             "messages": [{"role": "user", "content": "Look up the code."}],

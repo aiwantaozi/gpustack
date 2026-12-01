@@ -4,6 +4,7 @@ from typing import Annotated, Literal, Optional
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field as InputField,
     FiniteFloat,
     field_validator,
@@ -241,12 +242,29 @@ class PostTrainingDatasetInput(BaseModel):
     validation_rows: list[TrainingRecord]
 
 
+class OpdOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    learning_rate: FiniteFloat = InputField(0.0002, ge=1e-7, le=0.01)
+    per_device_train_batch_size: int = InputField(1, ge=1, le=4)
+    gradient_accumulation_steps: int = InputField(1, ge=1, le=32)
+    lora_rank: int = InputField(8, ge=1, le=64)
+    lora_alpha: int = InputField(16, ge=1, le=128)
+    max_completion_length: int = InputField(96, ge=1, le=512)
+    temperature: FiniteFloat = InputField(1.0, ge=0.1, le=2)
+    top_p: FiniteFloat = InputField(1.0, ge=0.05, le=1)
+    beta: FiniteFloat = InputField(0.5, ge=0, le=1)
+
+
 class PostTrainingRecipe(BaseModel):
     id: RecipeName
     name: str
     model_id: str
     model_ids: list[str] = InputField(default_factory=list)
     teacher_model_id: Optional[str] = InputField(
+        None, exclude_if=lambda value: value is None
+    )
+    opd_options: Optional[OpdOptions] = InputField(
         None, exclude_if=lambda value: value is None
     )
 
@@ -258,6 +276,13 @@ class PostTrainingJobCreate(BaseModel):
     model_id: Optional[str] = InputField(None, min_length=1, max_length=512)
     cluster_id: Optional[int] = InputField(None, gt=0)
     max_steps: int = InputField(default=5, ge=1, le=200)
+    opd_options: Optional[OpdOptions] = None
+
+    @model_validator(mode="after")
+    def validate_opd_options(self):
+        if self.opd_options is not None and self.recipe != "opd":
+            raise ValueError("OPD options require the OPD recipe")
+        return self
 
 
 class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
@@ -278,6 +303,9 @@ class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
     recipe: str = Field(max_length=32)
     model_id: str = Field(max_length=512)
     teacher_model_id: Optional[str] = Field(default=None, max_length=512)
+    opd_options: Optional[dict[str, float | int]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
     max_steps: int
     state: str = Field(default="queued", max_length=16, index=True)
     attempt: int = 0
@@ -329,6 +357,9 @@ class PostTrainingJobPublic(BaseModel):
     recipe: RecipeName
     model_id: str
     teacher_model_id: Optional[str]
+    opd_options: Optional[OpdOptions] = InputField(
+        None, exclude_if=lambda value: value is None
+    )
     max_steps: int
     state: str
     attempt: int

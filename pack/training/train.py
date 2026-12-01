@@ -128,6 +128,11 @@ def load_job(path):
     job["model_id"] = model_reference(job.get("model_id") or DEFAULT_MODEL)
     if job["recipe"] == "opd":
         job["teacher_model_id"] = model_reference(job.get("teacher_model_id"))
+    opd_options = job.get("opd_options")
+    if opd_options is not None and (
+        job["recipe"] != "opd" or not isinstance(opd_options, dict)
+    ):
+        raise ValueError("OPD options must be an object on an OPD job.")
     for key in ("model_revision", "teacher_model_revision"):
         revision = job.get(key)
         if revision is not None and (
@@ -225,6 +230,9 @@ def input_key(job):
             "dataset",
         )
     }
+    # Older jobs omitted these options from their saved checkpoint identities.
+    if job.get("opd_options") is not None:
+        stable["opd_options"] = job["opd_options"]
     return hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
 
 
@@ -283,6 +291,7 @@ def build_trainer(job, output, refs, callback):
     )
 
     recipe = job["recipe"]
+    opd_options = (job.get("opd_options") or {}) if recipe == "opd" else {}
     use_cpu = os.getenv("GPUSTACK_TRAINING_CPU") == "1"
     if not use_cpu and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable to the training container.")
@@ -315,9 +324,11 @@ def build_trainer(job, output, refs, callback):
     options = {
         "output_dir": str(output / "checkpoints"),
         "max_steps": job["max_steps"],
-        "per_device_train_batch_size": 4 if uses_grpo else 1,
+        "per_device_train_batch_size": opd_options.get(
+            "per_device_train_batch_size", 4 if uses_grpo else 1
+        ),
         "per_device_eval_batch_size": 4 if uses_grpo else 1,
-        "learning_rate": 2e-4,
+        "learning_rate": opd_options.get("learning_rate", 2e-4),
         "use_cpu": use_cpu,
         "bf16": use_bf16,
         "fp16": False,
@@ -340,8 +351,8 @@ def build_trainer(job, output, refs, callback):
         "processing_class": tokenizer,
         "peft_config": LoraConfig(
             task_type="CAUSAL_LM",
-            r=8,
-            lora_alpha=16,
+            r=opd_options.get("lora_rank", 8),
+            lora_alpha=opd_options.get("lora_alpha", 16),
             lora_dropout=0,
             target_modules=["q_proj", "v_proj"],
         ),
@@ -405,7 +416,15 @@ def build_trainer(job, output, refs, callback):
         teacher.requires_grad_(False)
         trainer = DistillationTrainer(
             args=DistillationConfig(
-                **options, beta=0.5, max_completion_length=96, use_vllm=False
+                **options,
+                gradient_accumulation_steps=opd_options.get(
+                    "gradient_accumulation_steps", 1
+                ),
+                max_completion_length=opd_options.get("max_completion_length", 96),
+                temperature=opd_options.get("temperature", 1.0),
+                top_p=opd_options.get("top_p", 1.0),
+                beta=opd_options.get("beta", 0.5),
+                use_vllm=False,
             ),
             teacher_model=teacher,
             **trainer_args,

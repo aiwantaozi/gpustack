@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -15,6 +16,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.routes import post_training
 from gpustack.schemas.post_training import (
+    PostTrainingClaim,
     PostTrainingClaimRequest,
     PostTrainingDataset,
     PostTrainingDatasetCreate,
@@ -26,6 +28,17 @@ from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.workers import WorkerStateEnum
 
 _ROWS = [{"messages": [{"role": "user", "content": "1 + 1?"}]}]
+_OPD_DEFAULTS = {
+    "learning_rate": 0.0002,
+    "per_device_train_batch_size": 1,
+    "gradient_accumulation_steps": 1,
+    "lora_rank": 8,
+    "lora_alpha": 16,
+    "max_completion_length": 96,
+    "temperature": 1,
+    "top_p": 1,
+    "beta": 0.5,
+}
 
 
 def _job(**updates):
@@ -98,12 +111,17 @@ async def test_opd_recipe_advertises_configured_teacher_and_students(monkeypatch
     assert recipes["opd"]["model_id"] == "owner/student"
     assert recipes["opd"]["model_ids"] == ["owner/student", "owner/other-student"]
     assert recipes["opd"]["teacher_model_id"] == "owner/teacher"
+    assert recipes["opd"]["opd_options"] == _OPD_DEFAULTS
     assert "teacher_model_id" not in recipes["sft-lora"]
+    assert "opd_options" not in recipes["sft-lora"]
     assert recipes["sft-lora"]["model_id"] == "owner/global"
 
 
 @pytest.mark.asyncio
-async def test_create_opd_job_persists_configured_teacher(monkeypatch):
+@pytest.mark.parametrize("options", [None, {"lora_rank": 24, "learning_rate": 0.0005}])
+async def test_create_opd_job_persists_resolved_options_and_teacher(
+    monkeypatch, options
+):
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "opd")
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_OPD_MODEL_ID", "owner/student")
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", "owner/teacher")
@@ -123,12 +141,40 @@ async def test_create_opd_job_persists_configured_teacher(monkeypatch):
         post_training, "_saved", AsyncMock(side_effect=lambda _, job: job)
     )
     job = await post_training.create_training_job(
-        PostTrainingJobCreate(name="OPD smoke", dataset_id=3, recipe="opd"),
+        PostTrainingJobCreate(
+            name="OPD smoke", dataset_id=3, recipe="opd", opd_options=options
+        ),
         session,
         ctx,
     )
     assert job.model_id == "owner/student"
     assert job.teacher_model_id == "owner/teacher"
+    expected = _OPD_DEFAULTS | (options or {})
+    assert job.opd_options == expected
+
+    job.id = 8
+    job.created_at = job.updated_at = datetime.now(timezone.utc)
+    dataset.id = 3
+    claim = PostTrainingClaim.model_validate(
+        await post_training._claim_payload(session, job)
+    )
+    assert claim.model_dump()["opd_options"] == expected
+
+
+@pytest.mark.parametrize(
+    ("recipe", "options", "match"),
+    [
+        ("opd", {"learning_rate": float("nan")}, "finite number"),
+        ("opd", {"lora_rank": 65}, "less than or equal to 64"),
+        ("opd", {"extra": 1}, "Extra inputs are not permitted"),
+        ("sft-lora", {"beta": 0.3}, "OPD options require the OPD recipe"),
+    ],
+)
+def test_reject_invalid_opd_options(recipe, options, match):
+    with pytest.raises(ValidationError, match=match):
+        PostTrainingJobCreate(
+            name="Smoke", dataset_id=3, recipe=recipe, opd_options=options
+        )
 
 
 @pytest.mark.asyncio

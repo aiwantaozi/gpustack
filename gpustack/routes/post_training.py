@@ -30,6 +30,7 @@ from gpustack.schemas.post_training import (
     DatasetFileRequest,
     DatasetPreview,
     DatasetRepositoryRequest,
+    DatasetSourceCatalog,
     DatasetSourceFile,
     DatasetSourceFiles,
     DatasetSourceSearch,
@@ -53,6 +54,7 @@ from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
 from gpustack.server.post_training_dataset_sources import (
+    inspect_dataset_source,
     list_dataset_source_files,
     read_dataset_source_file,
     search_dataset_sources,
@@ -326,6 +328,13 @@ async def discover_training_dataset_files(payload: DatasetRepositoryRequest):
     )
 
 
+@router.post("/datasets/sources/catalog", response_model=DatasetSourceCatalog)
+async def inspect_training_dataset_repository(payload: DatasetRepositoryRequest):
+    return await inspect_dataset_source(
+        payload.provider, payload.repository, payload.revision
+    )
+
+
 @router.post("/datasets/sources/read", response_model=DatasetSourceFile)
 async def read_training_dataset_file(payload: DatasetFileRequest):
     return await read_dataset_source_file(
@@ -372,6 +381,31 @@ async def preview_training_dataset(
     )
 
 
+_DATASET_ROLE_NAME = {
+    "rows": "training",
+    "validation_rows": "validation",
+    "evaluation_rows": "held-out evaluation",
+}
+
+
+def _check_dataset_source_overlap(payload: PostTrainingDatasetCreate) -> None:
+    used_paths = {}
+    used_hashes = {}
+    for role, source in (payload.sources or {}).items():
+        for part in source.source_parts():
+            key = (source.provider, source.repository, source.revision, part.path)
+            previous = used_paths.get(key) or used_hashes.get(part.sha256)
+            if previous is not None and previous != role:
+                raise InvalidException(
+                    message=(
+                        f"The {_DATASET_ROLE_NAME[previous]} and {_DATASET_ROLE_NAME[role]} "
+                        f"data share the source file {part.path}"
+                    )
+                )
+            used_paths[key] = role
+            used_hashes[part.sha256] = role
+
+
 @router.post("/datasets", response_model=PostTrainingDatasetPublic, status_code=201)
 async def create_training_dataset(
     payload: PostTrainingDatasetCreate, session: SessionDep, ctx: TenantContextDep
@@ -392,6 +426,7 @@ async def create_training_dataset(
         raise InvalidException(
             message="A dataset source must belong to a non-empty split"
         )
+    _check_dataset_source_overlap(payload)
     dataset = PostTrainingDataset(
         **payload.model_dump(mode="json", exclude={"name"}),
         name=name,

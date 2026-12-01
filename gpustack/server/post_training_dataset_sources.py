@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from pathlib import PurePosixPath
-from typing import Optional
+from typing import Optional, TypeGuard
 from urllib.parse import quote
 
 import httpx
@@ -16,6 +16,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
     ServiceUnavailableException,
 )
+from gpustack.server.post_training_dataset_card import catalog_configs
 
 _HUGGINGFACE = "https://huggingface.co"
 _MODELSCOPE = "https://modelscope.cn"
@@ -40,6 +41,7 @@ _COMMIT = re.compile(r"[A-Fa-f0-9]{40}")
 _EXTENSIONS = frozenset({".json", ".jsonl", ".ndjson", ".csv"})
 _MAX_FILE_BYTES = 1024**2
 _MAX_METADATA_BYTES = 2 * 1024**2
+_MAX_README_BYTES = 128 * 1024
 _MAX_TREE_ENTRIES = 1000
 _TREE_PAGE_SIZE = 100
 _SEARCH_RESULTS = 20
@@ -55,7 +57,7 @@ def _revision(value: str) -> str:
     return value
 
 
-def _supported_file(value: object) -> bool:
+def _valid_path(value: object) -> TypeGuard[str]:
     return (
         isinstance(value, str)
         and 0 < len(value) <= 512
@@ -66,8 +68,11 @@ def _supported_file(value: object) -> bool:
             ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
             for char in value
         )
-        and PurePosixPath(value).suffix.lower() in _EXTENSIONS
     )
+
+
+def _supported_file(value: object) -> TypeGuard[str]:
+    return _valid_path(value) and PurePosixPath(value).suffix.lower() in _EXTENSIONS
 
 
 def _validate_source(provider: str, repository: str) -> None:
@@ -257,7 +262,7 @@ async def _modelscope_revision(
     raise _public_source_missing()
 
 
-async def _modelscope_files(
+async def _modelscope_paths(
     client: httpx.AsyncClient, repository: str, revision: str
 ) -> list[str]:
     metadata = _modelscope_data(
@@ -302,7 +307,7 @@ async def _modelscope_files(
             for item in data["Files"]
             if isinstance(item, dict)
             and item.get("Type") == "blob"
-            and _supported_file(item.get("Path"))
+            and _valid_path(item.get("Path"))
         )
         if page * _TREE_PAGE_SIZE >= total:
             return sorted(set(files))
@@ -358,35 +363,119 @@ async def search_dataset_sources(provider: str, query: str) -> list[str]:
     return list(dict.fromkeys(result))[:_SEARCH_RESULTS]
 
 
+async def _resolve_hub_paths(
+    client: httpx.AsyncClient,
+    provider: str,
+    repository: str,
+    revision: Optional[str],
+) -> tuple[str, list[str]]:
+    if provider == "huggingface":
+        info = await _huggingface_info(
+            client, repository, _revision(revision) if revision else None
+        )
+        siblings = info.get("siblings")
+        if not isinstance(siblings, list):
+            raise _hub_failure()
+        if len(siblings) > _MAX_TREE_ENTRIES:
+            _raise_size_limit(_MAX_METADATA_BYTES)
+        paths = sorted(
+            {
+                item["rfilename"]
+                for item in siblings
+                if isinstance(item, dict) and _valid_path(item.get("rfilename"))
+            }
+        )
+        return info["sha"].lower(), paths
+
+    resolved = await _modelscope_revision(
+        client, repository, _revision(revision or "HEAD")
+    )
+    return resolved, await _modelscope_paths(client, repository, resolved)
+
+
+async def _read_pinned_file(
+    client: httpx.AsyncClient,
+    provider: str,
+    repository: str,
+    revision: str,
+    path: str,
+    limit: int,
+) -> bytes:
+    if provider == "huggingface":
+        location = f"{_HUGGINGFACE}/datasets/{repository}/resolve/{revision}"
+        return await _get(
+            client,
+            f"{location}/{quote(path, safe='/')}",
+            _HUGGINGFACE_DOWNLOAD_HOSTS,
+            limit=limit,
+        )
+    return await _get(
+        client,
+        f"{_MODELSCOPE}/api/v1/datasets/{repository}/repo",
+        _MODELSCOPE_DOWNLOAD_HOSTS,
+        params={"Source": "SDK", "Revision": revision, "FilePath": path},
+        limit=limit,
+    )
+
+
+async def _read_dataset_card(
+    client: httpx.AsyncClient,
+    provider: str,
+    repository: str,
+    revision: str,
+    paths: list[str],
+) -> Optional[str]:
+    path = next((entry for entry in paths if entry.lower() == "readme.md"), None)
+    if path is None:
+        return None
+    try:
+        body = await _read_pinned_file(
+            client, provider, repository, revision, path, _MAX_README_BYTES
+        )
+        return body.decode("utf-8-sig")
+    except (
+        GatewayTimeoutException,
+        InvalidException,
+        NotFoundException,
+        ServiceUnavailableException,
+        UnicodeError,
+    ):
+        # A card is optional. A failed read should not hide the pinned files.
+        return None
+
+
 async def list_dataset_source_files(
     provider: str, repository: str, revision: Optional[str] = None
 ) -> dict:
     """Resolve a dataset revision and list its supported text files."""
     _validate_source(provider, repository)
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
-        if provider == "huggingface":
-            info = await _huggingface_info(
-                client, repository, _revision(revision) if revision else None
-            )
-            siblings = info.get("siblings")
-            if not isinstance(siblings, list):
-                raise _hub_failure()
-            if len(siblings) > _MAX_TREE_ENTRIES:
-                _raise_size_limit(_MAX_METADATA_BYTES)
-            files = sorted(
-                {
-                    item["rfilename"]
-                    for item in siblings
-                    if isinstance(item, dict) and _supported_file(item.get("rfilename"))
-                }
-            )
-            return {"revision": info["sha"].lower(), "files": files}
-
-        resolved = await _modelscope_revision(
-            client, repository, _revision(revision or "HEAD")
+        resolved, paths = await _resolve_hub_paths(
+            client, provider, repository, revision
         )
-        files = await _modelscope_files(client, repository, resolved)
-        return {"revision": resolved, "files": files}
+    return {
+        "revision": resolved,
+        "files": [path for path in paths if _supported_file(path)],
+    }
+
+
+async def inspect_dataset_source(
+    provider: str, repository: str, revision: Optional[str] = None
+) -> dict:
+    """Inspect a pinned repository's card and explicitly declared dataset splits."""
+    _validate_source(provider, repository)
+    async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
+        resolved, paths = await _resolve_hub_paths(
+            client, provider, repository, revision
+        )
+        readme = await _read_dataset_card(client, provider, repository, resolved, paths)
+    files = [path for path in paths if _supported_file(path)]
+    return {
+        "revision": resolved,
+        "files": files,
+        "readme": readme,
+        "configs": catalog_configs(readme, paths, files) if readme is not None else [],
+    }
 
 
 async def read_dataset_source_file(
@@ -406,22 +495,11 @@ async def read_dataset_source_file(
                 info = await _huggingface_info(client, repository, revision)
                 revision = info["sha"]
             revision = revision.lower()
-            location = f"{_HUGGINGFACE}/datasets/{repository}/resolve/{revision}"
-            raw = await _get(
-                client,
-                f"{location}/{quote(path, safe='/')}",
-                _HUGGINGFACE_DOWNLOAD_HOSTS,
-                limit=_MAX_FILE_BYTES,
-            )
         else:
             revision = await _modelscope_revision(client, repository, revision)
-            raw = await _get(
-                client,
-                f"{_MODELSCOPE}/api/v1/datasets/{repository}/repo",
-                _MODELSCOPE_DOWNLOAD_HOSTS,
-                params={"Source": "SDK", "Revision": revision, "FilePath": path},
-                limit=_MAX_FILE_BYTES,
-            )
+        raw = await _read_pinned_file(
+            client, provider, repository, revision, path, _MAX_FILE_BYTES
+        )
     try:
         content = raw.decode("utf-8")
     except UnicodeError as exc:

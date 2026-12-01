@@ -2,7 +2,13 @@ from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, Field as InputField, FiniteFloat, field_validator
+from pydantic import (
+    BaseModel,
+    Field as InputField,
+    FiniteFloat,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import Column, Double, JSON, String, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
@@ -91,13 +97,57 @@ class DatasetFileRequest(DatasetRepositoryRequest):
     path: str = InputField(min_length=1, max_length=512)
 
 
+class DatasetSourcePart(BaseModel):
+    path: str = InputField(min_length=1, max_length=512)
+    sha256: str = InputField(pattern=r"^[a-f0-9]{64}$")
+
+
 class DatasetSource(DatasetFileRequest):
     sha256: str = InputField(pattern=r"^[a-f0-9]{64}$")
+    config: Optional[str] = InputField(
+        None, min_length=1, max_length=128, exclude_if=lambda v: v is None
+    )
+    split: Optional[str] = InputField(
+        None, min_length=1, max_length=128, exclude_if=lambda v: v is None
+    )
+    files: Optional[list[DatasetSourcePart]] = InputField(
+        None, min_length=1, max_length=64, exclude_if=lambda v: v is None
+    )
+
+    @model_validator(mode="after")
+    def validate_manifest(self):
+        if self.files:
+            if (self.path, self.sha256) != (self.files[0].path, self.files[0].sha256):
+                raise ValueError(
+                    "The first dataset file must match the source path and digest"
+                )
+            if len({part.path for part in self.files}) != len(self.files):
+                raise ValueError("A dataset source cannot include the same file twice")
+        return self
+
+    def source_parts(self) -> list[DatasetSourcePart]:
+        return self.files or [DatasetSourcePart(path=self.path, sha256=self.sha256)]
 
 
 class DatasetSourceFiles(BaseModel):
     revision: str
     files: list[str]
+
+
+class DatasetCatalogSplit(BaseModel):
+    name: str
+    files: list[str]
+    unavailable: bool = False
+
+
+class DatasetCatalogConfig(BaseModel):
+    name: str
+    splits: list[DatasetCatalogSplit]
+
+
+class DatasetSourceCatalog(DatasetSourceFiles):
+    readme: Optional[str] = None
+    configs: list[DatasetCatalogConfig] = InputField(default_factory=list)
 
 
 class DatasetSourceFile(BaseModel):

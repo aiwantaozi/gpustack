@@ -273,3 +273,188 @@ async def test_restricted_repository_is_reported_as_unavailable(monkeypatch):
     )
     with pytest.raises(NotFoundException):
         await sources.list_dataset_source_files("huggingface", "safe/repo")
+
+
+@pytest.mark.asyncio
+async def test_catalog_uses_pinned_card_and_complete_split_file_sets(monkeypatch):
+    readme = """---
+configs:
+- config_name: default
+  data_files:
+  - split: train
+    path: [data/start.csv, data/**/*.jsonl]
+  - split: mixed
+    path: mixed/*
+  - split: missing
+    path: [data/start.csv, missing.csv]
+- config_name: chat
+  data_files:
+  - split: validation
+    path: validation.csv
+---
+# Pinned dataset card
+"""
+
+    def handle(request):
+        if request.url.path == "/api/datasets/team/sample/revision/stable":
+            return _payload(
+                {
+                    "sha": _COMMIT,
+                    "siblings": [
+                        {"rfilename": name}
+                        for name in (
+                            "README.md",
+                            "data/start.csv",
+                            "data/root.jsonl",
+                            "data/sub/shard.jsonl",
+                            "mixed/usable.csv",
+                            "mixed/unsupported.parquet",
+                            "validation.csv",
+                        )
+                    ],
+                }
+            )
+        assert request.url.path == f"/datasets/team/sample/resolve/{_COMMIT}/README.md"
+        return httpx.Response(200, stream=_Body(readme.encode()))
+
+    _mock_hub(monkeypatch, handle)
+    catalog = await sources.inspect_dataset_source(
+        "huggingface", "team/sample", "stable"
+    )
+    assert catalog["revision"] == _COMMIT
+    assert "# Pinned dataset card" in catalog["readme"]
+    assert "mixed/unsupported.parquet" not in catalog["files"]
+    assert catalog["configs"] == [
+        {
+            "name": "default",
+            "splits": [
+                {
+                    "name": "train",
+                    "files": [
+                        "data/start.csv",
+                        "data/root.jsonl",
+                        "data/sub/shard.jsonl",
+                    ],
+                    "unavailable": False,
+                },
+                {"name": "mixed", "files": [], "unavailable": True},
+                {"name": "missing", "files": [], "unavailable": True},
+            ],
+        },
+        {
+            "name": "chat",
+            "splits": [
+                {
+                    "name": "validation",
+                    "files": ["validation.csv"],
+                    "unavailable": False,
+                }
+            ],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "card",
+    [
+        None,
+        "# Dataset with no declared splits",
+        "---\nconfigs: [\n---\n# Bad metadata",
+        "---\nconfigs:\n- config_name: default\n  data_files: train.csv\n---",
+        "---\nfilename: &file train.csv\nconfigs:\n- config_name: default\n"
+        "  data_files:\n  - split: train\n    path: *file\n---",
+    ],
+)
+async def test_unusable_catalog_metadata_leaves_file_selection_available(
+    monkeypatch, card
+):
+    def handle(request):
+        if request.url.path == "/api/datasets/team/sample":
+            return _payload(
+                {
+                    "sha": _COMMIT,
+                    "siblings": [
+                        {"rfilename": "train.csv"},
+                        {"rfilename": "README.md"},
+                    ],
+                }
+            )
+        assert request.url.path.endswith(f"/resolve/{_COMMIT}/README.md")
+        if card is None:
+            return httpx.Response(404)
+        return httpx.Response(200, stream=_Body(card.encode()))
+
+    _mock_hub(monkeypatch, handle)
+    catalog = await sources.inspect_dataset_source("huggingface", "team/sample")
+    assert catalog["revision"] == _COMMIT
+    assert catalog["files"] == ["train.csv"]
+    assert catalog["configs"] == []
+
+
+@pytest.mark.asyncio
+async def test_modelscope_catalog_fetches_card_at_resolved_commit(monkeypatch):
+    def handle(request):
+        if request.url.path.endswith("/info/refs"):
+            return httpx.Response(200, stream=_Body(_advertisement((_COMMIT, "HEAD"))))
+        if request.url.path == "/api/v1/datasets/org/demo":
+            return _payload({"Code": 200, "Data": {"Id": 42, "Visibility": 5}})
+        if request.url.path == "/api/v1/datasets/42/repo/tree":
+            assert request.url.params["Revision"] == _COMMIT
+            return _payload(
+                {
+                    "Code": 200,
+                    "Data": {
+                        "TotalCount": 2,
+                        "Files": [
+                            {"Type": "blob", "Path": "README.md"},
+                            {"Type": "blob", "Path": "train.jsonl"},
+                        ],
+                    },
+                }
+            )
+        assert request.url.path == "/api/v1/datasets/org/demo/repo"
+        assert request.url.params["Revision"] == _COMMIT
+        assert request.url.params["FilePath"] == "README.md"
+        return httpx.Response(200, stream=_Body(b"# ModelScope dataset"))
+
+    _mock_hub(monkeypatch, handle)
+    assert await sources.inspect_dataset_source("modelscope", "org/demo") == {
+        "revision": _COMMIT,
+        "readme": "# ModelScope dataset",
+        "files": ["train.jsonl"],
+        "configs": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_catalog_marks_split_unavailable_when_it_requires_over_64_files(
+    monkeypatch,
+):
+    data = {
+        "sha": _COMMIT,
+        "siblings": [{"rfilename": "README.md"}]
+        + [{"rfilename": f"data/{index:03d}.csv"} for index in range(65)],
+    }
+    readme = b"""---
+configs:
+- config_name: default
+  data_files:
+  - split: train
+    path: data/*.csv
+---
+"""
+
+    def handle(request):
+        return (
+            _payload(data)
+            if "/api/" in request.url.path
+            else httpx.Response(200, stream=_Body(readme))
+        )
+
+    _mock_hub(monkeypatch, handle)
+    catalog = await sources.inspect_dataset_source("huggingface", "team/sample")
+    assert len(catalog["files"]) == 65
+    assert catalog["configs"][0]["splits"] == [
+        {"name": "train", "files": [], "unavailable": True}
+    ]

@@ -106,6 +106,13 @@ class DatasetRepositoryRequest(BaseModel):
     revision: Optional[str] = InputField(None, min_length=1, max_length=128)
 
 
+class DatasetSourceDirectoryRequest(DatasetRepositoryRequest):
+    provider: Literal["modelscope"]
+    revision: str = InputField(pattern=r"^[a-fA-F0-9]{40}$")
+    directory: str = InputField("", max_length=512)
+    page: int = InputField(1, ge=1)
+
+
 class DatasetFileRequest(DatasetRepositoryRequest):
     revision: str = InputField(min_length=1, max_length=128)
     path: str = InputField(min_length=1, max_length=512)
@@ -159,10 +166,21 @@ class DatasetCatalogConfig(BaseModel):
     splits: list[DatasetCatalogSplit]
 
 
+class DatasetSourceDirectory(BaseModel):
+    directories: list[str]
+    files: list[str]
+    file_sizes: dict[str, int]
+    page: int
+    total_pages: int
+
+
 class DatasetSourceCatalog(DatasetSourceFiles):
     readme: Optional[str] = None
     configs: list[DatasetCatalogConfig] = InputField(default_factory=list)
     file_sizes: dict[str, int] = InputField(default_factory=dict)
+    directory: Optional[DatasetSourceDirectory] = InputField(
+        None, exclude_if=lambda v: v is None
+    )
 
 
 class DatasetSourceFile(BaseModel):

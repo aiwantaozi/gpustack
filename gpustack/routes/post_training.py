@@ -33,6 +33,8 @@ from gpustack.schemas.post_training import (
     DatasetSourceBrowse,
     DatasetSourceBrowseResult,
     DatasetSourceCatalog,
+    DatasetSourceDirectory,
+    DatasetSourceDirectoryRequest,
     DatasetSourceFile,
     DatasetSourceFiles,
     DatasetSourceSearch,
@@ -59,6 +61,7 @@ from gpustack.server.post_training_dataset_sources import (
     browse_dataset_sources,
     inspect_dataset_source,
     list_dataset_source_files,
+    list_modelscope_dataset_directory,
     read_dataset_source_file,
     search_dataset_sources,
 )
@@ -340,6 +343,13 @@ async def discover_training_dataset_files(payload: DatasetRepositoryRequest):
 async def inspect_training_dataset_repository(payload: DatasetRepositoryRequest):
     return await inspect_dataset_source(
         payload.provider, payload.repository, payload.revision
+    )
+
+
+@router.post("/datasets/sources/directory", response_model=DatasetSourceDirectory)
+async def browse_training_dataset_directory(payload: DatasetSourceDirectoryRequest):
+    return await list_modelscope_dataset_directory(
+        payload.repository, payload.revision, payload.directory, payload.page
     )
 
 

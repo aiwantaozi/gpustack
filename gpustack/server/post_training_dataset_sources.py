@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from math import ceil
 from pathlib import PurePosixPath
 from typing import Optional, TypeGuard
 from urllib.parse import quote
@@ -274,9 +275,7 @@ async def _modelscope_revision(
     raise _public_source_missing()
 
 
-async def _modelscope_paths(
-    client: httpx.AsyncClient, repository: str, revision: str
-) -> dict[str, Optional[int]]:
+async def _modelscope_dataset_id(client: httpx.AsyncClient, repository: str) -> str:
     metadata = _modelscope_data(
         await _get(
             client,
@@ -289,43 +288,111 @@ async def _modelscope_paths(
     dataset_id = str(metadata.get("Id"))
     if not re.fullmatch(r"[1-9][0-9]{0,18}", dataset_id):
         raise _hub_failure()
+    return dataset_id
 
-    files = {}
-    url = f"{_MODELSCOPE}/api/v1/datasets/{dataset_id}/repo/tree"
-    for page in range(1, _MAX_TREE_ENTRIES // _TREE_PAGE_SIZE + 1):
-        data = _modelscope_data(
-            await _get(
-                client,
-                url,
-                _MODELSCOPE_HOSTS,
-                params={
-                    "Revision": revision,
-                    "Root": "/",
-                    "Recursive": "True",
-                    "PageNumber": page,
-                    "PageSize": _TREE_PAGE_SIZE,
-                },
-            )
+
+async def _modelscope_tree_page(
+    client: httpx.AsyncClient,
+    dataset_id: str,
+    revision: str,
+    page: int,
+    directory: str = "",
+    *,
+    recursive: bool = False,
+) -> tuple[int, list[dict]]:
+    data = _modelscope_data(
+        await _get(
+            client,
+            f"{_MODELSCOPE}/api/v1/datasets/{dataset_id}/repo/tree",
+            _MODELSCOPE_HOSTS,
+            params={
+                "Revision": revision,
+                "Root": f"/{directory}",
+                "Recursive": str(recursive),
+                "PageNumber": page,
+                "PageSize": _TREE_PAGE_SIZE,
+            },
         )
-        if not isinstance(data, dict) or not isinstance(data.get("Files"), list):
-            raise _hub_failure()
-        total = data.get("TotalCount")
-        if not isinstance(total, int) or total < 0:
-            raise _hub_failure()
-        if total > _MAX_TREE_ENTRIES:
-            _raise_size_limit(_MAX_METADATA_BYTES)
-        files.update(
-            {
-                item["Path"]: _nonnegative_int(item.get("Size"))
-                for item in data["Files"]
-                if isinstance(item, dict)
-                and item.get("Type") == "blob"
-                and _valid_path(item.get("Path"))
-            }
+    )
+    if not isinstance(data, dict) or not isinstance(data.get("Files"), list):
+        raise _hub_failure()
+    total = _nonnegative_int(data.get("TotalCount"))
+    if total is None or len(data["Files"]) > _TREE_PAGE_SIZE:
+        raise _hub_failure()
+    return total, [item for item in data["Files"] if isinstance(item, dict)]
+
+
+def _modelscope_tree_blobs(entries: list[dict]) -> dict[str, Optional[int]]:
+    return {
+        item["Path"]: _nonnegative_int(item.get("Size"))
+        for item in entries
+        if item.get("Type") == "blob" and _valid_path(item.get("Path"))
+    }
+
+
+async def _modelscope_paths(
+    client: httpx.AsyncClient, dataset_id: str, revision: str
+) -> Optional[dict[str, Optional[int]]]:
+    total, entries = await _modelscope_tree_page(
+        client, dataset_id, revision, 1, recursive=True
+    )
+    if total > _MAX_TREE_ENTRIES:
+        return None
+    files = _modelscope_tree_blobs(entries)
+    for page in range(2, ceil(total / _TREE_PAGE_SIZE) + 1):
+        page_total, entries = await _modelscope_tree_page(
+            client, dataset_id, revision, page, recursive=True
         )
-        if page * _TREE_PAGE_SIZE >= total:
-            return files
-    raise _hub_failure()
+        if page_total != total:
+            raise _hub_failure()
+        files.update(_modelscope_tree_blobs(entries))
+    return files
+
+
+async def _modelscope_directory(
+    client: httpx.AsyncClient,
+    dataset_id: str,
+    revision: str,
+    directory: str,
+    page: int,
+) -> dict:
+    total, entries = await _modelscope_tree_page(
+        client, dataset_id, revision, page, directory
+    )
+    # Tree API paths are repository-relative. This endpoint lists only direct
+    # children so each page can be displayed without resolving descendants.
+    children = [
+        item
+        for item in entries
+        if _valid_path(item.get("Path"))
+        and item["Path"].rpartition("/")[0] == directory
+    ]
+    blobs = _modelscope_tree_blobs(children)
+    files = sorted(path for path in blobs if _supported_file(path))
+    return {
+        "directories": sorted(
+            {item["Path"] for item in children if item.get("Type") == "tree"}
+        ),
+        "files": files,
+        "file_sizes": {path: blobs[path] for path in files if blobs[path] is not None},
+        "page": page,
+        "total_pages": max(1, ceil(total / _TREE_PAGE_SIZE)),
+    }
+
+
+async def list_modelscope_dataset_directory(
+    repository: str, revision: str, directory: str, page: int
+) -> dict:
+    _validate_source("modelscope", repository)
+    if not _COMMIT.fullmatch(revision):
+        raise InvalidException(message="Choose a pinned dataset revision")
+    if directory and not _valid_path(directory):
+        raise InvalidException(message="Choose a valid dataset directory")
+    async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
+        dataset_id = await _modelscope_dataset_id(client, repository)
+        return await _modelscope_directory(
+            client, dataset_id, revision.lower(), directory, page
+        )
 
 
 async def search_dataset_sources(provider: str, query: str) -> list[str]:
@@ -494,7 +561,7 @@ async def _resolve_hub_paths(
     revision: Optional[str],
     *,
     files_metadata: bool = False,
-) -> tuple[str, dict[str, Optional[int]]]:
+) -> tuple[str, dict[str, Optional[int]], Optional[dict]]:
     if provider == "huggingface":
         info = await _huggingface_info(
             client,
@@ -512,12 +579,23 @@ async def _resolve_hub_paths(
             for item in siblings
             if isinstance(item, dict) and _valid_path(item.get("rfilename"))
         }
-        return info["sha"].lower(), paths
+        return info["sha"].lower(), paths, None
 
     resolved = await _modelscope_revision(
         client, repository, _revision(revision or "HEAD")
     )
-    return resolved, await _modelscope_paths(client, repository, resolved)
+    dataset_id = await _modelscope_dataset_id(client, repository)
+    paths = await _modelscope_paths(client, dataset_id, resolved)
+    if paths is not None:
+        return resolved, paths, None
+    if not files_metadata:
+        _raise_size_limit(_MAX_METADATA_BYTES)
+    directory = await _modelscope_directory(client, dataset_id, resolved, "", 1)
+    return (
+        resolved,
+        {path: directory["file_sizes"].get(path) for path in directory["files"]},
+        directory,
+    )
 
 
 async def _read_pinned_file(
@@ -577,7 +655,7 @@ async def list_dataset_source_files(
     """Resolve a dataset revision and list its supported text files."""
     _validate_source(provider, repository)
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
-        resolved, entries = await _resolve_hub_paths(
+        resolved, entries, _ = await _resolve_hub_paths(
             client, provider, repository, revision
         )
     return {
@@ -592,11 +670,17 @@ async def inspect_dataset_source(
     """Inspect a pinned repository's card and explicitly declared dataset splits."""
     _validate_source(provider, repository)
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
-        resolved, entries = await _resolve_hub_paths(
+        resolved, entries, directory = await _resolve_hub_paths(
             client, provider, repository, revision, files_metadata=True
         )
         paths = sorted(entries)
-        readme = await _read_dataset_card(client, provider, repository, resolved, paths)
+        readme = await _read_dataset_card(
+            client,
+            provider,
+            repository,
+            resolved,
+            ["README.md"] if directory else paths,
+        )
     files = [path for path in paths if _supported_file(path)]
     return {
         "revision": resolved,
@@ -605,7 +689,10 @@ async def inspect_dataset_source(
             path: entries[path] for path in files if entries[path] is not None
         },
         "readme": readme,
-        "configs": catalog_configs(readme, paths, files) if readme is not None else [],
+        "configs": (
+            catalog_configs(readme, paths, files) if readme and not directory else []
+        ),
+        **({"directory": directory} if directory else {}),
     }
 
 

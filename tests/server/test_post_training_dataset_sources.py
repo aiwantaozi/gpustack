@@ -570,3 +570,89 @@ configs:
     assert catalog["configs"][0]["splits"] == [
         {"name": "train", "files": [], "unavailable": True}
     ]
+
+
+@pytest.mark.asyncio
+async def test_large_modelscope_catalog_browses_one_directory_page_at_a_time(
+    monkeypatch,
+):
+    tree_requests = []
+
+    def handle(request):
+        if request.url.path.endswith("/info/refs"):
+            return httpx.Response(200, stream=_Body(_advertisement((_COMMIT, "HEAD"))))
+        if request.url.path == "/api/v1/datasets/org/large":
+            return _payload({"Code": 200, "Data": {"Id": 42, "Visibility": 5}})
+        if request.url.path == "/api/v1/datasets/org/large/repo":
+            assert request.url.params["Revision"] == _COMMIT
+            assert request.url.params["FilePath"] == "README.md"
+            return httpx.Response(200, stream=_Body(b"# Large dataset"))
+        assert request.url.path == "/api/v1/datasets/42/repo/tree"
+        params = request.url.params
+        assert params["Revision"] == _COMMIT
+        tree_requests.append(
+            (params["Root"], params["Recursive"], params["PageNumber"])
+        )
+        if params["Recursive"] == "True":
+            data = {"TotalCount": 18325, "Files": []}
+        elif params["Root"] == "/":
+            data = {
+                "TotalCount": 4,
+                "Files": [
+                    {"Path": "images", "Type": "tree"},
+                    {"Path": "README.md", "Type": "blob"},
+                    {"Path": "data.json", "Type": "blob", "Size": 114122727},
+                    {"Path": "asset.png", "Type": "blob", "Size": 132},
+                ],
+            }
+        else:
+            assert params["Root"] == "/images"
+            assert params["PageNumber"] == "2"
+            data = {
+                "TotalCount": 101,
+                "Files": [{"Path": "images/sample.jsonl", "Type": "blob", "Size": 20}],
+            }
+        return _payload({"Code": 200, "Data": data})
+
+    _mock_hub(monkeypatch, handle)
+    catalog = await sources.inspect_dataset_source("modelscope", "org/large")
+    assert catalog["revision"] == _COMMIT
+    assert catalog["readme"] == "# Large dataset"
+    assert catalog["configs"] == []
+    assert catalog["files"] == ["data.json"]
+    assert catalog["directory"] == {
+        "directories": ["images"],
+        "files": ["data.json"],
+        "file_sizes": {"data.json": 114122727},
+        "page": 1,
+        "total_pages": 1,
+    }
+    assert await sources.list_modelscope_dataset_directory(
+        "org/large", _COMMIT, "images", 2
+    ) == {
+        "directories": [],
+        "files": ["images/sample.jsonl"],
+        "file_sizes": {"images/sample.jsonl": 20},
+        "page": 2,
+        "total_pages": 2,
+    }
+    assert tree_requests == [
+        ("/", "True", "1"),
+        ("/", "False", "1"),
+        ("/images", "False", "2"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_modelscope_directory_requires_valid_path_and_pinned_revision(
+    monkeypatch,
+):
+    _mock_hub(monkeypatch, lambda _: pytest.fail("invalid directory reached the Hub"))
+    with pytest.raises(InvalidException):
+        await sources.list_modelscope_dataset_directory(
+            "org/large", _COMMIT, "../images", 1
+        )
+    with pytest.raises(InvalidException):
+        await sources.list_modelscope_dataset_directory(
+            "org/large", "master", "images", 1
+        )

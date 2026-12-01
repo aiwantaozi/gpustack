@@ -83,6 +83,55 @@ async def test_agentic_recipe_can_use_its_own_tool_calling_model(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_opd_recipe_advertises_configured_teacher_and_students(monkeypatch):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora,opd")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_MODEL_ID", "owner/global")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_OPD_MODEL_ID", "owner/student")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_OPD_MODEL_IDS", "owner/other-student")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", " ")
+    assert "opd" not in {
+        row["id"] for row in await post_training.list_training_recipes()
+    }
+
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", "owner/teacher")
+    recipes = {row["id"]: row for row in await post_training.list_training_recipes()}
+    assert recipes["opd"]["model_id"] == "owner/student"
+    assert recipes["opd"]["model_ids"] == ["owner/student", "owner/other-student"]
+    assert recipes["opd"]["teacher_model_id"] == "owner/teacher"
+    assert "teacher_model_id" not in recipes["sft-lora"]
+    assert recipes["sft-lora"]["model_id"] == "owner/global"
+
+
+@pytest.mark.asyncio
+async def test_create_opd_job_persists_configured_teacher(monkeypatch):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "opd")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_OPD_MODEL_ID", "owner/student")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", "owner/teacher")
+    dataset = PostTrainingDataset(
+        name="Distillation prompts",
+        rows=_ROWS,
+        validation_rows=[],
+        owner_principal_id=4,
+    )
+    session = SimpleNamespace(get=AsyncMock(return_value=dataset))
+    ctx = SimpleNamespace(current_principal_id=4)
+    monkeypatch.setattr(post_training, "assert_resource_visible", Mock())
+    monkeypatch.setattr(
+        post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
+    )
+    monkeypatch.setattr(
+        post_training, "_saved", AsyncMock(side_effect=lambda _, job: job)
+    )
+    job = await post_training.create_training_job(
+        PostTrainingJobCreate(name="OPD smoke", dataset_id=3, recipe="opd"),
+        session,
+        ctx,
+    )
+    assert job.model_id == "owner/student"
+    assert job.teacher_model_id == "owner/teacher"
+
+
+@pytest.mark.asyncio
 async def test_recipe_models_keep_default_and_expose_only_configured_alternatives(
     monkeypatch,
 ):

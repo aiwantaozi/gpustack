@@ -102,10 +102,15 @@ worker_router = APIRouter(dependencies=[Depends(_require_enabled)])
 
 
 def _configured_model(recipe: str) -> str:
-    if recipe == "agentic-grpo":
-        agentic_model = os.getenv("GPUSTACK_POST_TRAINING_AGENTIC_MODEL_ID")
-        if agentic_model:
-            return agentic_model
+    recipe_model_vars = {
+        "agentic-grpo": "GPUSTACK_POST_TRAINING_AGENTIC_MODEL_ID",
+        "opd": "GPUSTACK_POST_TRAINING_OPD_MODEL_ID",
+    }
+    variable = recipe_model_vars.get(recipe)
+    if variable:
+        model = os.getenv(variable, "").strip()
+        if model:
+            return model
     return os.getenv(
         "GPUSTACK_POST_TRAINING_MODEL_ID", "HuggingFaceTB/SmolLM2-135M-Instruct"
     )
@@ -120,7 +125,7 @@ def _configured_models(recipe: str) -> list[str]:
 
 
 def _teacher_model() -> Optional[str]:
-    return os.getenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID") or None
+    return os.getenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", "").strip() or None
 
 
 def _enabled_recipes() -> dict[str, str]:
@@ -296,9 +301,10 @@ async def list_training_recipes():
     recipes = []
     for key, name in _enabled_recipes().items():
         models = _configured_models(key)
-        recipes.append(
-            {"id": key, "name": name, "model_id": models[0], "model_ids": models}
-        )
+        recipe = {"id": key, "name": name, "model_id": models[0], "model_ids": models}
+        if key == "opd":
+            recipe["teacher_model_id"] = _teacher_model()
+        recipes.append(recipe)
     return recipes
 
 

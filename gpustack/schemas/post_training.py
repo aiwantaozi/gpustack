@@ -246,6 +246,9 @@ class PostTrainingRecipe(BaseModel):
     name: str
     model_id: str
     model_ids: list[str] = InputField(default_factory=list)
+    teacher_model_id: Optional[str] = InputField(
+        None, exclude_if=lambda value: value is None
+    )
 
 
 class PostTrainingJobCreate(BaseModel):

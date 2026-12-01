@@ -1,3 +1,4 @@
+import re
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Annotated, Literal, Optional
@@ -14,10 +15,25 @@ from sqlalchemy import Column, Double, JSON, String, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
+from gpustack.schemas.common import UTCDateTime
 
 RecipeName = Literal["sft-lora", "grpo", "opd", "dpo", "agentic-grpo"]
 ReportState = Literal["running", "succeeded", "failed", "cancelled"]
 EvaluationMethod = Literal["text", "json", "numeric", "preference", "tool"]
+TrainingModelSource = Literal["huggingface", "modelscope", "local_path"]
+TrainingQueueReason = Literal[
+    "no_training_worker",
+    "worker_unavailable",
+    "no_cuda_worker",
+    "inference_busy",
+    "training_busy",
+    "waiting_for_assignment",
+]
+TRAINING_LOG_LIMIT = 65536
+
+_MODEL_REPOSITORY = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}"
+)
 
 
 class TrainingMessage(BaseModel):
@@ -77,6 +93,7 @@ class TrainingRecord(BaseModel):
 
 
 DatasetSplit = Literal["rows", "validation_rows", "evaluation_rows"]
+DatasetStatusFilter = Literal["active", "archived", "all"]
 DatasetSourceProvider = Literal["huggingface", "modelscope"]
 DatasetSourceSort = Literal["trending", "likes", "downloads", "updated"]
 
@@ -208,6 +225,28 @@ class PostTrainingDatasetCreate(BaseModel):
     sources: Optional[dict[DatasetSplit, DatasetSource]] = None
 
 
+class PostTrainingDatasetUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = InputField(default=None, min_length=1, max_length=120)
+    archived: Optional[bool] = InputField(default=None, strict=True)
+
+    @field_validator("name")
+    @classmethod
+    def nonblank_name(cls, name: Optional[str]) -> Optional[str]:
+        if name is None:
+            return None
+        if not name.strip():
+            raise ValueError("Dataset name must not be blank")
+        return name.strip()
+
+    @model_validator(mode="after")
+    def require_change(self):
+        if self.name is None and self.archived is None:
+            raise ValueError("Specify a dataset name or archive state")
+        return self
+
+
 class PostTrainingDataset(SQLModel, BaseModelMixin, table=True):
     __tablename__ = "post_training_datasets"
 
@@ -216,6 +255,7 @@ class PostTrainingDataset(SQLModel, BaseModelMixin, table=True):
         default=None, foreign_key="principals.id", ondelete="SET NULL"
     )
     name: str = Field(max_length=120)
+    archived_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
     sources: Optional[dict] = Field(default=None, sa_column=Column(JSON))
     row_count: int
     validation_row_count: int
@@ -232,6 +272,7 @@ class PostTrainingDatasetPublic(BaseModel):
     validation_row_count: int
     evaluation_row_count: int
     created_at: datetime
+    archived_at: Optional[datetime] = None
 
     sources: Optional[dict[DatasetSplit, DatasetSource]] = None
 
@@ -242,7 +283,7 @@ class PostTrainingDatasetInput(BaseModel):
     validation_rows: list[TrainingRecord]
 
 
-class OpdOptions(BaseModel):
+class LoraTrainingOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     learning_rate: FiniteFloat = InputField(0.0002, ge=1e-7, le=0.01)
@@ -250,10 +291,18 @@ class OpdOptions(BaseModel):
     gradient_accumulation_steps: int = InputField(1, ge=1, le=32)
     lora_rank: int = InputField(8, ge=1, le=64)
     lora_alpha: int = InputField(16, ge=1, le=128)
+
+
+class OpdOptions(LoraTrainingOptions):
     max_completion_length: int = InputField(96, ge=1, le=512)
     temperature: FiniteFloat = InputField(1.0, ge=0.1, le=2)
     top_p: FiniteFloat = InputField(1.0, ge=0.05, le=1)
     beta: FiniteFloat = InputField(0.5, ge=0, le=1)
+
+
+class DpoOptions(LoraTrainingOptions):
+    max_length: int = InputField(1024, ge=64, le=4096)
+    beta: FiniteFloat = InputField(0.1, ge=0.0001, le=1)
 
 
 class PostTrainingRecipe(BaseModel):
@@ -267,6 +316,32 @@ class PostTrainingRecipe(BaseModel):
     opd_options: Optional[OpdOptions] = InputField(
         None, exclude_if=lambda value: value is None
     )
+    dpo_options: Optional[DpoOptions] = InputField(
+        None, exclude_if=lambda value: value is None
+    )
+
+
+def _validate_model_reference(
+    field: str, model_id: Optional[str], source: TrainingModelSource
+) -> None:
+    if model_id is None:
+        raise ValueError(f"{field}_id is required with {field}_source")
+    if source == "local_path":
+        parts = model_id.removesuffix("/").split("/")[1:]
+        if (
+            not model_id.startswith("/")
+            or not parts
+            or {"", ".", ".."}.intersection(parts)
+            or "\\" in model_id
+            or "%" in model_id
+            or any(
+                ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
+                for char in model_id
+            )
+        ):
+            raise ValueError(f"{field}_id must be an absolute model directory path")
+    elif not _MODEL_REPOSITORY.fullmatch(model_id):
+        raise ValueError(f"{field}_id must be a repository ID in owner/name form")
 
 
 class PostTrainingJobCreate(BaseModel):
@@ -274,14 +349,36 @@ class PostTrainingJobCreate(BaseModel):
     dataset_id: int = InputField(gt=0)
     recipe: RecipeName
     model_id: Optional[str] = InputField(None, min_length=1, max_length=512)
+    model_source: Optional[TrainingModelSource] = None
+    teacher_model_id: Optional[str] = InputField(None, min_length=1, max_length=512)
+    teacher_model_source: Optional[TrainingModelSource] = None
     cluster_id: Optional[int] = InputField(None, gt=0)
     max_steps: int = InputField(default=5, ge=1, le=200)
     opd_options: Optional[OpdOptions] = None
+    dpo_options: Optional[DpoOptions] = None
 
     @model_validator(mode="after")
-    def validate_opd_options(self):
+    def validate_model_selections(self):
+        if self.model_source is not None:
+            _validate_model_reference("model", self.model_id, self.model_source)
+
+        if self.teacher_model_id is None and self.teacher_model_source is None:
+            return self
+        if self.recipe != "opd":
+            raise ValueError("Teacher models require the OPD recipe")
+        if self.teacher_model_source is None:
+            raise ValueError("teacher_model_source is required with teacher_model_id")
+        _validate_model_reference(
+            "teacher_model", self.teacher_model_id, self.teacher_model_source
+        )
+        return self
+
+    @model_validator(mode="after")
+    def validate_recipe_options(self):
         if self.opd_options is not None and self.recipe != "opd":
             raise ValueError("OPD options require the OPD recipe")
+        if self.dpo_options is not None and self.recipe != "dpo":
+            raise ValueError("DPO options require the DPO recipe")
         return self
 
 
@@ -302,8 +399,17 @@ class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
     name: str = Field(max_length=120)
     recipe: str = Field(max_length=32)
     model_id: str = Field(max_length=512)
+    model_source: Optional[TrainingModelSource] = Field(
+        default=None, sa_column=Column(String(16))
+    )
     teacher_model_id: Optional[str] = Field(default=None, max_length=512)
+    teacher_model_source: Optional[TrainingModelSource] = Field(
+        default=None, sa_column=Column(String(16))
+    )
     opd_options: Optional[dict[str, float | int]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    dpo_options: Optional[dict[str, float | int]] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
     max_steps: int
@@ -353,11 +459,17 @@ class PostTrainingJobPublic(BaseModel):
     name: str
     dataset_id: int
     evaluation_row_count: Optional[int] = None
+    queue_reason: Optional[TrainingQueueReason] = None
     cluster_id: Optional[int]
     recipe: RecipeName
     model_id: str
+    model_source: Optional[TrainingModelSource] = None
     teacher_model_id: Optional[str]
+    teacher_model_source: Optional[TrainingModelSource] = None
     opd_options: Optional[OpdOptions] = InputField(
+        None, exclude_if=lambda value: value is None
+    )
+    dpo_options: Optional[DpoOptions] = InputField(
         None, exclude_if=lambda value: value is None
     )
     max_steps: int
@@ -414,6 +526,7 @@ class PostTrainingWorkerReport(PostTrainingClaimRequest):
     trajectories: list[TrainingTrajectoryEvent] = InputField(
         default_factory=list, max_length=MAX_TRAJECTORY_EVENTS
     )
+    logs: Optional[str] = InputField(None, max_length=TRAINING_LOG_LIMIT)
     artifact: Optional[RelativeOutput] = None
     checkpoint: Optional[RelativeOutput] = None
     error: Optional[str] = InputField(None, max_length=2000)

@@ -1,12 +1,18 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.api.exceptions import InvalidException, NotFoundException
+from gpustack.api.exceptions import (
+    ConflictException,
+    InvalidException,
+    NotFoundException,
+)
 from gpustack.routes import post_training
 from gpustack.schemas.post_training import (
     DatasetFileRequest,
@@ -16,6 +22,8 @@ from gpustack.schemas.post_training import (
     DatasetSourceSearch,
     PostTrainingDataset,
     PostTrainingDatasetCreate,
+    PostTrainingJob,
+    PostTrainingJobCreate,
 )
 
 _SOURCE = {
@@ -35,6 +43,185 @@ def _context(owner):
     return SimpleNamespace(
         user=None, is_platform_admin=False, current_principal_id=owner
     )
+
+
+@pytest_asyncio.fixture
+async def dataset_session():
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(PostTrainingDataset.__table__.create)
+        async with AsyncSession(engine) as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dataset_archive_restore_and_rename_keep_the_saved_input(
+    dataset_session, monkeypatch
+):
+    session = dataset_session
+    owner = _context(1)
+
+    def sft_row(prompt):
+        return {
+            "messages": _prompt(prompt)["messages"]
+            + [{"role": "assistant", "content": "Response"}]
+        }
+
+    saved = await post_training.create_training_dataset(
+        PostTrainingDatasetCreate(
+            name="Fixture",
+            rows=[sft_row("Train")],
+            validation_rows=[sft_row("検証")],
+            evaluation_rows=[_prompt("Held-out") | {"answer": "Reference"}],
+            sources={"validation_rows": _SOURCE},
+        ),
+        session,
+        owner,
+    )
+    identifier, original_rows = saved.id, saved.rows
+    patch = post_training.PostTrainingDatasetUpdate
+    with pytest.raises(NotFoundException):
+        await post_training.update_training_dataset(
+            identifier, patch(archived=True), session, _context(2)
+        )
+    archived = await post_training.update_training_dataset(
+        identifier, patch(name=" Renamed ", archived=True), session, owner
+    )
+    assert archived.id == identifier
+    assert archived.name == "Renamed"
+    assert archived.archived_at is not None
+    assert archived.rows == original_rows
+    assert archived.sources == {"validation_rows": _SOURCE}
+    timestamp = archived.archived_at
+    archived = await post_training.update_training_dataset(
+        identifier, patch(archived=True), session, owner
+    )
+    assert archived.archived_at == timestamp
+    assert await post_training.list_training_datasets(session, owner) == []
+    for status in ("archived", "all"):
+        results = await post_training.list_training_datasets(
+            session, owner, status=status
+        )
+        assert [dataset.id for dataset in results] == [identifier]
+        assert (
+            await post_training.list_training_datasets(
+                session, _context(2), status=status
+            )
+            == []
+        )
+
+    preview = await post_training.preview_training_dataset(
+        identifier, session, owner, split="validation_rows"
+    )
+    assert preview.total == 1
+    assert preview.source.model_dump() == _SOURCE
+
+    existing_job = PostTrainingJob(
+        id=8,
+        name="Existing run",
+        dataset_id=identifier,
+        recipe="sft-lora",
+        model_id="owner/model",
+        max_steps=1,
+        attempt=2,
+        state="claimed",
+        created_at=saved.created_at,
+        updated_at=saved.updated_at,
+    )
+    claim = await post_training._claim_payload(session, existing_job)
+    assert claim["dataset"].id == identifier
+    assert claim["dataset"].rows[0].messages[0].content == "Train"
+    monkeypatch.setattr(
+        post_training, "_visible_job", AsyncMock(return_value=existing_job)
+    )
+    detail = await post_training.get_training_job(8, session, owner)
+    assert detail.evaluation_row_count == 1
+
+    job = PostTrainingJobCreate(name="Job", dataset_id=identifier, recipe="sft-lora")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora")
+    cluster = AsyncMock(return_value=SimpleNamespace(id=3))
+    monkeypatch.setattr(post_training, "_target_cluster", cluster)
+    with pytest.raises(ConflictException) as error:
+        await post_training.create_training_job(job, session, owner)
+    assert "archived" in error.value.message
+    cluster.assert_not_awaited()
+    with pytest.raises(NotFoundException):
+        await post_training.create_training_job(job, session, _context(2))
+
+    restored = await post_training.update_training_dataset(
+        identifier, patch(archived=False), session, owner
+    )
+    assert restored.archived_at is None
+    assert [
+        dataset.id
+        for dataset in await post_training.list_training_datasets(session, owner)
+    ] == [identifier]
+    monkeypatch.setattr(
+        post_training, "_saved", AsyncMock(side_effect=lambda _, obj: obj)
+    )
+    created = await post_training.create_training_job(job, session, owner)
+    assert created.dataset_id == identifier
+
+
+@pytest.mark.asyncio
+async def test_dataset_download_exports_the_entire_saved_split_for_its_owner(
+    dataset_session,
+):
+    session = dataset_session
+    owner = _context(1)
+    saved = await post_training.create_training_dataset(
+        PostTrainingDatasetCreate(
+            name="任意の名前",
+            rows=[_prompt("Train")],
+            evaluation_rows=[
+                _prompt("First\nline") | {"answer": "検証", "critical": True},
+                _prompt("Second") | {"answer": "Reference", "facts": {"key": "val"}},
+            ],
+        ),
+        session,
+        owner,
+    )
+    identifier = saved.id
+    await post_training.update_training_dataset(
+        identifier,
+        post_training.PostTrainingDatasetUpdate(archived=True),
+        session,
+        owner,
+    )
+    response = await post_training.download_training_dataset(
+        identifier, session, owner, split="evaluation_rows"
+    )
+    assert response.media_type == "application/x-ndjson"
+    assert response.headers["content-disposition"] == (
+        f'attachment; filename="dataset-{identifier}-evaluation.jsonl"'
+    )
+    assert response.headers["cache-control"] == "private, no-store"
+    text = response.body.decode("utf-8")
+    assert "検証" in text
+    assert text.endswith("\n")
+    assert [json.loads(line) for line in text.splitlines()] == [
+        {key: value for key, value in row.items() if value is not None}
+        for row in saved.evaluation_rows
+    ]
+    with pytest.raises(NotFoundException):
+        await post_training.download_training_dataset(
+            identifier, session, _context(2), split="evaluation_rows"
+        )
+    with pytest.raises(NotFoundException):
+        await post_training.download_training_dataset(
+            identifier, session, owner, split="validation_rows"
+        )
+
+
+@pytest.mark.parametrize(
+    "changes", [{}, {"name": " "}, {"rows": []}, {"archived": None}]
+)
+def test_dataset_patch_requires_a_supported_change(changes):
+    with pytest.raises(ValidationError):
+        post_training.PostTrainingDatasetUpdate(**changes)
 
 
 @pytest.mark.asyncio

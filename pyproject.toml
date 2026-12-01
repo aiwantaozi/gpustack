@@ -71,6 +71,10 @@ dependencies = [
     # Usage export, xlsx path only (CSV needs nothing beyond the stdlib).
     # Pure Python, no build step.
     "xlsxwriter>=3.2.9",
+    # Reproducible IFEval and MATH-500 scoring.
+    "langdetect==1.0.9",
+    "nltk==3.10.4",
+    "math-verify[antlr4_13_2]==0.9.0",
     # Minimum transitive versions also apply to wheel installations.
     "anyio>=4.14.2",
     "filelock>=4.2.1",

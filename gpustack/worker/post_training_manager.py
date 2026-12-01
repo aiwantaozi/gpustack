@@ -26,10 +26,12 @@ from gpustack_runtime.deployer import (
 from gpustack.schemas.post_training import (
     MAX_TRAJECTORY_EVENTS,
     MAX_TRAJECTORY_LINE_BYTES,
+    TRAINING_LOG_LIMIT,
     TrainingTrajectoryEvent,
 )
 from gpustack.utils.post_training import is_training_worker
 from gpustack.utils.runtime import transform_workload_plan
+from gpustack.worker.container_logs import _read_runtime_logs
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,28 @@ TERMINAL_WORKLOAD_STATES = {
     WorkloadStatusStateEnum.INACTIVE,
     WorkloadStatusStateEnum.FAILED,
 }
+
+
+def _workload_log_tail(name: str) -> str | None:
+    try:
+        stream = _read_runtime_logs(name=name, tail=250, timestamps=True, follow=False)
+        try:
+            chunks = (stream,) if isinstance(stream, (str, bytes)) else stream
+            tail = ""
+            for chunk in chunks:
+                if isinstance(chunk, bytes):
+                    chunk = chunk.decode("utf-8", errors="replace")
+                tail = (tail + chunk[-TRAINING_LOG_LIMIT:])[-TRAINING_LOG_LIMIT:]
+            return tail or None
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                close()
+    except Exception:
+        logger.debug(
+            "Could not read the training workload log for %s", name, exc_info=True
+        )
+        return None
 
 
 def _points(path: Path, attempt: int) -> list[dict]:
@@ -159,11 +183,13 @@ class PostTrainingManager:
         output = root / "output"
         workload = get_workload(name)
         if job["state"] in {"cancelling", "cancel_requested"}:
+            logs = None
             if workload is not None:
+                logs = _workload_log_tail(name)
                 delete_workload(name)
                 if get_workload(name) is not None:
                     return
-            self._report(client, worker.id, job, "cancelled", output)
+            self._report(client, worker.id, job, "cancelled", output, logs=logs)
             return
         if workload is None:
             if inputs.exists():
@@ -187,7 +213,9 @@ class PostTrainingManager:
                     )
             return
         if workload.state not in TERMINAL_WORKLOAD_STATES:
-            self._report(client, worker.id, job, "running", output)
+            self._report(
+                client, worker.id, job, "running", output, logs=_workload_log_tail(name)
+            )
             return
         self._finish(client, worker.id, job, workload, name, output)
 
@@ -199,6 +227,7 @@ class PostTrainingManager:
         inputs.mkdir(parents=True, mode=0o700)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
         (output / "result.json").unlink(missing_ok=True)
+        (output / "training-error.txt").unlink(missing_ok=True)
         config = inputs / "job.json"
         config.write_text(json.dumps(job), encoding="utf-8")
         config.chmod(0o600)
@@ -244,6 +273,15 @@ class PostTrainingManager:
         )
         if failed_exit:
             error += f" (code {failed_exit.exit_code})"
+            error_file = output / "training-error.txt"
+            if error_file.is_file() and not error_file.is_symlink():
+                try:
+                    with error_file.open(encoding="utf-8") as stream:
+                        error = stream.read(500).strip() or error
+                except (OSError, UnicodeError):
+                    logger.warning(
+                        "Could not read training input error for job %s", job["id"]
+                    )
         elif workload.state == WorkloadStatusStateEnum.INACTIVE:
             try:
                 result = json.loads(
@@ -263,7 +301,16 @@ class PostTrainingManager:
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error = f"Training artifact could not be verified: {exc}"
         # Upload/read the terminal state before removing diagnostic data.
-        self._report(client, worker_id, job, state, output, artifact, error)
+        self._report(
+            client,
+            worker_id,
+            job,
+            state,
+            output,
+            artifact,
+            error,
+            logs=_workload_log_tail(name),
+        )
         delete_workload(name)
 
     @staticmethod
@@ -296,7 +343,9 @@ class PostTrainingManager:
             response.raise_for_status()
 
     @staticmethod
-    def _report(client, worker_id, job, state, output, artifact=None, error=None):
+    def _report(
+        client, worker_id, job, state, output, artifact=None, error=None, logs=None
+    ):
         response = client.post(
             "/post-training/worker/report",
             json={
@@ -311,6 +360,7 @@ class PostTrainingManager:
                 "checkpoint": _checkpoint(output),
                 "artifact": artifact,
                 "error": error,
+                "logs": logs,
             },
         )
         response.raise_for_status()

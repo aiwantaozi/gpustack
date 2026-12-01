@@ -57,6 +57,7 @@ from gpustack.routes import (
     prometheus,
     post_training,
     post_training_candidates,
+    post_training_eval_tasks,
     gpu_instance_persistent_volume_types,
     gpu_instance_persistent_volumes,
     gpu_instance_types,
@@ -461,6 +462,11 @@ admin_routers = [
     {
         "router": post_training_candidates.router,
         "prefix": "/post-training",
+        "tags": ["Post-training"],
+    },
+    {
+        "router": post_training_eval_tasks.router,
+        "prefix": "/post-training/evaluations",
         "tags": ["Post-training"],
     },
     {

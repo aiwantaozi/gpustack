@@ -48,6 +48,10 @@ from gpustack.security import (
 from gpustack.server.app import create_app
 from gpustack.extension import plugin_needs_instantiation
 from gpustack.server.passwords import set_password
+from gpustack.server.post_training_eval_tasks import (
+    EvaluationTaskController,
+    evaluation_tasks_enabled,
+)
 from gpustack.server.services import provision_bootstrap_admin_orgs
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
@@ -1711,6 +1715,8 @@ class Server:
 
         # Controllers
         self._start_controllers()
+        if evaluation_tasks_enabled():
+            self._create_async_task(EvaluationTaskController().start())
 
         # Extension plugins' leader-only tasks (reconcilers that need a
         # single writer). Same lifecycle as the tasks above: started on

@@ -1,6 +1,8 @@
 """REST endpoints for dedicated-worker post-training jobs."""
 
+import json
 import os
+from datetime import datetime, timezone
 from hashlib import file_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -9,7 +11,7 @@ from zipfile import is_zipfile
 
 import aiofiles
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import load_only
 from sqlmodel import col, select
@@ -39,6 +41,8 @@ from gpustack.schemas.post_training import (
     DatasetSourceFiles,
     DatasetSourceSearch,
     DatasetSplit,
+    DatasetStatusFilter,
+    DpoOptions,
     OpdOptions,
     PostTrainingClaim,
     PostTrainingClaimRequest,
@@ -46,6 +50,7 @@ from gpustack.schemas.post_training import (
     PostTrainingDatasetCreate,
     PostTrainingDatasetInput,
     PostTrainingDatasetPublic,
+    PostTrainingDatasetUpdate,
     PostTrainingJob,
     PostTrainingJobCreate,
     PostTrainingJobPublic,
@@ -53,6 +58,7 @@ from gpustack.schemas.post_training import (
     PostTrainingRecipe,
     PostTrainingWorkerReport,
     TrainingMetricPublic,
+    TrainingQueueReason,
     TrainingTrajectoryEvent,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
@@ -105,6 +111,7 @@ worker_router = APIRouter(dependencies=[Depends(_require_enabled)])
 def _configured_model(recipe: str) -> str:
     recipe_model_vars = {
         "agentic-grpo": "GPUSTACK_POST_TRAINING_AGENTIC_MODEL_ID",
+        "dpo": "GPUSTACK_POST_TRAINING_DPO_MODEL_ID",
         "opd": "GPUSTACK_POST_TRAINING_OPD_MODEL_ID",
     }
     variable = recipe_model_vars.get(recipe)
@@ -134,8 +141,6 @@ def _enabled_recipes() -> dict[str, str]:
         recipe.strip()
         for recipe in os.getenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora").split(",")
     }
-    if "opd" in selected and not _teacher_model():
-        selected.remove("opd")
     return {key: name for key, name in _RECIPE_NAMES.items() if key in selected}
 
 
@@ -304,8 +309,12 @@ async def list_training_recipes():
         models = _configured_models(key)
         recipe = {"id": key, "name": name, "model_id": models[0], "model_ids": models}
         if key == "opd":
-            recipe["teacher_model_id"] = _teacher_model()
+            teacher = _teacher_model()
+            if teacher is not None:
+                recipe["teacher_model_id"] = teacher
             recipe["opd_options"] = OpdOptions().model_dump()
+        elif key == "dpo":
+            recipe["dpo_options"] = DpoOptions().model_dump()
         recipes.append(recipe)
     return recipes
 
@@ -316,6 +325,7 @@ async def list_training_datasets(
     ctx: TenantContextDep,
     offset: _Offset = 0,
     limit: _Limit = 100,
+    status: DatasetStatusFilter = "active",
 ):
     statement = (
         select(PostTrainingDataset)
@@ -331,6 +341,7 @@ async def list_training_datasets(
                 PostTrainingDataset.validation_row_count,
                 PostTrainingDataset.evaluation_row_count,
                 PostTrainingDataset.created_at,
+                PostTrainingDataset.archived_at,
                 PostTrainingDataset.sources,
             )
         )
@@ -338,6 +349,10 @@ async def list_training_datasets(
         .offset(offset)
         .limit(limit)
     )
+    if status == "active":
+        statement = statement.where(col(PostTrainingDataset.archived_at).is_(None))
+    elif status == "archived":
+        statement = statement.where(col(PostTrainingDataset.archived_at).is_not(None))
     return (await session.exec(statement)).all()
 
 
@@ -379,6 +394,44 @@ async def read_training_dataset_file(payload: DatasetFileRequest):
     )
 
 
+async def _visible_training_dataset(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    dataset_id: int,
+    *,
+    columns: tuple = (),
+    lock: bool = False,
+) -> PostTrainingDataset:
+    statement = select(PostTrainingDataset).where(
+        PostTrainingDataset.id == dataset_id,
+        col(PostTrainingDataset.deleted_at).is_(None),
+        *tenant_list_conditions(ctx, PostTrainingDataset),
+    )
+    if columns:
+        statement = statement.options(
+            load_only(PostTrainingDataset.owner_principal_id, *columns)
+        )
+    if lock:
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
+    dataset = (await session.exec(statement)).first()
+    assert_resource_visible(
+        ctx, dataset, not_found_message="Training dataset not found"
+    )
+    return dataset
+
+
+async def require_active_training_dataset(
+    session: SessionDep, ctx: TenantContextDep, dataset_id: int
+) -> PostTrainingDataset:
+    """Lock an eligible input until the caller commits the new job."""
+    dataset = await _visible_training_dataset(session, ctx, dataset_id, lock=True)
+    if dataset.archived_at is not None:
+        raise ConflictException(message="Training dataset is archived")
+    return dataset
+
+
 @router.get("/datasets/{dataset_id}/preview", response_model=DatasetPreview)
 async def preview_training_dataset(
     dataset_id: int,
@@ -388,33 +441,54 @@ async def preview_training_dataset(
     offset: _Offset = 0,
     limit: Annotated[int, Query(ge=1, le=20)] = 10,
 ):
-    rows_column = getattr(PostTrainingDataset, split)
-    dataset = (
-        await session.exec(
-            select(PostTrainingDataset)
-            .where(
-                PostTrainingDataset.id == dataset_id,
-                col(PostTrainingDataset.deleted_at).is_(None),
-                *tenant_list_conditions(ctx, PostTrainingDataset),
-            )
-            .options(
-                load_only(
-                    PostTrainingDataset.id,
-                    PostTrainingDataset.owner_principal_id,
-                    PostTrainingDataset.sources,
-                    rows_column,
-                )
-            )
-        )
-    ).first()
-    assert_resource_visible(
-        ctx, dataset, not_found_message="Training dataset not found"
+    dataset = await _visible_training_dataset(
+        session,
+        ctx,
+        dataset_id,
+        columns=(PostTrainingDataset.sources, getattr(PostTrainingDataset, split)),
     )
     rows = getattr(dataset, split)
     return DatasetPreview(
         total=len(rows),
         rows=rows[offset : offset + limit],
         source=(dataset.sources or {}).get(split),
+    )
+
+
+@router.get("/datasets/{dataset_id}/download", response_class=Response)
+async def download_training_dataset(
+    dataset_id: int,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    split: DatasetSplit = "rows",
+) -> Response:
+    dataset = await _visible_training_dataset(
+        session, ctx, dataset_id, columns=(getattr(PostTrainingDataset, split),)
+    )
+    rows = getattr(dataset, split)
+    if not rows:
+        raise NotFoundException(message="Training dataset split is empty")
+    split_name = {
+        "rows": "training",
+        "validation_rows": "validation",
+        "evaluation_rows": "evaluation",
+    }[split]
+    filename = f"dataset-{dataset_id}-{split_name}.jsonl"
+    return Response(
+        content="".join(
+            json.dumps(
+                {key: value for key, value in row.items() if value is not None},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + "\n"
+            for row in rows
+        ),
+        media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
@@ -475,6 +549,23 @@ async def create_training_dataset(
     return await _saved(session, dataset)
 
 
+@router.patch("/datasets/{dataset_id}", response_model=PostTrainingDatasetPublic)
+async def update_training_dataset(
+    dataset_id: int,
+    payload: PostTrainingDatasetUpdate,
+    session: SessionDep,
+    ctx: TenantContextDep,
+):
+    dataset = await _visible_training_dataset(session, ctx, dataset_id, lock=True)
+    if payload.name is not None:
+        dataset.name = payload.name
+    if payload.archived and dataset.archived_at is None:
+        dataset.archived_at = datetime.now(timezone.utc)
+    elif payload.archived is False:
+        dataset.archived_at = None
+    return await _saved(session, dataset)
+
+
 @router.get("/jobs", response_model=list[PostTrainingJobPublic])
 async def list_training_jobs(
     session: SessionDep,
@@ -508,14 +599,16 @@ async def create_training_job(
         raise InvalidException(message="Training recipe is not enabled")
     models = _configured_models(payload.recipe)
     model = payload.model_id if payload.model_id is not None else models[0]
-    if model not in models:
+    if payload.model_source is None and model not in models:
         raise InvalidException(
             message="Choose a base model configured for this training recipe"
         )
-    dataset = await session.get(PostTrainingDataset, payload.dataset_id)
-    assert_resource_visible(
-        ctx, dataset, not_found_message="Training dataset not found"
-    )
+    teacher = None
+    if payload.recipe == "opd":
+        teacher = payload.teacher_model_id or _teacher_model()
+        if teacher is None:
+            raise InvalidException(message="Choose a teacher model for the OPD recipe")
+    dataset = await require_active_training_dataset(session, ctx, payload.dataset_id)
     _validate_job_dataset(payload.recipe, dataset.rows, dataset.validation_rows)
     owner = ctx.current_principal_id or dataset.owner_principal_id
     cluster = await _target_cluster(session, ctx, payload.cluster_id, owner)
@@ -523,8 +616,11 @@ async def create_training_job(
     if not name:
         raise InvalidException(message="Job name must not be blank")
     opd_options = None
+    dpo_options = None
     if payload.recipe == "opd":
         opd_options = (payload.opd_options or OpdOptions()).model_dump()
+    elif payload.recipe == "dpo":
+        dpo_options = (payload.dpo_options or DpoOptions()).model_dump()
     return await _saved(
         session,
         PostTrainingJob(
@@ -534,8 +630,11 @@ async def create_training_job(
             owner_principal_id=owner,
             recipe=payload.recipe,
             model_id=model,
-            teacher_model_id=_teacher_model() if payload.recipe == "opd" else None,
+            model_source=payload.model_source,
+            teacher_model_id=teacher,
+            teacher_model_source=payload.teacher_model_source,
             opd_options=opd_options,
+            dpo_options=dpo_options,
             max_steps=payload.max_steps,
         ),
     )
@@ -551,6 +650,8 @@ async def get_training_job(job_id: int, session: SessionDep, ctx: TenantContextD
     )
     public = PostTrainingJobPublic.model_validate(job, from_attributes=True)
     public.evaluation_row_count = count
+    if job.state == "queued":
+        public.queue_reason = await _queue_reason(session, job)
     return public
 
 
@@ -631,6 +732,70 @@ async def get_training_trajectories(
     return await run_in_threadpool(_read_job_trajectories, job_id, job.attempt)
 
 
+def _training_log_path(job_id: int, attempt: int) -> Path:
+    data_dir = Path(get_global_config().data_dir)
+    return data_dir / "post-training-logs" / str(job_id) / f"{attempt}.log"
+
+
+def _read_training_log(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def _save_training_log(path: Path, text: str) -> None:
+    if _read_training_log(path) == text:
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            stream.write(text.encode("utf-8", errors="replace"))
+            stream.flush()
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+@router.get("/jobs/{job_id}/logs", response_class=PlainTextResponse)
+async def get_training_logs(
+    job_id: int,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    attempt: Annotated[Optional[int], Query(gt=0)] = None,
+):
+    job = await _visible_job(session, ctx, job_id)
+    current = job.attempt if attempt is None else attempt
+    if current > job.attempt:
+        raise NotFoundException(message="Training attempt not found")
+    text = (
+        await run_in_threadpool(_read_training_log, _training_log_path(job_id, current))
+        if current
+        else ""
+    )
+    return PlainTextResponse(text, headers={"Cache-Control": "no-store"})
+
+
+@router.head("/jobs/{job_id}/logs", response_class=Response)
+async def has_training_logs(
+    job_id: int,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    attempt: Annotated[Optional[int], Query(gt=0)] = None,
+):
+    job = await _visible_job(session, ctx, job_id)
+    current = job.attempt if attempt is None else attempt
+    if current > job.attempt:
+        raise NotFoundException(message="Training attempt not found")
+    exists = current and await run_in_threadpool(
+        _training_log_path(job_id, current).is_file
+    )
+    return Response(
+        status_code=200 if exists else 204, headers={"Cache-Control": "no-store"}
+    )
+
+
 async def _claim_payload(session: SessionDep, job: PostTrainingJob) -> dict:
     dataset = await session.get(PostTrainingDataset, job.dataset_id)
     return {
@@ -662,6 +827,58 @@ async def _busy_with_inference(session: SessionDep, worker: Worker) -> bool:
         ).matched
         for instance in (await session.exec(statement)).all()
     )
+
+
+async def _queue_reason(
+    session: SessionDep, job: PostTrainingJob
+) -> TrainingQueueReason:
+    statement = select(Worker).where(
+        Worker.cluster_id == job.cluster_id, col(Worker.deleted_at).is_(None)
+    )
+    if job.worker_id is not None:
+        statement = statement.where(Worker.id == job.worker_id)
+    workers = [
+        worker
+        for worker in (await session.exec(statement)).all()
+        if _training_worker(worker)
+    ]
+    if not workers:
+        return "no_training_worker"
+    ready = [
+        worker
+        for worker in workers
+        if worker.state == WorkerStateEnum.READY and not worker.unreachable
+    ]
+    if not ready:
+        return "worker_unavailable"
+    cuda = [
+        worker
+        for worker in ready
+        if any(
+            gpu.type == "cuda"
+            for gpu in (getattr(worker.status, "gpu_devices", None) or [])
+        )
+    ]
+    if not cuda:
+        return "no_cuda_worker"
+    available = [
+        worker.id for worker in cuda if not await _busy_with_inference(session, worker)
+    ]
+    if not available:
+        return "inference_busy"
+    busy = (
+        await session.exec(
+            select(col(PostTrainingJob.worker_id))
+            .where(
+                col(PostTrainingJob.worker_id).in_(available),
+                col(PostTrainingJob.state).in_(_ACTIVE),
+            )
+            .distinct()
+        )
+    ).all()
+    if len(busy) == len(available):
+        return "training_busy"
+    return "waiting_for_assignment"
 
 
 @worker_router.post("/worker/claim", response_model=Optional[PostTrainingClaim])
@@ -827,6 +1044,10 @@ async def report_training_job(
     await _append_metrics(session, job, report)
     if report.trajectories:
         await run_in_threadpool(_save_trajectories, job, report)
+    if report.logs:
+        await run_in_threadpool(
+            _save_training_log, _training_log_path(job.id, job.attempt), report.logs
+        )
     if report.checkpoint is not None:
         job.checkpoint = report.checkpoint
     if job.state == "cancelling":

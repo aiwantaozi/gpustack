@@ -22,6 +22,7 @@ from gpustack.schemas.post_training import (
     PostTrainingDatasetCreate,
     PostTrainingJob,
     PostTrainingJobCreate,
+    PostTrainingJobPublic,
     PostTrainingWorkerReport,
 )
 from gpustack.schemas.principals import PrincipalType
@@ -102,9 +103,9 @@ async def test_opd_recipe_advertises_configured_teacher_and_students(monkeypatch
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_OPD_MODEL_ID", "owner/student")
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_OPD_MODEL_IDS", "owner/other-student")
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", " ")
-    assert "opd" not in {
-        row["id"] for row in await post_training.list_training_recipes()
-    }
+    recipes = {row["id"]: row for row in await post_training.list_training_recipes()}
+    assert recipes["opd"]["model_id"] == "owner/student"
+    assert "teacher_model_id" not in recipes["opd"]
 
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", "owner/teacher")
     recipes = {row["id"]: row for row in await post_training.list_training_recipes()}
@@ -119,12 +120,31 @@ async def test_opd_recipe_advertises_configured_teacher_and_students(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("options", [None, {"lora_rank": 24, "learning_rate": 0.0005}])
+@pytest.mark.parametrize(
+    ("default_teacher", "selection", "expected_teacher"),
+    [
+        ("owner/teacher", {}, "owner/teacher"),
+        (
+            "",
+            {"teacher_model_id": "owner/distill", "teacher_model_source": "modelscope"},
+            "owner/distill",
+        ),
+        (
+            "owner/teacher",
+            {
+                "teacher_model_id": "/models/teacher",
+                "teacher_model_source": "local_path",
+            },
+            "/models/teacher",
+        ),
+    ],
+)
 async def test_create_opd_job_persists_resolved_options_and_teacher(
-    monkeypatch, options
+    monkeypatch, options, default_teacher, selection, expected_teacher
 ):
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "opd")
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_OPD_MODEL_ID", "owner/student")
-    monkeypatch.setenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", "owner/teacher")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", default_teacher)
     dataset = PostTrainingDataset(
         name="Distillation prompts",
         rows=_ROWS,
@@ -133,7 +153,11 @@ async def test_create_opd_job_persists_resolved_options_and_teacher(
     )
     session = SimpleNamespace(get=AsyncMock(return_value=dataset))
     ctx = SimpleNamespace(current_principal_id=4)
-    monkeypatch.setattr(post_training, "assert_resource_visible", Mock())
+    monkeypatch.setattr(
+        post_training,
+        "require_active_training_dataset",
+        AsyncMock(return_value=dataset),
+    )
     monkeypatch.setattr(
         post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
     )
@@ -142,13 +166,18 @@ async def test_create_opd_job_persists_resolved_options_and_teacher(
     )
     job = await post_training.create_training_job(
         PostTrainingJobCreate(
-            name="OPD smoke", dataset_id=3, recipe="opd", opd_options=options
+            name="OPD smoke",
+            dataset_id=3,
+            recipe="opd",
+            opd_options=options,
+            **selection,
         ),
         session,
         ctx,
     )
     assert job.model_id == "owner/student"
-    assert job.teacher_model_id == "owner/teacher"
+    assert job.teacher_model_id == expected_teacher
+    assert job.teacher_model_source == selection.get("teacher_model_source")
     expected = _OPD_DEFAULTS | (options or {})
     assert job.opd_options == expected
 
@@ -159,6 +188,36 @@ async def test_create_opd_job_persists_resolved_options_and_teacher(
         await post_training._claim_payload(session, job)
     )
     assert claim.model_dump()["opd_options"] == expected
+    assert claim.teacher_model_id == expected_teacher
+    assert claim.teacher_model_source == selection.get("teacher_model_source")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled_recipes", "selection", "message"),
+    [
+        ("opd", {}, "teacher model"),
+        (
+            "sft-lora",
+            {
+                "teacher_model_id": "owner/teacher",
+                "teacher_model_source": "huggingface",
+            },
+            "recipe is not enabled",
+        ),
+    ],
+)
+async def test_opd_requires_an_enabled_recipe_and_teacher(
+    monkeypatch, enabled_recipes, selection, message
+):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", enabled_recipes)
+    monkeypatch.delenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID", raising=False)
+    payload = PostTrainingJobCreate(name="OPD", dataset_id=3, recipe="opd", **selection)
+    session = SimpleNamespace(get=AsyncMock())
+    with pytest.raises(InvalidException) as exc:
+        await post_training.create_training_job(payload, session, Mock())
+    assert message in exc.value.message
+    session.get.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -174,6 +233,69 @@ def test_reject_invalid_opd_options(recipe, options, match):
     with pytest.raises(ValidationError, match=match):
         PostTrainingJobCreate(
             name="Smoke", dataset_id=3, recipe=recipe, opd_options=options
+        )
+
+
+@pytest.mark.asyncio
+async def test_dpo_recipe_publishes_defaults_and_freezes_job_parameters(monkeypatch):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "dpo,sft-lora")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_DPO_MODEL_ID", "owner/student")
+    recipes = {row["id"]: row for row in await post_training.list_training_recipes()}
+    defaults = recipes["dpo"]["dpo_options"]
+    assert defaults["max_length"] == 1024
+    assert defaults["beta"] == 0.1
+    assert recipes["dpo"]["model_id"] == "owner/student"
+    assert "dpo_options" not in recipes["sft-lora"]
+    dataset = PostTrainingDataset(
+        id=3,
+        name="Preferences",
+        rows=[{**_ROWS[0], "chosen": "4", "rejected": "6"}],
+        validation_rows=[],
+        owner_principal_id=4,
+    )
+    session = SimpleNamespace(get=AsyncMock(return_value=dataset))
+    ctx = SimpleNamespace(current_principal_id=4)
+    monkeypatch.setattr(
+        post_training,
+        "require_active_training_dataset",
+        AsyncMock(return_value=dataset),
+    )
+    monkeypatch.setattr(
+        post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
+    )
+    monkeypatch.setattr(
+        post_training, "_saved", AsyncMock(side_effect=lambda _, job: job)
+    )
+    overrides = {"max_length": 768, "beta": 0.25}
+    job = await post_training.create_training_job(
+        PostTrainingJobCreate(
+            name="DPO", dataset_id=3, recipe="dpo", dpo_options=overrides
+        ),
+        session,
+        ctx,
+    )
+    job.id = 8
+    assert job.model_id == "owner/student"
+    job.created_at = job.updated_at = datetime.now(timezone.utc)
+    claim = PostTrainingClaim.model_validate(
+        await post_training._claim_payload(session, job)
+    )
+    assert claim.model_dump()["dpo_options"] == defaults | overrides
+
+
+@pytest.mark.parametrize(
+    ("recipe", "options"),
+    [
+        ("sft-lora", {"beta": 0.25}),
+        ("dpo", {"beta": 0}),
+        ("dpo", {"max_length": 4097}),
+        ("dpo", {"lora_rank": 1.5}),
+    ],
+)
+def test_dpo_rejects_mismatched_or_out_of_range_options(recipe, options):
+    with pytest.raises(ValidationError):
+        PostTrainingJobCreate(
+            name="DPO", dataset_id=3, recipe=recipe, dpo_options=options
         )
 
 
@@ -196,16 +318,27 @@ async def test_recipe_models_keep_default_and_expose_only_configured_alternative
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("requested_model", "saved_model"),
-    [(None, "owner/default"), ("owner/alternative", "owner/alternative")],
+    ("requested_model", "source", "saved_model"),
+    [
+        (None, None, "owner/default"),
+        ("owner/alternative", None, "owner/alternative"),
+        ("/models/configured", None, "/models/configured"),
+        ("New-Org/Model_v1.2", "huggingface", "New-Org/Model_v1.2"),
+        ("owner/modelscope", "modelscope", "owner/modelscope"),
+        ("/models/My Model", "local_path", "/models/My Model"),
+    ],
 )
-async def test_create_job_persists_allowed_recipe_model(
-    monkeypatch, requested_model, saved_model
+async def test_create_job_persists_configured_or_explicit_model(
+    monkeypatch, requested_model, source, saved_model
 ):
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora")
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_MODEL_ID", "owner/default")
-    monkeypatch.setenv("GPUSTACK_POST_TRAINING_SFT_LORA_MODEL_IDS", "owner/alternative")
+    monkeypatch.setenv(
+        "GPUSTACK_POST_TRAINING_SFT_LORA_MODEL_IDS",
+        "owner/alternative,/models/configured",
+    )
     dataset = PostTrainingDataset(
+        id=3,
         name="Training examples",
         rows=[
             {"messages": _ROWS[0]["messages"] + [{"role": "assistant", "content": "2"}]}
@@ -215,7 +348,11 @@ async def test_create_job_persists_allowed_recipe_model(
     )
     session = SimpleNamespace(get=AsyncMock(return_value=dataset))
     ctx = SimpleNamespace(current_principal_id=4)
-    monkeypatch.setattr(post_training, "assert_resource_visible", Mock())
+    monkeypatch.setattr(
+        post_training,
+        "require_active_training_dataset",
+        AsyncMock(return_value=dataset),
+    )
     monkeypatch.setattr(
         post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
     )
@@ -223,10 +360,76 @@ async def test_create_job_persists_allowed_recipe_model(
         post_training, "_saved", AsyncMock(side_effect=lambda _, job: job)
     )
     payload = PostTrainingJobCreate(
-        name="Smoke", dataset_id=3, recipe="sft-lora", model_id=requested_model
+        name="Smoke",
+        dataset_id=3,
+        recipe="sft-lora",
+        model_id=requested_model,
+        model_source=source,
     )
     job = await post_training.create_training_job(payload, session, ctx)
     assert job.model_id == saved_model
+    assert job.model_source == source
+    job.id = 8
+    job.created_at = job.updated_at = datetime.now(timezone.utc)
+    public = PostTrainingJobPublic.model_validate(job, from_attributes=True)
+    claim = PostTrainingClaim.model_validate(
+        await post_training._claim_payload(session, job)
+    )
+    assert public.model_id == claim.model_id == saved_model
+    assert public.model_source == claim.model_source == source
+
+
+@pytest.mark.parametrize("field", ["model", "teacher_model"])
+@pytest.mark.parametrize(
+    ("source", "reference"),
+    [
+        ("custom", "owner/model"),
+        ("huggingface", None),
+        ("huggingface", "https://huggingface.co/owner/model"),
+        ("huggingface", "/models/base"),
+        ("huggingface", "owner/.."),
+        ("modelscope", "../model"),
+        ("modelscope", "owner/model/extra"),
+        ("local_path", "models/base"),
+        ("local_path", "file:///models/base"),
+        ("local_path", "//host/share"),
+        ("local_path", "/models/../secret"),
+        ("local_path", "/models/./base"),
+        ("local_path", "/models/%2e%2e/secret"),
+        ("local_path", "/models/\\..\\secret"),
+        ("local_path", "/models/base\0"),
+    ],
+)
+def test_reject_invalid_explicit_model_references(field, source, reference):
+    with pytest.raises(ValidationError):
+        PostTrainingJobCreate.model_validate(
+            {
+                "name": "OPD",
+                "dataset_id": 3,
+                "recipe": "opd",
+                f"{field}_id": reference,
+                f"{field}_source": source,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("recipe", "selection", "message"),
+    [
+        ("opd", {"teacher_model_id": "owner/teacher"}, "teacher_model_source"),
+        (
+            "dpo",
+            {
+                "teacher_model_id": "owner/teacher",
+                "teacher_model_source": "huggingface",
+            },
+            "require the OPD recipe",
+        ),
+    ],
+)
+def test_reject_invalid_teacher_selection(recipe, selection, message):
+    with pytest.raises(ValidationError, match=message):
+        PostTrainingJobCreate(name="Smoke", dataset_id=3, recipe=recipe, **selection)
 
 
 @pytest.mark.asyncio
@@ -538,3 +741,59 @@ async def test_dataset_size_limit_counts_only_submitted_fields(monkeypatch):
             payload.model_copy(update={"name": "One byte larger"}), None, ctx
         )
     assert "upload limit" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_training_log_is_scoped_and_can_read_older_attempts(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        post_training, "get_global_config", lambda: SimpleNamespace(data_dir=tmp_path)
+    )
+    access = AsyncMock(return_value=SimpleNamespace(attempt=2))
+    monkeypatch.setattr(post_training, "_visible_job", access)
+    session, ctx = Mock(), Mock()
+    path = post_training._training_log_path(12, 1)
+    post_training._save_training_log(path, "old\n")
+    post_training._save_training_log(path, "new\n")
+    response = await post_training.get_training_logs(12, session, ctx, attempt=1)
+    assert response.body == b"new\n"
+    access.assert_awaited_once_with(session, ctx, 12)
+    assert (
+        await post_training.has_training_logs(12, session, ctx, attempt=1)
+    ).status_code == 200
+    assert (
+        await post_training.has_training_logs(12, session, ctx, attempt=2)
+    ).status_code == 204
+    with pytest.raises(post_training.NotFoundException):
+        await post_training.get_training_logs(12, session, ctx, attempt=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled", "reachable", "inference", "reason"),
+    [
+        (False, True, False, "no_training_worker"),
+        (True, False, False, "worker_unavailable"),
+        (True, True, True, "inference_busy"),
+        (True, True, False, "waiting_for_assignment"),
+    ],
+)
+async def test_queue_reason_tracks_worker_eligibility(
+    monkeypatch, enabled, reachable, inference, reason
+):
+    worker = SimpleNamespace(
+        id=1,
+        labels={"post-training": "enabled"} if enabled else {},
+        state=WorkerStateEnum.READY,
+        unreachable=not reachable,
+        status=SimpleNamespace(gpu_devices=[SimpleNamespace(type="cuda")]),
+    )
+    session = SimpleNamespace(
+        exec=AsyncMock(side_effect=[Mock(all=lambda: [worker]), Mock(all=lambda: [])])
+    )
+    monkeypatch.setattr(
+        post_training, "_busy_with_inference", AsyncMock(return_value=inference)
+    )
+    job = SimpleNamespace(cluster_id=2, worker_id=None)
+    assert await post_training._queue_reason(session, job) == reason

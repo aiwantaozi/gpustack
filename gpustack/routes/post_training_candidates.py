@@ -3,7 +3,6 @@
 from pathlib import Path
 from typing import Annotated
 
-import httpx
 from fastapi import APIRouter, Depends, Query
 from sqlmodel import col, select
 from starlette.concurrency import run_in_threadpool
@@ -22,7 +21,6 @@ from gpustack.routes.post_training import (
     _visible_job,
 )
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
     ModelRoute,
@@ -65,6 +63,7 @@ from gpustack.server.post_training_candidates import (
     stage_adapter,
 )
 from gpustack.server.post_training_evaluation import evaluation_page
+from gpustack.server.post_training_inference import worker_scoring_endpoint
 from gpustack.server.services import ModelRouteService
 from gpustack.utils.command import flatten_to_argv, is_parameter_key
 from gpustack.utils.model_instance_workers import model_instance_endpoints
@@ -308,23 +307,6 @@ def _matching_launch(
     )
 
 
-def _worker_scoring_endpoint(worker: Worker) -> httpx.URL | None:
-    if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
-        endpoint_base = worker.get_proxy_address()
-        if not endpoint_base:
-            return None
-        url = httpx.URL(endpoint_base)
-    else:
-        # Even for a DIRECT deployment, assessment uses the authenticated worker proxy.
-        address = worker.get_dial_address()
-        if not address or not worker.port:
-            return None
-        url = httpx.URL(scheme="http", host=address, port=worker.port)
-    if url.scheme not in ("http", "https") or not url.host or url.userinfo:
-        return None
-    return url.copy_with(path="/v1/chat/completions", query=None, fragment=None)
-
-
 async def _runtime(
     session: SessionDep,
     cluster: Cluster,
@@ -374,7 +356,7 @@ async def _runtime(
         return None
     if candidate and (worker.labels or {}).get(CANDIDATE_WORKER_LABEL) != "enabled":
         return None
-    url = _worker_scoring_endpoint(worker)
+    url = worker_scoring_endpoint(worker)
     if url is None:
         return None
     return ScoringInstance(

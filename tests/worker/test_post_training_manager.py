@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -9,6 +10,7 @@ from gpustack.worker.post_training_manager import (
     _contained_path,
     _points,
     _trajectories,
+    _workload_log_tail,
 )
 
 
@@ -69,3 +71,38 @@ def test_cancellation_keeps_lease_until_workload_has_exited(tmp_path):
         manager._reconcile(client, Mock(id=4), job)
         delete.assert_called_once()
     client.post.assert_not_called()
+
+
+def test_model_compatibility_error_reaches_the_job(tmp_path):
+    manager = PostTrainingManager(lambda: 4, Mock(), Mock(data_dir=str(tmp_path)))
+    client = Mock()
+    job = {"id": 12, "attempt": 1}
+    workload = SimpleNamespace(exits=[SimpleNamespace(exit_code=1)])
+    error = "OPD requires identical token IDs for teacher and student."
+    (tmp_path / "training-error.txt").write_text(error)
+    with (
+        patch.object(manager, "_report") as report,
+        patch("gpustack.worker.post_training_manager.delete_workload"),
+        patch(
+            "gpustack.worker.post_training_manager._workload_log_tail",
+            return_value=None,
+        ),
+    ):
+        manager._finish(client, 4, job, workload, "training", tmp_path)
+    report.assert_called_once_with(
+        client, 4, job, "failed", tmp_path, None, error, logs=None
+    )
+
+
+def test_workload_log_tail_keeps_recent_output_and_closes_stream():
+    import io
+
+    stream = io.BytesIO(b"a" * 100_000 + b"\nnewest\n")
+    with patch(
+        "gpustack.worker.post_training_manager._read_runtime_logs",
+        return_value=stream,
+    ) as read:
+        tail = _workload_log_tail("training")
+    assert stream.closed
+    assert len(tail) <= 65536 and tail.endswith("\nnewest\n")
+    assert read.call_args.kwargs["follow"] is False

@@ -1028,7 +1028,9 @@ async def update_worker(
             .limit(1)
         )
         if active.first() is not None:
-            raise ConflictException(message="Wait for the active training attempt to exit")
+            raise ConflictException(
+                message="Wait for the active training attempt to exit"
+            )
     if worker_in.maintenance is not None:
         worker.maintenance = worker_in.maintenance
         worker.compute_state()

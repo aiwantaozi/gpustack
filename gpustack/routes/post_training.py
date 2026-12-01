@@ -111,6 +111,14 @@ def _configured_model(recipe: str) -> str:
     )
 
 
+def _configured_models(recipe: str) -> list[str]:
+    recipe_key = recipe.upper().replace("-", "_")
+    extra = os.getenv(f"GPUSTACK_POST_TRAINING_{recipe_key}_MODEL_IDS", "")
+    models = [_configured_model(recipe)]
+    models.extend(model.strip() for model in extra.split(",") if model.strip())
+    return list(dict.fromkeys(models))
+
+
 def _teacher_model() -> Optional[str]:
     return os.getenv("GPUSTACK_POST_TRAINING_TEACHER_MODEL_ID") or None
 
@@ -285,10 +293,13 @@ async def _target_cluster(
 
 @router.get("/recipes", response_model=list[PostTrainingRecipe])
 async def list_training_recipes():
-    return [
-        {"id": key, "name": name, "model_id": _configured_model(key)}
-        for key, name in _enabled_recipes().items()
-    ]
+    recipes = []
+    for key, name in _enabled_recipes().items():
+        models = _configured_models(key)
+        recipes.append(
+            {"id": key, "name": name, "model_id": models[0], "model_ids": models}
+        )
+    return recipes
 
 
 @router.get("/datasets", response_model=list[PostTrainingDatasetPublic])
@@ -487,9 +498,12 @@ async def create_training_job(
 ):
     if payload.recipe not in _enabled_recipes():
         raise InvalidException(message="Training recipe is not enabled")
-    model = _configured_model(payload.recipe)
-    if payload.model_id is not None and payload.model_id != model:
-        raise InvalidException(message="Choose the server-configured base model")
+    models = _configured_models(payload.recipe)
+    model = payload.model_id if payload.model_id is not None else models[0]
+    if model not in models:
+        raise InvalidException(
+            message="Choose a base model configured for this training recipe"
+        )
     dataset = await session.get(PostTrainingDataset, payload.dataset_id)
     assert_resource_visible(
         ctx, dataset, not_found_message="Training dataset not found"

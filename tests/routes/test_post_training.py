@@ -19,6 +19,7 @@ from gpustack.schemas.post_training import (
     PostTrainingDataset,
     PostTrainingDatasetCreate,
     PostTrainingJob,
+    PostTrainingJobCreate,
     PostTrainingWorkerReport,
 )
 from gpustack.schemas.principals import PrincipalType
@@ -79,6 +80,73 @@ async def test_agentic_recipe_can_use_its_own_tool_calling_model(monkeypatch):
         "sft-lora": "owner/small",
         "agentic-grpo": "owner/tool-calling",
     }
+
+
+@pytest.mark.asyncio
+async def test_recipe_models_keep_default_and_expose_only_configured_alternatives(
+    monkeypatch,
+):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora,agentic-grpo")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_MODEL_ID", "owner/default")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_AGENTIC_MODEL_ID", "owner/tool-calling")
+    monkeypatch.setenv(
+        "GPUSTACK_POST_TRAINING_SFT_LORA_MODEL_IDS",
+        "owner/alternative, owner/default, , owner/alternative",
+    )
+    recipes = {row["id"]: row for row in await post_training.list_training_recipes()}
+    assert recipes["sft-lora"]["model_id"] == "owner/default"
+    assert recipes["sft-lora"]["model_ids"] == ["owner/default", "owner/alternative"]
+    assert recipes["agentic-grpo"]["model_ids"] == ["owner/tool-calling"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested_model", "saved_model"),
+    [(None, "owner/default"), ("owner/alternative", "owner/alternative")],
+)
+async def test_create_job_persists_allowed_recipe_model(
+    monkeypatch, requested_model, saved_model
+):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_MODEL_ID", "owner/default")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_SFT_LORA_MODEL_IDS", "owner/alternative")
+    dataset = PostTrainingDataset(
+        name="Training examples",
+        rows=[
+            {"messages": _ROWS[0]["messages"] + [{"role": "assistant", "content": "2"}]}
+        ],
+        validation_rows=[],
+        owner_principal_id=4,
+    )
+    session = SimpleNamespace(get=AsyncMock(return_value=dataset))
+    ctx = SimpleNamespace(current_principal_id=4)
+    monkeypatch.setattr(post_training, "assert_resource_visible", Mock())
+    monkeypatch.setattr(
+        post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
+    )
+    monkeypatch.setattr(
+        post_training, "_saved", AsyncMock(side_effect=lambda _, job: job)
+    )
+    payload = PostTrainingJobCreate(
+        name="Smoke", dataset_id=3, recipe="sft-lora", model_id=requested_model
+    )
+    job = await post_training.create_training_job(payload, session, ctx)
+    assert job.model_id == saved_model
+
+
+@pytest.mark.asyncio
+async def test_create_job_rejects_a_model_from_another_recipe(monkeypatch):
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora,dpo")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_MODEL_ID", "owner/default")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_SFT_LORA_MODEL_IDS", "owner/alternative")
+    payload = PostTrainingJobCreate(
+        name="Wrong recipe", dataset_id=3, recipe="dpo", model_id="owner/alternative"
+    )
+    session = SimpleNamespace(get=AsyncMock())
+    with pytest.raises(InvalidException) as exc:
+        await post_training.create_training_job(payload, session, Mock())
+    assert "configured for this training recipe" in exc.value.message
+    session.get.assert_not_awaited()
 
 
 def test_agentic_training_requires_grounded_reference():

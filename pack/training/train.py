@@ -27,6 +27,19 @@ CHECKPOINT_FILES = {
 }
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 STOP_REQUESTED = False
+MODEL_SOURCES = {"huggingface", "modelscope", "local_path"}
+SNAPSHOT_PATTERNS = (
+    "*.safetensors",
+    "*.json",
+    "*.model",
+    "*.txt",
+    "*.tiktoken",
+    "*.jinja",
+)
+
+
+class TrainingInputError(ValueError):
+    """An actionable model or dataset error safe to show on the training job."""
 
 
 def messages_from(row):
@@ -99,18 +112,87 @@ def format_row(row, recipe):
     return format_online(row, recipe)
 
 
-def model_reference(value):
+def model_reference(value, source=None):
     if not isinstance(value, str):
-        raise TypeError("A model reference must be a string.")
-    if MODEL_ID.fullmatch(value) and all(
-        part not in {".", ".."} for part in value.split("/")
+        raise TrainingInputError("Select a model for each required role.")
+    if source is not None and source not in MODEL_SOURCES:
+        raise TrainingInputError("Unknown training model source.")
+    if (
+        source != "local_path"
+        and MODEL_ID.fullmatch(value)
+        and all(part not in {".", ".."} for part in value.split("/"))
     ):
         return value
+    if source in {"huggingface", "modelscope"}:
+        raise TrainingInputError(
+            "Enter a model repository ID in namespace/name format."
+        )
     root = Path(os.getenv("GPUSTACK_TRAINING_MODEL_ROOT", "/models")).resolve()
     path = Path(value)
-    if path.is_absolute() and path.resolve().is_relative_to(root) and path.is_dir():
-        return str(path.resolve())
-    raise ValueError("Use a Hugging Face repository ID or a mounted model directory.")
+    if path.is_absolute() and ".." not in path.parts and path.is_dir():
+        resolved = path.resolve()
+        if resolved.is_relative_to(root):
+            return str(resolved)
+    raise TrainingInputError(
+        "The local model must be a directory under the training Worker's mounted model root."
+    )
+
+
+def resolve_model_source(job, output, role):
+    model_id = job[f"{role}_id"]
+    source = job.get(f"{role}_source")
+    if source == "local_path":
+        return model_reference(model_id, source)
+    if source != "modelscope":
+        return model_id
+    # Retries with a checkpoint must load the same immutable copy, even if the
+    # repository's default branch has advanced. Each job owns its snapshot.
+    directory = output / "model-snapshots" / role
+    if not directory.resolve().is_relative_to(output.resolve()):
+        raise TrainingInputError(
+            "The ModelScope snapshot is outside the job directory."
+        )
+    marker = directory / ".training-model.json"
+    if marker.is_file():
+        if json.loads(marker.read_text(encoding="utf-8")) != {"repo": model_id}:
+            raise TrainingInputError(
+                "The saved ModelScope snapshot belongs to another model."
+            )
+        return str(directory)
+    if job["attempt"] > 1:
+        raise TrainingInputError("The ModelScope snapshot needed to resume is missing.")
+    from modelscope import snapshot_download
+
+    try:
+        snapshot_download(
+            model_id=model_id,
+            local_dir=str(directory),
+            allow_patterns=list(SNAPSHOT_PATTERNS),
+        )
+    except Exception as error:
+        raise TrainingInputError(
+            "Could not download the ModelScope model. "
+            "Check repository access and Worker connectivity."
+        ) from error
+    if not (directory / "config.json").is_file() or not any(
+        directory.glob("*.safetensors")
+    ):
+        raise TrainingInputError(
+            "The selected ModelScope repository needs a Transformers config "
+            "and safetensors weights."
+        )
+    atomic_json(marker, {"repo": model_id})
+    return str(directory)
+
+
+def validate_model_selection(job, role, fallback=None):
+    key = f"{role}_id"
+    source = job.get(f"{role}_source")
+    value = job.get(key) or fallback
+    resolved = model_reference(value, source)
+    # Keep the selected identifier in the artifact metadata. Loading uses
+    # the real path inside the Worker's model mount.
+    job[key] = value if source == "local_path" else resolved
 
 
 def load_job(path):
@@ -125,14 +207,17 @@ def load_job(path):
     for key in ("max_steps", "attempt"):
         if type(job.get(key)) is not int or job[key] < 1:
             raise ValueError(f"{key} must be a positive integer.")
-    job["model_id"] = model_reference(job.get("model_id") or DEFAULT_MODEL)
+    validate_model_selection(job, "model", DEFAULT_MODEL)
     if job["recipe"] == "opd":
-        job["teacher_model_id"] = model_reference(job.get("teacher_model_id"))
-    opd_options = job.get("opd_options")
-    if opd_options is not None and (
-        job["recipe"] != "opd" or not isinstance(opd_options, dict)
-    ):
-        raise ValueError("OPD options must be an object on an OPD job.")
+        validate_model_selection(job, "teacher_model")
+    for recipe in ("opd", "dpo"):
+        options = job.get(f"{recipe}_options")
+        if options is not None and (
+            job["recipe"] != recipe or not isinstance(options, dict)
+        ):
+            raise ValueError(
+                f"{recipe.upper()} options must be an object on a {recipe.upper()} job."
+            )
     for key in ("model_revision", "teacher_model_revision"):
         revision = job.get(key)
         if revision is not None and (
@@ -231,8 +316,9 @@ def input_key(job):
         )
     }
     # Older jobs omitted these options from their saved checkpoint identities.
-    if job.get("opd_options") is not None:
-        stable["opd_options"] = job["opd_options"]
+    for key in ("opd_options", "dpo_options", "model_source", "teacher_model_source"):
+        if job.get(key) is not None:
+            stable[key] = job[key]
     return hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
 
 
@@ -266,6 +352,8 @@ def validate_dpo_targets(trainer, training, validation, max_length):
             raise ValueError("A DPO prompt fills the context before its answers.")
         for row in prepared:
             available = max_length - len(row["prompt_ids"])
+            if available <= 0:
+                raise ValueError("A DPO prompt fills the context before its answers.")
             chosen = row["chosen_ids"][:available]
             rejected = row["rejected_ids"][:available]
             if not chosen or not rejected or chosen == rejected:
@@ -274,11 +362,94 @@ def validate_dpo_targets(trainer, training, validation, max_length):
                 )
 
 
+def load_training_model(job, output, refs, role, dtype):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    reference = resolve_model_source(job, output, role)
+    revision_key = f"{role}_revision"
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            reference, dtype=dtype, **model_kwargs(refs[revision_key])
+        )
+        refs[revision_key] = (
+            getattr(model.config, "_commit_hash", None) or refs[revision_key]
+        )
+        tokenizer = AutoTokenizer.from_pretrained(
+            reference, revision=refs[revision_key], trust_remote_code=False
+        )
+    except (OSError, ValueError) as error:
+        label = "teacher model" if role == "teacher_model" else "base model"
+        raise TrainingInputError(
+            f"Could not load the {label}. Use a supported Transformers causal model "
+            "with safetensors and a tokenizer."
+        ) from error
+    return model, tokenizer
+
+
+def _opd_model_metadata(job, output, refs, role):
+    from transformers import AutoConfig, AutoTokenizer
+
+    reference = resolve_model_source(job, output, role)
+    revision_key = f"{role}_revision"
+    try:
+        config = AutoConfig.from_pretrained(
+            reference, revision=refs[revision_key], trust_remote_code=False
+        )
+        refs[revision_key] = getattr(config, "_commit_hash", None) or refs[revision_key]
+        tokenizer = AutoTokenizer.from_pretrained(
+            reference, revision=refs[revision_key], trust_remote_code=False
+        )
+    except (OSError, ValueError) as error:
+        label = "teacher" if role == "teacher_model" else "student"
+        raise TrainingInputError(
+            f"Could not read the OPD {label} model configuration and tokenizer."
+        ) from error
+    return reference, config, tokenizer
+
+
+def load_opd_models(job, output, refs, dtype):
+    from transformers import AutoModelForCausalLM
+
+    print("Checking OPD student and teacher tokenizers.")
+    student_ref, student_config, student_tokenizer = _opd_model_metadata(
+        job, output, refs, "model"
+    )
+    teacher_ref, teacher_config, teacher_tokenizer = _opd_model_metadata(
+        job, output, refs, "teacher_model"
+    )
+    if student_tokenizer.get_vocab() != teacher_tokenizer.get_vocab() or (
+        student_tokenizer.eos_token_id != teacher_tokenizer.eos_token_id
+        or student_tokenizer.bos_token_id != teacher_tokenizer.bos_token_id
+    ):
+        raise TrainingInputError(
+            "OPD requires identical token IDs for teacher and student."
+        )
+    print("OPD tokenizers are compatible. Loading model weights.")
+    try:
+        student = AutoModelForCausalLM.from_pretrained(
+            student_ref,
+            config=student_config,
+            dtype=dtype,
+            **model_kwargs(refs["model_revision"]),
+        )
+        teacher = AutoModelForCausalLM.from_pretrained(
+            teacher_ref,
+            config=teacher_config,
+            dtype=dtype,
+            **model_kwargs(refs["teacher_model_revision"]),
+        )
+    except (OSError, ValueError) as error:
+        raise TrainingInputError(
+            "Could not load the OPD student or teacher weights. "
+            "Use supported Transformers causal models with Safetensors weights."
+        ) from error
+    return student, student_tokenizer, teacher
+
+
 def build_trainer(job, output, refs, callback):
     import torch
     from datasets import Dataset
     from peft import LoraConfig
-    from transformers import AutoModelForCausalLM, AutoTokenizer
     from trl import (
         DistillationConfig,
         DistillationTrainer,
@@ -291,21 +462,19 @@ def build_trainer(job, output, refs, callback):
     )
 
     recipe = job["recipe"]
-    opd_options = (job.get("opd_options") or {}) if recipe == "opd" else {}
+    recipe_options = (
+        job.get(f"{recipe}_options") or {} if recipe in ("opd", "dpo") else {}
+    )
     use_cpu = os.getenv("GPUSTACK_TRAINING_CPU") == "1"
     if not use_cpu and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable to the training container.")
     use_bf16 = not use_cpu and torch.cuda.is_bf16_supported()
-    kwargs = model_kwargs(refs["model_revision"])
-    model = AutoModelForCausalLM.from_pretrained(
-        job["model_id"], dtype=torch.bfloat16 if use_bf16 else torch.float32, **kwargs
-    )
-    refs["model_revision"] = (
-        getattr(model.config, "_commit_hash", None) or refs["model_revision"]
-    )
-    tokenizer = AutoTokenizer.from_pretrained(
-        job["model_id"], revision=refs["model_revision"], trust_remote_code=False
-    )
+    dtype = torch.bfloat16 if use_bf16 else torch.float32
+    teacher = None
+    if recipe == "opd":
+        model, tokenizer, teacher = load_opd_models(job, output, refs, dtype)
+    else:
+        model, tokenizer = load_training_model(job, output, refs, "model", dtype)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -324,11 +493,14 @@ def build_trainer(job, output, refs, callback):
     options = {
         "output_dir": str(output / "checkpoints"),
         "max_steps": job["max_steps"],
-        "per_device_train_batch_size": opd_options.get(
+        "per_device_train_batch_size": recipe_options.get(
             "per_device_train_batch_size", 4 if uses_grpo else 1
         ),
         "per_device_eval_batch_size": 4 if uses_grpo else 1,
-        "learning_rate": opd_options.get("learning_rate", 2e-4),
+        "learning_rate": recipe_options.get("learning_rate", 2e-4),
+        "gradient_accumulation_steps": recipe_options.get(
+            "gradient_accumulation_steps", 1
+        ),
         "use_cpu": use_cpu,
         "bf16": use_bf16,
         "fp16": False,
@@ -351,8 +523,8 @@ def build_trainer(job, output, refs, callback):
         "processing_class": tokenizer,
         "peft_config": LoraConfig(
             task_type="CAUSAL_LM",
-            r=opd_options.get("lora_rank", 8),
-            lora_alpha=opd_options.get("lora_alpha", 16),
+            r=recipe_options.get("lora_rank", 8),
+            lora_alpha=recipe_options.get("lora_alpha", 16),
             lora_dropout=0,
             target_modules=["q_proj", "v_proj"],
         ),
@@ -365,9 +537,11 @@ def build_trainer(job, output, refs, callback):
         )
         validate_sft_targets(trainer)
     elif recipe == "dpo":
-        max_length = 1024
+        max_length = recipe_options.get("max_length", 1024)
         trainer = DPOTrainer(
-            args=DPOConfig(**options, max_length=max_length, beta=0.1),
+            args=DPOConfig(
+                **options, max_length=max_length, beta=recipe_options.get("beta", 0.1)
+            ),
             **trainer_args,
         )
         validate_dpo_targets(trainer, training, validation, max_length)
@@ -392,38 +566,14 @@ def build_trainer(job, output, refs, callback):
             **trainer_args,
         )
     else:
-        teacher = AutoModelForCausalLM.from_pretrained(
-            job["teacher_model_id"],
-            dtype=torch.bfloat16 if use_bf16 else torch.float32,
-            **model_kwargs(refs["teacher_model_revision"]),
-        )
-        refs["teacher_model_revision"] = (
-            getattr(teacher.config, "_commit_hash", None)
-            or refs["teacher_model_revision"]
-        )
-        teacher_tokenizer = AutoTokenizer.from_pretrained(
-            job["teacher_model_id"],
-            revision=refs["teacher_model_revision"],
-            trust_remote_code=False,
-        )
-        if tokenizer.get_vocab() != teacher_tokenizer.get_vocab() or (
-            tokenizer.eos_token_id != teacher_tokenizer.eos_token_id
-            or tokenizer.bos_token_id != teacher_tokenizer.bos_token_id
-        ):
-            raise ValueError(
-                "OPD requires identical token IDs for teacher and student."
-            )
         teacher.requires_grad_(False)
         trainer = DistillationTrainer(
             args=DistillationConfig(
                 **options,
-                gradient_accumulation_steps=opd_options.get(
-                    "gradient_accumulation_steps", 1
-                ),
-                max_completion_length=opd_options.get("max_completion_length", 96),
-                temperature=opd_options.get("temperature", 1.0),
-                top_p=opd_options.get("top_p", 1.0),
-                beta=opd_options.get("beta", 0.5),
+                max_completion_length=recipe_options.get("max_completion_length", 96),
+                temperature=recipe_options.get("temperature", 1.0),
+                top_p=recipe_options.get("top_p", 1.0),
+                beta=recipe_options.get("beta", 0.5),
                 use_vllm=False,
             ),
             teacher_model=teacher,
@@ -488,9 +638,16 @@ def main():
     parser.add_argument("job", type=Path)
     parser.add_argument("output", type=Path)
     cli = parser.parse_args()
-    job = load_job(cli.job)
     output = cli.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    try:
+        return run_training(load_job(cli.job), output)
+    except TrainingInputError as error:
+        (output / "training-error.txt").write_text(str(error), encoding="utf-8")
+        raise
+
+
+def run_training(job, output):
     signal.signal(signal.SIGTERM, stopping)
     signal.signal(signal.SIGINT, stopping)
     revision_path = output / "input-manifest.json"

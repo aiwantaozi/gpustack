@@ -17,11 +17,149 @@ from train import (
     input_key,
     last_checkpoint,
     load_job,
+    load_opd_models,
+    model_reference,
+    resolve_model_source,
+    validate_model_selection,
     write_result,
 )
 
 
 class TrainingContractTests(unittest.TestCase):
+    def test_opd_rejects_mismatched_tokenizers_before_loading_weights(self):
+        student = SimpleNamespace(
+            get_vocab=lambda: {"a": 0}, eos_token_id=1, bos_token_id=2
+        )
+        teacher = SimpleNamespace(
+            get_vocab=lambda: {"b": 0}, eos_token_id=1, bos_token_id=2
+        )
+        weights = Mock()
+        modules = {
+            "transformers": SimpleNamespace(
+                AutoConfig=Mock(from_pretrained=Mock(return_value=SimpleNamespace())),
+                AutoTokenizer=Mock(
+                    from_pretrained=Mock(side_effect=[student, teacher])
+                ),
+                AutoModelForCausalLM=Mock(from_pretrained=weights),
+            )
+        }
+        with patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(ValueError, "identical token IDs"):
+                load_opd_models(
+                    {"model_id": "owner/student", "teacher_model_id": "owner/teacher"},
+                    Path("output"),
+                    {"model_revision": None, "teacher_model_revision": None},
+                    "bf16",
+                )
+        weights.assert_not_called()
+
+    def test_explicit_source_rules_and_checkpoint_identity(self):
+        self.assertEqual(model_reference("Qwen/example", "modelscope"), "Qwen/example")
+        for value in ("https://example.com/a/b", "foo/..", "../repo", "/mnt/model"):
+            with self.assertRaises(ValueError):
+                model_reference(value, "modelscope")
+        with tempfile.TemporaryDirectory() as directory:
+            mounted = Path(directory) / "model"
+            mounted.mkdir()
+            with patch.dict("os.environ", {"GPUSTACK_TRAINING_MODEL_ROOT": directory}):
+                self.assertEqual(
+                    model_reference(str(mounted), "local_path"), str(mounted.resolve())
+                )
+                local_job = {"model_id": f"{mounted}/", "model_source": "local_path"}
+                validate_model_selection(local_job, "model")
+                self.assertEqual(local_job["model_id"], f"{mounted}/")
+                self.assertEqual(
+                    resolve_model_source(local_job, Path(directory), "model"),
+                    str(mounted.resolve()),
+                )
+                for value in ("Qwen/example", "/etc"):
+                    with self.assertRaises(ValueError):
+                        model_reference(value, "local_path")
+        job = {"recipe": "opd", "model_id": "Qwen/example"}
+        self.assertNotEqual(
+            input_key(job), input_key({**job, "model_source": "modelscope"})
+        )
+        self.assertEqual(input_key(job), input_key({**job, "model_source": None}))
+
+    def test_modelscope_download_is_frozen_for_resume(self):
+        job = {"model_id": "Qwen/example", "model_source": "modelscope", "attempt": 1}
+
+        def download(*, local_dir, **kwargs):
+            folder = Path(local_dir)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "config.json").write_text("{}")
+            (folder / "model.safetensors").touch()
+            return str(folder)
+
+        snapshot = Mock(side_effect=download)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(
+                sys.modules, {"modelscope": SimpleNamespace(snapshot_download=snapshot)}
+            ):
+                initial = resolve_model_source(job, root, "model")
+                resumed = resolve_model_source({**job, "attempt": 2}, root, "model")
+                self.assertEqual(initial, resumed)
+                self.assertEqual(snapshot.call_count, 1)
+                self.assertEqual(snapshot.call_args.kwargs["model_id"], "Qwen/example")
+                self.assertNotIn("*.py", snapshot.call_args.kwargs["allow_patterns"])
+                with self.assertRaisesRegex(ValueError, "snapshot"):
+                    resolve_model_source(
+                        {**job, "attempt": 2}, root / "missing", "model"
+                    )
+
+    def test_dpo_parameters_reach_trainer_and_checkpoint_identity(self):
+        parameters = {
+            "learning_rate": 0.00015,
+            "per_device_train_batch_size": 2,
+            "gradient_accumulation_steps": 3,
+            "lora_rank": 4,
+            "lora_alpha": 8,
+            "max_length": 768,
+            "beta": 0.25,
+        }
+        row = {
+            "messages": [{"role": "user", "content": "What is 2 + 2?"}],
+            "chosen": "4",
+            "rejected": "6",
+        }
+        job = {
+            "recipe": "dpo",
+            "model_id": "owner/student",
+            "max_steps": 5,
+            "dataset": {"rows": [row]},
+            "dpo_options": parameters,
+        }
+        options, lora = Mock(), Mock()
+        modules = {
+            "torch": SimpleNamespace(cuda=Mock(), bfloat16="bf16", float32="fp32"),
+            "datasets": SimpleNamespace(Dataset=Mock()),
+            "peft": SimpleNamespace(LoraConfig=lora),
+            "transformers": SimpleNamespace(
+                AutoModelForCausalLM=Mock(),
+                AutoTokenizer=Mock(),
+            ),
+            "trl": SimpleNamespace(
+                DistillationConfig=Mock(),
+                DistillationTrainer=Mock(),
+                DPOConfig=options,
+                DPOTrainer=Mock(
+                    return_value=SimpleNamespace(model=SimpleNamespace(peft_config={}))
+                ),
+                GRPOConfig=Mock(),
+                GRPOTrainer=Mock(),
+                SFTConfig=Mock(),
+                SFTTrainer=Mock(),
+            ),
+        }
+        with patch.dict(sys.modules, modules), patch("train.validate_dpo_targets"):
+            build_trainer(job, Path("output"), {"model_revision": None}, None)
+        for name in parameters.keys() - {"lora_rank", "lora_alpha"}:
+            self.assertEqual(options.call_args.kwargs.get(name), parameters[name])
+        self.assertEqual(lora.call_args.kwargs["r"], 4)
+        self.assertEqual(lora.call_args.kwargs["lora_alpha"], 8)
+        self.assertNotEqual(input_key(job), input_key({**job, "dpo_options": None}))
+
     def test_opd_options_are_passed_to_the_distillation_trainer(self):
         job = {
             "recipe": "opd",
@@ -55,6 +193,7 @@ class TrainingContractTests(unittest.TestCase):
             "datasets": SimpleNamespace(Dataset=Mock()),
             "peft": SimpleNamespace(LoraConfig=lora),
             "transformers": SimpleNamespace(
+                AutoConfig=Mock(from_pretrained=Mock(return_value=SimpleNamespace())),
                 AutoModelForCausalLM=Mock(
                     from_pretrained=Mock(
                         side_effect=[Mock(config=SimpleNamespace()), teacher]

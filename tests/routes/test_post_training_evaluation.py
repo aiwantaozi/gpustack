@@ -75,15 +75,20 @@ async def test_paired_report_can_read_prior_evidence_and_rejects_changed_cases(
     cases = [_case(method="text")]
     result = _result(True)
     snapshot = dict(case_digest=case_digest(cases), results=[result])
-    candidate = SimpleNamespace(baseline_evidence=snapshot, candidate_evidence=snapshot)
+    candidate = SimpleNamespace(
+        baseline_evidence=snapshot, candidate_evidence=snapshot, version=4
+    )
     monkeypatch.setattr(routes, "_visible_job", AsyncMock())
     monkeypatch.setattr(routes, "_cluster", AsyncMock())
     monkeypatch.setattr(routes, "_candidate", AsyncMock(return_value=candidate))
     monkeypatch.setattr(routes, "_cases", AsyncMock(return_value=cases))
-    report = await routes.get_candidate_evaluation(1, None, None)
+    report = await routes.get_candidate_evaluation(1, None, None, version=4)
     assert report.total == 1
     assert report.cases[0].baseline.output == "2"
     assert report.cases[0].baseline.metrics == {}
+    with pytest.raises(ConflictException) as error:
+        await routes.get_candidate_evaluation(1, None, None, version=3)
+    assert "Candidate changed" in error.value.message
     snapshot["case_digest"] = "different"
     with pytest.raises(ConflictException):
         await routes.get_candidate_evaluation(1, None, None)

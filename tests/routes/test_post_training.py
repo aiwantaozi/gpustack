@@ -5,6 +5,8 @@ from zipfile import ZipFile
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import (
     ConflictException,
@@ -324,3 +326,52 @@ def test_dpo_accepts_preference_pair_with_user_prompt():
     with pytest.raises(InvalidException) as error:
         post_training._validate_job_dataset("dpo", rows, [bad_prompt])
     assert "DPO validation record 1 must end with a user" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_job_search_matches_before_pagination_and_stays_tenant_scoped():
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(PostTrainingJob.__table__.create)
+        async with AsyncSession(engine) as session:
+            session.add_all(
+                [
+                    _job(id=index, name=f"Job {index}", owner_principal_id=1)
+                    for index in range(2, 24)
+                ]
+                + [
+                    _job(id=1, name="Older % draft", owner_principal_id=1),
+                    _job(id=24, name="Older % draft", owner_principal_id=2),
+                ]
+            )
+            await session.commit()
+            ctx = SimpleNamespace(
+                user=None, is_platform_admin=False, current_principal_id=1
+            )
+            first_page = await post_training.list_training_jobs(session, ctx, limit=20)
+            assert 1 not in {job.id for job in first_page}
+            for query in ("older", "%", "#1"):
+                jobs = await post_training.list_training_jobs(
+                    session, ctx, limit=20, search=query
+                )
+                assert [job.id for job in jobs] == [1]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dataset_size_limit_counts_only_submitted_fields(monkeypatch):
+    payload = PostTrainingDatasetCreate(name="Example", rows=_ROWS)
+    submitted_bytes = len(payload.model_dump_json(exclude_unset=True).encode("utf-8"))
+    monkeypatch.setattr(post_training, "_DATASET_BYTES", submitted_bytes)
+    saved = AsyncMock()
+    monkeypatch.setattr(post_training, "_saved", saved)
+    ctx = SimpleNamespace(current_principal_id=1)
+    await post_training.create_training_dataset(payload, None, ctx)
+    saved.assert_awaited_once()
+    with pytest.raises(InvalidException) as error:
+        await post_training.create_training_dataset(
+            payload.model_copy(update={"name": "One byte larger"}), None, ctx
+        )
+    assert "upload limit" in error.value.message

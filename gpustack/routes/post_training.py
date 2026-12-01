@@ -302,7 +302,10 @@ async def list_training_datasets(
 async def create_training_dataset(
     payload: PostTrainingDatasetCreate, session: SessionDep, ctx: TenantContextDep
 ):
-    if len(payload.model_dump_json().encode("utf-8")) > _DATASET_BYTES:
+    if (
+        len(payload.model_dump_json(exclude_unset=True).encode("utf-8"))
+        > _DATASET_BYTES
+    ):
         raise InvalidException(
             message="Training dataset exceeds the 1 MiB upload limit"
         )
@@ -326,13 +329,21 @@ async def list_training_jobs(
     ctx: TenantContextDep,
     offset: _Offset = 0,
     limit: _Limit = 100,
+    search: Annotated[str, Query(max_length=120)] = "",
 ):
+    statement = select(PostTrainingJob).where(
+        *tenant_list_conditions(ctx, PostTrainingJob)
+    )
+    query = search.strip()
+    if query:
+        predicate = col(PostTrainingJob.name).icontains(query, autoescape=True)
+        identifier = query.removeprefix("#")
+        if identifier.isascii() and identifier.isdecimal() and len(identifier) <= 10:
+            if int(identifier) <= 2**31 - 1:
+                predicate = predicate | (PostTrainingJob.id == int(identifier))
+        statement = statement.where(predicate)
     statement = (
-        select(PostTrainingJob)
-        .where(*tenant_list_conditions(ctx, PostTrainingJob))
-        .order_by(col(PostTrainingJob.id).desc())
-        .offset(offset)
-        .limit(limit)
+        statement.order_by(col(PostTrainingJob.id).desc()).offset(offset).limit(limit)
     )
     return (await session.exec(statement)).all()
 
@@ -373,7 +384,15 @@ async def create_training_job(
 
 @router.get("/jobs/{job_id}", response_model=PostTrainingJobPublic)
 async def get_training_job(job_id: int, session: SessionDep, ctx: TenantContextDep):
-    return await _visible_job(session, ctx, job_id)
+    job = await _visible_job(session, ctx, job_id)
+    count = await session.scalar(
+        select(PostTrainingDataset.evaluation_row_count).where(
+            PostTrainingDataset.id == job.dataset_id
+        )
+    )
+    public = PostTrainingJobPublic.model_validate(job, from_attributes=True)
+    public.evaluation_row_count = count
+    return public
 
 
 @router.post("/jobs/{job_id}/cancel", response_model=PostTrainingJobPublic)

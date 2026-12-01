@@ -53,6 +53,7 @@ from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.post_training_candidates import (
     CANDIDATE_WORKER_LABEL,
+    MAXIMUM_CASES,
     MINIMUM_CASES,
     ScoringInstance,
     adapter_fingerprint,
@@ -123,7 +124,11 @@ _UNSAFE_FLAGS = {
 
 @router.get("/candidates/capabilities")
 async def get_candidate_capabilities():
-    return {"enabled": candidate_root() is not None, "minimum_cases": MINIMUM_CASES}
+    return {
+        "enabled": candidate_root() is not None,
+        "minimum_cases": MINIMUM_CASES,
+        "maximum_cases": MAXIMUM_CASES,
+    }
 
 
 def _model_version(model: Model) -> str:
@@ -590,10 +595,13 @@ async def get_candidate_evaluation(
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=25)] = 10,
     outcome: EvaluationOutcome = "all",
+    version: Annotated[int | None, Query(ge=1)] = None,
 ):
     job = await _visible_job(session, ctx, job_id)
     cluster = await _cluster(session, ctx, job)
     candidate = await _candidate(session, job, cluster)
+    if version is not None:
+        _assert_version(candidate, version)
     if _comparison(candidate) is None:
         raise ConflictException(message="Complete the paired held-out comparison")
     cases = await _cases(session, job)

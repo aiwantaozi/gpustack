@@ -190,6 +190,7 @@ class PostTrainingJobPublic(BaseModel):
     id: int
     name: str
     dataset_id: int
+    evaluation_row_count: Optional[int] = None
     cluster_id: Optional[int]
     recipe: RecipeName
     model_id: str

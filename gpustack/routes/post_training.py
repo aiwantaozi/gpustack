@@ -27,6 +27,13 @@ from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import ModelInstance
 from gpustack.schemas.post_training import (
     MAX_TRAJECTORY_LINE_BYTES,
+    DatasetFileRequest,
+    DatasetPreview,
+    DatasetRepositoryRequest,
+    DatasetSourceFile,
+    DatasetSourceFiles,
+    DatasetSourceSearch,
+    DatasetSplit,
     PostTrainingClaim,
     PostTrainingClaimRequest,
     PostTrainingDataset,
@@ -45,6 +52,11 @@ from gpustack.schemas.post_training import (
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
+from gpustack.server.post_training_dataset_sources import (
+    list_dataset_source_files,
+    read_dataset_source_file,
+    search_dataset_sources,
+)
 from gpustack.utils.model_instance_workers import get_model_instance_worker_match
 
 _ACTIVE = ("claimed", "running", "cancelling")
@@ -280,7 +292,10 @@ async def list_training_datasets(
 ):
     statement = (
         select(PostTrainingDataset)
-        .where(*tenant_list_conditions(ctx, PostTrainingDataset))
+        .where(
+            col(PostTrainingDataset.deleted_at).is_(None),
+            *tenant_list_conditions(ctx, PostTrainingDataset),
+        )
         .options(
             load_only(
                 PostTrainingDataset.id,
@@ -289,6 +304,7 @@ async def list_training_datasets(
                 PostTrainingDataset.validation_row_count,
                 PostTrainingDataset.evaluation_row_count,
                 PostTrainingDataset.created_at,
+                PostTrainingDataset.sources,
             )
         )
         .order_by(col(PostTrainingDataset.id).desc())
@@ -296,6 +312,64 @@ async def list_training_datasets(
         .limit(limit)
     )
     return (await session.exec(statement)).all()
+
+
+@router.post("/datasets/sources/search", response_model=list[str])
+async def find_training_dataset_repositories(payload: DatasetSourceSearch):
+    return await search_dataset_sources(payload.provider, payload.query)
+
+
+@router.post("/datasets/sources/files", response_model=DatasetSourceFiles)
+async def discover_training_dataset_files(payload: DatasetRepositoryRequest):
+    return await list_dataset_source_files(
+        payload.provider, payload.repository, payload.revision
+    )
+
+
+@router.post("/datasets/sources/read", response_model=DatasetSourceFile)
+async def read_training_dataset_file(payload: DatasetFileRequest):
+    return await read_dataset_source_file(
+        payload.provider, payload.repository, payload.revision, payload.path
+    )
+
+
+@router.get("/datasets/{dataset_id}/preview", response_model=DatasetPreview)
+async def preview_training_dataset(
+    dataset_id: int,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    split: DatasetSplit = "rows",
+    offset: _Offset = 0,
+    limit: Annotated[int, Query(ge=1, le=20)] = 10,
+):
+    rows_column = getattr(PostTrainingDataset, split)
+    dataset = (
+        await session.exec(
+            select(PostTrainingDataset)
+            .where(
+                PostTrainingDataset.id == dataset_id,
+                col(PostTrainingDataset.deleted_at).is_(None),
+                *tenant_list_conditions(ctx, PostTrainingDataset),
+            )
+            .options(
+                load_only(
+                    PostTrainingDataset.id,
+                    PostTrainingDataset.owner_principal_id,
+                    PostTrainingDataset.sources,
+                    rows_column,
+                )
+            )
+        )
+    ).first()
+    assert_resource_visible(
+        ctx, dataset, not_found_message="Training dataset not found"
+    )
+    rows = getattr(dataset, split)
+    return DatasetPreview(
+        total=len(rows),
+        rows=rows[offset : offset + limit],
+        source=(dataset.sources or {}).get(split),
+    )
 
 
 @router.post("/datasets", response_model=PostTrainingDatasetPublic, status_code=201)
@@ -312,8 +386,14 @@ async def create_training_dataset(
     name = payload.name.strip()
     if not name:
         raise InvalidException(message="Dataset name must not be blank")
+    if payload.sources and any(
+        not getattr(payload, split) for split in payload.sources
+    ):
+        raise InvalidException(
+            message="A dataset source must belong to a non-empty split"
+        )
     dataset = PostTrainingDataset(
-        **payload.model_dump(exclude={"name"}),
+        **payload.model_dump(mode="json", exclude={"name"}),
         name=name,
         owner_principal_id=ctx.current_principal_id,
         row_count=len(payload.rows),

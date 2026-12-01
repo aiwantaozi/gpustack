@@ -69,6 +69,49 @@ class TrainingRecord(BaseModel):
         return value
 
 
+DatasetSplit = Literal["rows", "validation_rows", "evaluation_rows"]
+DatasetSourceProvider = Literal["huggingface", "modelscope"]
+
+
+class DatasetSourceSearch(BaseModel):
+    provider: DatasetSourceProvider
+    query: str = InputField(min_length=1, max_length=80)
+
+
+class DatasetRepositoryRequest(BaseModel):
+    provider: DatasetSourceProvider
+    repository: str = InputField(
+        min_length=1, max_length=192, pattern=r"^[\w.-]+(?:/[\w.-]+)?$"
+    )
+    revision: Optional[str] = InputField(None, min_length=1, max_length=128)
+
+
+class DatasetFileRequest(DatasetRepositoryRequest):
+    revision: str = InputField(min_length=1, max_length=128)
+    path: str = InputField(min_length=1, max_length=512)
+
+
+class DatasetSource(DatasetFileRequest):
+    sha256: str = InputField(pattern=r"^[a-f0-9]{64}$")
+
+
+class DatasetSourceFiles(BaseModel):
+    revision: str
+    files: list[str]
+
+
+class DatasetSourceFile(BaseModel):
+    revision: str
+    content: str
+    sha256: str
+
+
+class DatasetPreview(BaseModel):
+    total: int
+    rows: list[TrainingRecord]
+    source: Optional[DatasetSource] = None
+
+
 class PostTrainingDatasetCreate(BaseModel):
     name: str = InputField(min_length=1, max_length=120)
     rows: list[TrainingRecord] = InputField(min_length=1, max_length=1000)
@@ -78,6 +121,7 @@ class PostTrainingDatasetCreate(BaseModel):
     evaluation_rows: list[TrainingRecord] = InputField(
         default_factory=list, max_length=1000
     )
+    sources: Optional[dict[DatasetSplit, DatasetSource]] = None
 
 
 class PostTrainingDataset(SQLModel, BaseModelMixin, table=True):
@@ -88,6 +132,7 @@ class PostTrainingDataset(SQLModel, BaseModelMixin, table=True):
         default=None, foreign_key="principals.id", ondelete="SET NULL"
     )
     name: str = Field(max_length=120)
+    sources: Optional[dict] = Field(default=None, sa_column=Column(JSON))
     row_count: int
     validation_row_count: int
     evaluation_row_count: int
@@ -103,6 +148,8 @@ class PostTrainingDatasetPublic(BaseModel):
     validation_row_count: int
     evaluation_row_count: int
     created_at: datetime
+
+    sources: Optional[dict[DatasetSplit, DatasetSource]] = None
 
 
 class PostTrainingDatasetInput(BaseModel):

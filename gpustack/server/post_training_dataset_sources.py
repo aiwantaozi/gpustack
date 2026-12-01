@@ -1,0 +1,435 @@
+"""Read public, versioned text files from supported dataset Hubs."""
+
+import asyncio
+import hashlib
+import json
+import re
+from pathlib import PurePosixPath
+from typing import Optional
+from urllib.parse import quote
+
+import httpx
+
+from gpustack.api.exceptions import (
+    GatewayTimeoutException,
+    InvalidException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
+
+_HUGGINGFACE = "https://huggingface.co"
+_MODELSCOPE = "https://modelscope.cn"
+_HUGGINGFACE_HOSTS = frozenset({"huggingface.co"})
+_MODELSCOPE_HOSTS = frozenset({"modelscope.cn", "www.modelscope.cn"})
+_HUGGINGFACE_DOWNLOAD_HOSTS = _HUGGINGFACE_HOSTS | {
+    "cdn-lfs.huggingface.co",
+    "cdn-lfs.hf.co",
+    "cdn-lfs-us-1.hf.co",
+    "cdn-lfs-eu-1.hf.co",
+    "cas-bridge.xethub.hf.co",
+}
+_MODELSCOPE_DOWNLOAD_HOSTS = _MODELSCOPE_HOSTS | {
+    "cdn-lfs-cn-1.modelscope.cn",
+    "cdn-lfs-cn-2.modelscope.cn",
+}
+_REPOSITORY = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}"
+)
+_REVISION = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,127}")
+_COMMIT = re.compile(r"[A-Fa-f0-9]{40}")
+_EXTENSIONS = frozenset({".json", ".jsonl", ".ndjson", ".csv"})
+_MAX_FILE_BYTES = 1024**2
+_MAX_METADATA_BYTES = 2 * 1024**2
+_MAX_TREE_ENTRIES = 1000
+_TREE_PAGE_SIZE = 100
+_SEARCH_RESULTS = 20
+
+
+def _valid_repository(value: object) -> bool:
+    return isinstance(value, str) and _REPOSITORY.fullmatch(value) is not None
+
+
+def _revision(value: str) -> str:
+    if not _REVISION.fullmatch(value) or {"", ".", ".."} & set(value.split("/")):
+        raise InvalidException(message="Enter a valid dataset branch, tag, or commit")
+    return value
+
+
+def _supported_file(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 512
+        and not {"", ".", ".."} & set(value.split("/"))
+        and "\\" not in value
+        and "%" not in value
+        and not any(
+            ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
+            for char in value
+        )
+        and PurePosixPath(value).suffix.lower() in _EXTENSIONS
+    )
+
+
+def _validate_source(provider: str, repository: str) -> None:
+    _validate_provider(provider)
+    if not _valid_repository(repository):
+        raise InvalidException(message="Enter the dataset repository as owner/name")
+
+
+def _validate_provider(provider: str) -> None:
+    if provider not in {"huggingface", "modelscope"}:
+        raise InvalidException(message="Choose Hugging Face or ModelScope")
+
+
+def _hub_failure() -> ServiceUnavailableException:
+    return ServiceUnavailableException(
+        message="The dataset Hub could not return the requested data"
+    )
+
+
+def _public_source_missing() -> NotFoundException:
+    return NotFoundException(
+        message="The public dataset, version or file was not found"
+    )
+
+
+async def _read_body(response: httpx.Response, limit: int) -> bytes:
+    content_length = response.headers.get("content-length", "")
+    if content_length.isdecimal() and (
+        len(content_length) > 9 or int(content_length) > limit
+    ):
+        _raise_size_limit(limit)
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise _hub_failure()
+
+    body = bytearray()
+    async for chunk in response.aiter_raw():
+        if len(body) + len(chunk) > limit:
+            _raise_size_limit(limit)
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _raise_size_limit(limit: int) -> None:
+    if limit == _MAX_FILE_BYTES:
+        raise InvalidException(message="Choose a dataset file no larger than 1 MiB")
+    raise InvalidException(
+        message="Choose a dataset repository with a smaller file list"
+    )
+
+
+async def _get(
+    client: httpx.AsyncClient,
+    url: str,
+    allowed_hosts: frozenset[str],
+    *,
+    params: Optional[dict] = None,
+    limit: int = _MAX_METADATA_BYTES,
+) -> bytes:
+    try:
+        target = httpx.URL(url, params=params)
+        async with asyncio.timeout(15):
+            for _ in range(4):
+                if (
+                    target.scheme != "https"
+                    or target.host not in allowed_hosts
+                    or target.port not in (None, 443)
+                    or target.userinfo
+                ):
+                    raise _hub_failure()
+                async with client.stream(
+                    "GET", target, headers={"Accept-Encoding": "identity"}
+                ) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise _hub_failure()
+                        target = target.join(location)
+                        continue
+                    if response.status_code in {401, 403, 404}:
+                        raise _public_source_missing()
+                    if response.status_code != 200:
+                        raise _hub_failure()
+                    return await _read_body(response, limit)
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise GatewayTimeoutException(
+            message="The dataset Hub did not respond in time"
+        ) from exc
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise _hub_failure() from exc
+    raise _hub_failure()
+
+
+def _json(body: bytes) -> object:
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError) as exc:
+        raise _hub_failure() from exc
+
+
+def _modelscope_data(body: bytes) -> object:
+    data = _json(body)
+    if not isinstance(data, dict):
+        raise _hub_failure()
+    if data.get("Code") in (401, 403, 404):
+        raise _public_source_missing()
+    if data.get("Code") != 200:
+        raise _hub_failure()
+    return data.get("Data")
+
+
+async def _huggingface_info(
+    client: httpx.AsyncClient, repository: str, revision: Optional[str]
+) -> dict:
+    url = f"{_HUGGINGFACE}/api/datasets/{repository}"
+    if revision is not None:
+        url += f"/revision/{quote(revision, safe='')}"
+    data = _json(
+        await _get(
+            client,
+            url,
+            _HUGGINGFACE_HOSTS,
+            params={"expand": ["sha", "siblings", "private", "gated"]},
+        )
+    )
+    if not isinstance(data, dict):
+        raise _hub_failure()
+    sha = data.get("sha")
+    if not isinstance(sha, str) or not _COMMIT.fullmatch(sha):
+        raise _hub_failure()
+    if data.get("private") or data.get("gated"):
+        raise _public_source_missing()
+    return data
+
+
+def _parse_modelscope_refs(body: bytes) -> dict[str, str]:
+    # Smart Git ref advertisements use length-prefixed packets, not lines.
+    if not body.startswith(b"001e# service=git-upload-pack\n0000") or not body.endswith(
+        b"0000"
+    ):
+        raise _hub_failure()
+    refs = {}
+    offset = 34
+    while offset < len(body):
+        try:
+            length = int(body[offset : offset + 4], 16)
+        except ValueError as exc:
+            raise _hub_failure() from exc
+        if length == 0 and offset + 4 == len(body):
+            return refs
+        if length <= 4 or offset + length > len(body):
+            raise _hub_failure()
+        packet = body[offset + 4 : offset + length].split(b"\0", 1)[0].rstrip(b"\n")
+        commit, _, name = packet.partition(b" ")
+        raw_commit = commit.decode("ascii", errors="ignore")
+        if _COMMIT.fullmatch(raw_commit) and raw_commit != "0" * 40:
+            refs[name.decode("utf-8", errors="replace")] = raw_commit.lower()
+        offset += length
+    raise _hub_failure()
+
+
+async def _modelscope_revision(
+    client: httpx.AsyncClient, repository: str, revision: str
+) -> str:
+    if _COMMIT.fullmatch(revision):
+        return revision.lower()
+    refs = _parse_modelscope_refs(
+        await _get(
+            client,
+            f"{_MODELSCOPE}/datasets/{repository}.git/info/refs",
+            _MODELSCOPE_HOSTS,
+            params={"service": "git-upload-pack"},
+        )
+    )
+    names = (
+        (f"{revision}^{{}}", revision)
+        if revision.startswith("refs/tags/")
+        else (
+            revision,
+            f"refs/heads/{revision}",
+            f"refs/tags/{revision}^{{}}",
+            f"refs/tags/{revision}",
+        )
+    )
+    for name in names:
+        if name in refs:
+            return refs[name]
+    raise _public_source_missing()
+
+
+async def _modelscope_files(
+    client: httpx.AsyncClient, repository: str, revision: str
+) -> list[str]:
+    metadata = _modelscope_data(
+        await _get(
+            client,
+            f"{_MODELSCOPE}/api/v1/datasets/{repository}",
+            _MODELSCOPE_HOSTS,
+        )
+    )
+    if not isinstance(metadata, dict) or metadata.get("Visibility") != 5:
+        raise _public_source_missing()
+    dataset_id = str(metadata.get("Id"))
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", dataset_id):
+        raise _hub_failure()
+
+    files = []
+    url = f"{_MODELSCOPE}/api/v1/datasets/{dataset_id}/repo/tree"
+    for page in range(1, _MAX_TREE_ENTRIES // _TREE_PAGE_SIZE + 1):
+        data = _modelscope_data(
+            await _get(
+                client,
+                url,
+                _MODELSCOPE_HOSTS,
+                params={
+                    "Revision": revision,
+                    "Root": "/",
+                    "Recursive": "True",
+                    "PageNumber": page,
+                    "PageSize": _TREE_PAGE_SIZE,
+                },
+            )
+        )
+        if not isinstance(data, dict) or not isinstance(data.get("Files"), list):
+            raise _hub_failure()
+        total = data.get("TotalCount")
+        if not isinstance(total, int) or total < 0:
+            raise _hub_failure()
+        if total > _MAX_TREE_ENTRIES:
+            _raise_size_limit(_MAX_METADATA_BYTES)
+        files.extend(
+            item["Path"]
+            for item in data["Files"]
+            if isinstance(item, dict)
+            and item.get("Type") == "blob"
+            and _supported_file(item.get("Path"))
+        )
+        if page * _TREE_PAGE_SIZE >= total:
+            return sorted(set(files))
+    raise _hub_failure()
+
+
+async def search_dataset_sources(provider: str, query: str) -> list[str]:
+    """Find up to twenty public repositories on the selected Hub."""
+    _validate_provider(provider)
+    query = query.strip()
+    if not 2 <= len(query) <= 120:
+        raise InvalidException(message="Enter 2 to 120 characters to search the Hub")
+
+    async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
+        if provider == "huggingface":
+            data = _json(
+                await _get(
+                    client,
+                    f"{_HUGGINGFACE}/api/datasets",
+                    _HUGGINGFACE_HOSTS,
+                    params={"search": query, "limit": _SEARCH_RESULTS},
+                )
+            )
+        else:
+            data = _modelscope_data(
+                await _get(
+                    client,
+                    "https://www.modelscope.cn/api/v1/dolphin/datasets",
+                    _MODELSCOPE_HOSTS,
+                    params={
+                        "Query": query,
+                        "PageNumber": 1,
+                        "PageSize": _SEARCH_RESULTS,
+                    },
+                )
+            )
+    if not isinstance(data, list):
+        raise _hub_failure()
+    result = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if provider == "huggingface":
+            if item.get("private") or item.get("gated"):
+                continue
+            name = item.get("id")
+        else:
+            if item.get("Visibility") != 5:
+                continue
+            name = f"{item.get('Namespace', '')}/{item.get('Name', '')}"
+        if _valid_repository(name):
+            result.append(name)
+    return list(dict.fromkeys(result))[:_SEARCH_RESULTS]
+
+
+async def list_dataset_source_files(
+    provider: str, repository: str, revision: Optional[str] = None
+) -> dict:
+    """Resolve a dataset revision and list its supported text files."""
+    _validate_source(provider, repository)
+    async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
+        if provider == "huggingface":
+            info = await _huggingface_info(
+                client, repository, _revision(revision) if revision else None
+            )
+            siblings = info.get("siblings")
+            if not isinstance(siblings, list):
+                raise _hub_failure()
+            if len(siblings) > _MAX_TREE_ENTRIES:
+                _raise_size_limit(_MAX_METADATA_BYTES)
+            files = sorted(
+                {
+                    item["rfilename"]
+                    for item in siblings
+                    if isinstance(item, dict) and _supported_file(item.get("rfilename"))
+                }
+            )
+            return {"revision": info["sha"].lower(), "files": files}
+
+        resolved = await _modelscope_revision(
+            client, repository, _revision(revision or "HEAD")
+        )
+        files = await _modelscope_files(client, repository, resolved)
+        return {"revision": resolved, "files": files}
+
+
+async def read_dataset_source_file(
+    provider: str, repository: str, revision: str, path: str
+) -> dict:
+    """Read a supported file at an immutable revision for preview and import."""
+    _validate_source(provider, repository)
+    revision = _revision(revision)
+    if not _supported_file(path):
+        raise InvalidException(
+            message="Choose a JSON, JSONL, NDJSON or CSV dataset file"
+        )
+
+    async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
+        if provider == "huggingface":
+            if not _COMMIT.fullmatch(revision):
+                info = await _huggingface_info(client, repository, revision)
+                revision = info["sha"]
+            revision = revision.lower()
+            location = f"{_HUGGINGFACE}/datasets/{repository}/resolve/{revision}"
+            raw = await _get(
+                client,
+                f"{location}/{quote(path, safe='/')}",
+                _HUGGINGFACE_DOWNLOAD_HOSTS,
+                limit=_MAX_FILE_BYTES,
+            )
+        else:
+            revision = await _modelscope_revision(client, repository, revision)
+            raw = await _get(
+                client,
+                f"{_MODELSCOPE}/api/v1/datasets/{repository}/repo",
+                _MODELSCOPE_DOWNLOAD_HOSTS,
+                params={"Source": "SDK", "Revision": revision, "FilePath": path},
+                limit=_MAX_FILE_BYTES,
+            )
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise InvalidException(
+            message="The dataset file must use UTF-8 encoding"
+        ) from exc
+    return {
+        "revision": revision,
+        "content": content,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }

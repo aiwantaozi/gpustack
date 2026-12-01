@@ -9,6 +9,7 @@ from gpustack.api.exceptions import ConflictException
 from gpustack.gateway.utils import router_header_key
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.models import (
+    LoraListEntry,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
@@ -55,7 +56,15 @@ def test_worker_endpoint_disallows_userinfo_and_uses_fixed_request_path():
 
 
 @pytest.mark.asyncio
-async def test_pins_the_registered_worker_endpoint_and_refuses_a_new_process():
+@pytest.mark.parametrize("artifact", [False, True])
+async def test_pins_the_registered_worker_endpoint_and_refuses_a_new_process(artifact):
+    artifact_path = "/artifacts/21/2-" + "a" * 64
+    adapter = LoraListEntry(
+        lora_name="model:trained",
+        source=SourceEnum.LOCAL_PATH,
+        local_path=artifact_path,
+        path=artifact_path,
+    )
     model = Model(
         id=4,
         name="model",
@@ -63,6 +72,12 @@ async def test_pins_the_registered_worker_endpoint_and_refuses_a_new_process():
         local_path="/models/base",
         cluster_id=8,
         owner_principal_id=2,
+        meta=(
+            {"post_training_artifact": {"job_id": 21, "attempt": 2, "sha256": "a" * 64}}
+            if artifact
+            else None
+        ),
+        lora_list=[adapter] if artifact else None,
     )
     instance = ModelInstance(
         id=6,
@@ -76,6 +91,7 @@ async def test_pins_the_registered_worker_endpoint_and_refuses_a_new_process():
         state=ModelInstanceStateEnum.RUNNING,
         pid=50,
         owner_principal_id=2,
+        mounted_loras=[adapter] if artifact else None,
     )
     cluster = SimpleNamespace(id=8, deleted_at=None, registration_token="private-token")
     worker = _worker()
@@ -97,7 +113,21 @@ async def test_pins_the_registered_worker_endpoint_and_refuses_a_new_process():
     runtime = await resolve_runtime(session, model.id)
     assert runtime.registry_name == "model-4-6.dns"
     assert runtime.endpoint.port == 10101
+    assert runtime.served_name == ("model:trained" if artifact else "model")
     assert "private-token" not in repr(runtime)
+
+    if artifact:
+        reset_queries()
+        instance.mounted_loras = []
+        with pytest.raises(ConflictException):
+            await resolve_runtime(session, model.id)
+        instance.mounted_loras = [adapter]
+        reset_queries()
+        adapter.local_path = "/artifacts/different"
+        with pytest.raises(ConflictException) as error:
+            await resolve_runtime(session, model.id)
+        assert "training adapter configured" in error.value.message
+        adapter.local_path = artifact_path
 
     expected = {
         "registry_name": runtime.registry_name,

@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import re
 from dataclasses import asdict, dataclass
+from pathlib import PurePosixPath
 
 import httpx
 from sqlmodel import col, select
@@ -137,7 +139,10 @@ async def resolve_runtime(
             )
         )
     ).first()
-    served_name = f"{model.name}:trained" if candidate else model.name
+    adapter_path = (
+        candidate.adapter_path if candidate else _artifact_adapter_path(model)
+    )
+    served_name = f"{model.name}:trained" if adapter_path else model.name
     instances = (
         await session.exec(
             select(ModelInstance)
@@ -152,8 +157,8 @@ async def resolve_runtime(
         )
     ).all()
     for instance in servable_instances(model, instances):
-        if candidate and not any(
-            item.lora_name == served_name and item.path == candidate.adapter_path
+        if adapter_path and not any(
+            item.lora_name == served_name and item.path == adapter_path
             for item in (instance.mounted_loras or [])
         ):
             continue
@@ -178,6 +183,37 @@ async def resolve_runtime(
         "changed or is unavailable" if expected else "has no ready chat deployment"
     )
     raise ConflictException(message=f"Model {model_id} {message}")
+
+
+def _artifact_adapter_path(model: Model) -> str | None:
+    artifact = (model.meta or {}).get("post_training_artifact")
+    if not isinstance(artifact, dict):
+        return None
+    job_id = artifact.get("job_id")
+    attempt = artifact.get("attempt")
+    digest = artifact.get("sha256")
+    if (
+        type(job_id) is not int
+        or job_id <= 0
+        or type(attempt) is not int
+        or attempt <= 0
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", digest)
+    ):
+        raise ConflictException(
+            message=f"Model {model.id} has invalid training provenance"
+        )
+    expected = (str(job_id), f"{attempt}-{digest}")
+    for adapter in model.lora_list or []:
+        if (
+            adapter.lora_name in ("trained", f"{model.name}:trained")
+            and adapter.local_path
+            and PurePosixPath(adapter.local_path).parts[-2:] == expected
+        ):
+            return adapter.local_path
+    raise ConflictException(
+        message=f"Model {model.id} no longer has its training adapter configured"
+    )
 
 
 def _available_worker_endpoint(

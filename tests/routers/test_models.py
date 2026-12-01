@@ -57,6 +57,7 @@ from gpustack.schemas.models import (
     ScalingScheduleRule,
     SourceEnum,
 )
+from gpustack.schemas.post_training_candidates import PostTrainingCandidate
 from gpustack.schemas.principals import (
     Principal,
     PrincipalType,
@@ -910,6 +911,7 @@ TABLES = (
     ModelRoute.__table__,
     ModelRouteTarget.__table__,
     ModelRoutePrincipalLink.__table__,
+    PostTrainingCandidate.__table__,
     # the deploy-time route creation enables the least-load capability
     # for multi-replica models, which writes through the shared
     # capability policy table

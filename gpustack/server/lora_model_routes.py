@@ -85,7 +85,9 @@ async def create_lora_model_routes(
         if route_name in existing_names:
             continue
 
-        conflict = await ModelRoute.one_by_field(session, "name", route_name)
+        conflict = await ModelRoute.one_by_fields(
+            session, {"name": route_name, "owner_principal_id": owner_org_id}
+        )
         if conflict and conflict.created_model_id != model.id:
             raise BadRequestException(
                 message=(
@@ -106,6 +108,7 @@ async def create_lora_model_routes(
             },
             generic_proxy=generic_proxy,
             access_policy=access_policy,
+            owner_principal_id=owner_org_id,
             created_model_id=model.id,
             targets=1,
             ready_targets=0,

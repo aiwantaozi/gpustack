@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from zipfile import BadZipFile, ZipFile
+from zlib import error as DeflateError
 
 import httpx
 
@@ -61,49 +62,84 @@ def _extract_adapter(archive: Path, adapter: Path, model_id: str) -> str | None:
         for name, limit in _ADAPTER_FILES.items():
             contents = [item for item in bundle.infolist() if item.filename == name]
             if len(contents) != 1 or not 0 < contents[0].file_size <= limit:
-                raise ValueError(f"Invalid artifact member {name}")
+                raise ConflictException(message=f"Invalid artifact member {name}")
             with (
                 bundle.open(contents[0]) as source,
                 (adapter / name).open("xb") as target,
             ):
                 shutil.copyfileobj(source, target)
             (adapter / name).chmod(0o444)
-    configuration = json.loads((adapter / _ADAPTER_CONFIG).read_bytes())
+    try:
+        configuration = json.loads((adapter / _ADAPTER_CONFIG).read_bytes())
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ConflictException(
+            message="The PEFT adapter configuration is invalid"
+        ) from exc
     if not isinstance(configuration, dict) or configuration.get("peft_type") != "LORA":
-        raise ValueError("A PEFT LoRA adapter is required")
+        raise ConflictException(message="A PEFT LoRA adapter is required")
     if configuration.get("base_model_name_or_path") != model_id:
-        raise ValueError("The adapter trained base does not match this job")
+        raise ConflictException(
+            message="The adapter's trained base does not match this job"
+        )
     rank = configuration.get("r")
     if type(rank) is not int or not 1 <= rank <= 512:
-        raise ValueError("Invalid LoRA rank")
+        raise ConflictException(message="Invalid LoRA rank")
     revision = configuration.get("revision")
     if revision is not None and (
         not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
     ):
-        raise ValueError("A Hugging Face adapter must record an immutable revision")
+        raise ConflictException(
+            message="A Hugging Face adapter must record an immutable revision"
+        )
     return revision
 
 
+def _staged_adapter_matches(path: Path, expected_digest: str) -> bool:
+    if path.is_symlink() or not path.is_dir():
+        return False
+    members = list(path.iterdir())
+    return (
+        {member.name for member in members} == _ADAPTER_FILES.keys()
+        and all(not member.is_symlink() and member.is_file() for member in members)
+        and adapter_fingerprint(path) == expected_digest
+    )
+
+
 def stage_adapter(
-    *, root: Path, job_id: int, attempt: int, model_id: str, archive: Path
+    *,
+    root: Path,
+    job_id: int,
+    attempt: int,
+    model_id: str,
+    archive: Path,
+    publish: bool = True,
 ) -> StagedAdapter:
-    """Read a committed archive. Materialize only the two inert vLLM inputs."""
+    """Validate the inert vLLM inputs and optionally publish them by archive digest."""
     try:
         artifact_sha256 = file_sha256(archive)
         destination = root / str(job_id) / f"{attempt}-{artifact_sha256}"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".candidate-", dir=destination.parent) as temp:
+        if destination.parent.is_symlink():
+            raise ConflictException(message="The staged adapter directory is invalid")
+        if publish:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(
+            prefix=".candidate-", dir=destination.parent if publish else root
+        ) as temp:
             adapter = Path(temp) / "adapter"
             adapter.mkdir(mode=0o755)
             revision = _extract_adapter(archive, adapter, model_id)
             adapter_sha256 = adapter_fingerprint(adapter)
-            if destination.exists():
-                if adapter_fingerprint(destination) != adapter_sha256:
+            if destination.is_symlink() or destination.exists():
+                if not _staged_adapter_matches(destination, adapter_sha256):
                     raise ConflictException(message="The staged adapter was modified")
-            else:
+            elif publish:
                 adapter.rename(destination)
         return StagedAdapter(destination, artifact_sha256, adapter_sha256, revision)
-    except (BadZipFile, OSError, RuntimeError, ValueError) as exc:
+    except (BadZipFile, DeflateError, EOFError) as exc:
+        raise ConflictException(
+            message="The committed LoRA artifact ZIP archive is invalid"
+        ) from exc
+    except (OSError, RuntimeError, ValueError) as exc:
         raise ConflictException(
             message="Could not stage the committed PEFT LoRA artifact in the shared mount"
         ) from exc

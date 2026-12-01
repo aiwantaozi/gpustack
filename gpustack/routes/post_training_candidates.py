@@ -1,9 +1,10 @@
 """Isolated deployment, held-out scoring and explicit route promotion."""
 
 from pathlib import Path
+from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlmodel import col, select
 from starlette.concurrency import run_in_threadpool
 
@@ -42,6 +43,8 @@ from gpustack.schemas.post_training import PostTrainingDataset, PostTrainingJob
 from gpustack.schemas.post_training_candidates import (
     CandidateBind,
     CandidateCompare,
+    CandidateEvaluationPublic,
+    EvaluationOutcome,
     CandidatePublic,
     CandidateRouteChange,
     PostTrainingCandidate,
@@ -60,6 +63,7 @@ from gpustack.server.post_training_candidates import (
     score_cases,
     stage_adapter,
 )
+from gpustack.server.post_training_evaluation import evaluation_page
 from gpustack.server.services import ModelRouteService
 from gpustack.utils.command import flatten_to_argv, is_parameter_key
 from gpustack.utils.model_instance_workers import model_instance_endpoints
@@ -403,7 +407,7 @@ async def _has_candidate_routes(session: SessionDep, model_id: int) -> bool:
 async def _cases(session: SessionDep, job: PostTrainingJob):
     dataset = await _record(session, PostTrainingDataset, job.dataset_id)
     dataset = _owner(dataset, job.owner_principal_id, "Training dataset")
-    return held_out_cases(dataset)
+    return held_out_cases(dataset, recipe=job.recipe)
 
 
 def _assert_version(candidate: PostTrainingCandidate, expected: int) -> None:
@@ -438,19 +442,31 @@ def _comparison(candidate: PostTrainingCandidate) -> dict | None:
     if first is None or second is None or first["case_digest"] != second["case_digest"]:
         return None
     first_results, second_results = first["results"], second["results"]
-    if len(first_results) != len(second_results):
+    critical_cases = first.get("critical_cases", [])
+    if len(first_results) != len(second_results) or critical_cases != second.get(
+        "critical_cases", []
+    ):
         return None
     baseline_correct = sum(bool(result["correct"]) for result in first_results)
     candidate_correct = sum(bool(result["correct"]) for result in second_results)
     count = len(second_results)
+    critical = set(critical_cases)
+    critical_regressions = sum(
+        index in critical and bool(first["correct"]) and not bool(second["correct"])
+        for index, (first, second) in enumerate(
+            zip(first_results, second_results, strict=True), 1
+        )
+    )
     return dict(
         evaluated=count,
         baseline_correct=baseline_correct,
         candidate_correct=candidate_correct,
         minimum_cases=MINIMUM_CASES,
+        critical_regressions=critical_regressions,
         passed=count >= MINIMUM_CASES
         and candidate_correct >= baseline_correct
-        and candidate_correct > 0,
+        and candidate_correct > 0
+        and critical_regressions == 0,
     )
 
 
@@ -481,6 +497,8 @@ def _publication_blocker(
         return "The route no longer points to the original baseline"
     if comparison is None:
         return "Complete the paired held-out comparison"
+    if comparison["critical_regressions"]:
+        return "The candidate regressed on a protected held-out case"
     if not comparison["passed"]:
         return "The candidate did not meet the non-regression gate"
     if candidate.baseline_evidence["model_version"] != _model_version(baseline):
@@ -562,6 +580,39 @@ async def get_candidate(job_id: int, session: SessionDep, ctx: TenantContextDep)
     job = await _visible_job(session, ctx, job_id)
     cluster = await _cluster(session, ctx, job)
     return await _view(session, cluster, await _candidate(session, job, cluster))
+
+
+@router.get(_PATH + "/evaluation", response_model=CandidateEvaluationPublic)
+async def get_candidate_evaluation(
+    job_id: int,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=25)] = 10,
+    outcome: EvaluationOutcome = "all",
+):
+    job = await _visible_job(session, ctx, job_id)
+    cluster = await _cluster(session, ctx, job)
+    candidate = await _candidate(session, job, cluster)
+    if _comparison(candidate) is None:
+        raise ConflictException(message="Complete the paired held-out comparison")
+    cases = await _cases(session, job)
+    baseline = candidate.baseline_evidence
+    contender = candidate.candidate_evidence
+    if baseline["case_digest"] != case_digest(cases) or len(cases) != len(
+        baseline["results"]
+    ):
+        raise ConflictException(
+            message="The stored assessment uses a different held-out set"
+        )
+    return evaluation_page(
+        cases,
+        baseline["results"],
+        contender["results"],
+        offset=offset,
+        limit=limit,
+        outcome=outcome,
+    )
 
 
 @router.post(_PATH, response_model=CandidatePublic, status_code=201)
@@ -747,6 +798,7 @@ async def compare_candidate(
         model_version=_model_version(model),
         generation=runtime.generation,
         results=results,
+        critical_cases=[index for index, row in enumerate(cases, 1) if row.critical],
     )
     if payload.stage == "baseline":
         changes = dict(

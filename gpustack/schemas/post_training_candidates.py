@@ -2,11 +2,12 @@
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field as InputField
+from pydantic import BaseModel, Field as InputField, FiniteFloat
 from sqlalchemy import Column, JSON
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
+from gpustack.schemas.post_training import EvaluationMethod, TrainingMessage
 
 
 class PostTrainingCandidate(SQLModel, BaseModelMixin, table=True):
@@ -59,6 +60,7 @@ class CandidateComparisonPublic(BaseModel):
     baseline_correct: int
     candidate_correct: int
     minimum_cases: int
+    critical_regressions: int = 0
     passed: bool
 
 
@@ -82,3 +84,46 @@ class CandidatePublic(BaseModel):
     blocker: Optional[str]
     can_publish: bool
     can_rollback: bool
+
+
+EvaluationOutcome = Literal["all", "regressed", "improved", "failed"]
+
+
+class CandidateEvaluationResult(BaseModel):
+    output: str
+    correct: bool
+    metrics: dict[str, FiniteFloat] = InputField(default_factory=dict)
+    detail: dict = InputField(default_factory=dict)
+    latency_ms: Optional[FiniteFloat] = None
+
+
+class CandidateEvaluationCase(BaseModel):
+    index: int
+    method: EvaluationMethod
+    group: Optional[str]
+    critical: bool
+    messages: list[TrainingMessage]
+    expected: str
+    chosen: Optional[str] = None
+    rejected: Optional[str] = None
+    baseline: CandidateEvaluationResult
+    candidate: CandidateEvaluationResult
+
+
+class CandidateEvaluationSummary(BaseModel):
+    name: str
+    total: int
+    baseline_correct: int
+    candidate_correct: int
+    regressions: int
+    improvements: int
+    baseline_metrics: dict[str, FiniteFloat]
+    candidate_metrics: dict[str, FiniteFloat]
+
+
+class CandidateEvaluationPublic(BaseModel):
+    total: int
+    cases: list[CandidateEvaluationCase]
+    methods: list[CandidateEvaluationSummary]
+    groups: list[CandidateEvaluationSummary]
+    critical_regressions: int

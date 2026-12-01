@@ -10,6 +10,7 @@ from gpustack.mixins import BaseModelMixin
 
 RecipeName = Literal["sft-lora", "grpo", "opd", "dpo", "agentic-grpo"]
 ReportState = Literal["running", "succeeded", "failed", "cancelled"]
+EvaluationMethod = Literal["text", "json", "numeric", "preference", "tool"]
 
 
 class TrainingMessage(BaseModel):
@@ -35,6 +36,19 @@ class TrainingRecord(BaseModel):
             Annotated[str, InputField(min_length=1, max_length=4096)],
         ]
     ] = InputField(None, min_length=1, max_length=32)
+
+    evaluation_method: Optional[EvaluationMethod] = None
+    group: Optional[str] = InputField(None, min_length=1, max_length=80)
+    critical: bool = False
+
+    @field_validator("group")
+    @classmethod
+    def nonblank_group(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("Evaluation group must not be blank")
+        return value.strip()
 
     @field_validator("facts")
     @classmethod

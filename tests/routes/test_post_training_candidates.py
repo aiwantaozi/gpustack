@@ -353,8 +353,12 @@ async def test_worker_scoring_sends_only_the_prompt_and_rejects_wrong_model(
             transport=httpx.MockTransport(request_handler), **kwargs
         ),
     )
-    assert await service.score_cases(runtime, [case]) == [
-        {"output": "2", "correct": True}
-    ]
+    [report] = await service.score_cases(runtime, [case])
+    assert (report["output"], report["correct"], report["method"]) == (
+        "2",
+        True,
+        "text",
+    )
+    assert report["latency_ms"] >= 0
     with pytest.raises(ConflictException):
         await service.score_cases(runtime, [case])

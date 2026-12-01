@@ -1,0 +1,84 @@
+"""Persistence and API contracts for post-training candidate promotion."""
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field as InputField
+from sqlalchemy import Column, JSON
+from sqlmodel import Field, SQLModel
+
+from gpustack.mixins import BaseModelMixin
+
+
+class PostTrainingCandidate(SQLModel, BaseModelMixin, table=True):
+    __tablename__ = "post_training_candidates"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    job_id: int = Field(
+        foreign_key="post_training_jobs.id", ondelete="CASCADE", unique=True
+    )
+    attempt: int
+    owner_principal_id: int
+    model_id: int
+    model_name: str = Field(max_length=120)
+    baseline_model_id: int
+    route_id: int
+    route_target_id: int
+    artifact_sha256: str = Field(max_length=64)
+    adapter_path: str = Field(max_length=1024)
+    adapter_sha256: str = Field(max_length=64)
+    baseline_revision: Optional[str] = Field(default=None, max_length=64)
+    model_version: str = Field(max_length=64)
+    version: int = 1
+    state: str = Field(default="bound", max_length=16)
+    created_by: int
+    compared_by: Optional[int] = None
+    published_by: Optional[int] = None
+    rolled_back_by: Optional[int] = None
+    baseline_evidence: Optional[dict] = Field(default=None, sa_column=Column(JSON))
+    candidate_evidence: Optional[dict] = Field(default=None, sa_column=Column(JSON))
+    published_contract: Optional[str] = Field(default=None, max_length=64)
+
+
+class CandidateBind(BaseModel):
+    baseline_model_id: int = InputField(gt=0)
+    route_target_id: int = InputField(gt=0)
+
+
+class CandidateCompare(BaseModel):
+    stage: Literal["baseline", "candidate"]
+    version: int = InputField(ge=1)
+
+
+class CandidateRouteChange(BaseModel):
+    version: int = InputField(ge=1)
+    route_version: str = InputField(pattern=r"^[a-f0-9]{64}$")
+
+
+class CandidateComparisonPublic(BaseModel):
+    evaluated: int
+    baseline_correct: int
+    candidate_correct: int
+    minimum_cases: int
+    passed: bool
+
+
+class CandidatePublic(BaseModel):
+    id: int
+    job_id: int
+    model_id: int
+    model_name: str
+    baseline_model_id: int
+    route_id: int
+    route_target_id: int
+    state: Literal["bound", "evaluated", "published", "rolled_back"]
+    version: int
+    route_version: Optional[str]
+    route_name: Optional[str]
+    artifact_sha256: str
+    ready: bool
+    baseline_ready: bool
+    baseline_evaluated: bool
+    comparison: Optional[CandidateComparisonPublic]
+    blocker: Optional[str]
+    can_publish: bool
+    can_rollback: bool

@@ -56,6 +56,7 @@ from gpustack.routes import (
     grafana,
     prometheus,
     post_training,
+    post_training_candidates,
     gpu_instance_persistent_volume_types,
     gpu_instance_persistent_volumes,
     gpu_instance_types,
@@ -454,6 +455,11 @@ worker_client_router.include_router(
 admin_routers = [
     {
         "router": post_training.router,
+        "prefix": "/post-training",
+        "tags": ["Post-training"],
+    },
+    {
+        "router": post_training_candidates.router,
         "prefix": "/post-training",
         "tags": ["Post-training"],
     },

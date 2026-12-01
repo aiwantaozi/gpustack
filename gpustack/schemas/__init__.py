@@ -106,6 +106,9 @@ from gpustack.schemas.post_training import (  # noqa: F401 table registration
     PostTrainingJob,
     PostTrainingMetric,
 )
+from gpustack.schemas.post_training_candidates import (  # noqa: F401 table registration
+    PostTrainingCandidate,
+)
 from gpustack.schemas.benchmark_monitoring_payload import (  # noqa: F401 table registration
     BenchmarkMonitoringPayload,
 )

@@ -1,6 +1,7 @@
 import logging
 from typing import Set
 
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
@@ -17,6 +18,7 @@ from gpustack.schemas.model_routes import (
     ModelRouteTarget,
     TargetStateEnum,
 )
+from gpustack.schemas.post_training_candidates import PostTrainingCandidate
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.services import ModelRouteService
 from gpustack.utils.lora_model_source import (
@@ -45,6 +47,18 @@ async def create_lora_model_routes(
     """
     entries = normalized_lora_list(model)
     if not entries:
+        return
+
+    # Training candidates get traffic only through an explicitly switched route.
+    candidate = await session.exec(
+        select(PostTrainingCandidate.id)
+        .where(
+            PostTrainingCandidate.model_id == model.id,
+            col(PostTrainingCandidate.deleted_at).is_(None),
+        )
+        .limit(1)
+    )
+    if candidate.first() is not None:
         return
 
     existing = await ModelRoute.all_by_fields(
@@ -191,7 +205,8 @@ async def cleanup_orphan_lora_routes(session: AsyncSession, model: Model) -> boo
     for route in orphans:
         if route.name in mounted_names:
             logger.debug(
-                f"Skip cleanup of LoRA route {route.name!r}: still mounted on a running instance"
+                f"Skip cleanup of LoRA route {route.name!r}: "
+                "still mounted on a running instance"
             )
             continue
         await service.delete(route, auto_commit=False)

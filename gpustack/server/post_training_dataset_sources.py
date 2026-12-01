@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Optional, TypeGuard
 from urllib.parse import quote
@@ -16,10 +17,12 @@ from gpustack.api.exceptions import (
     NotFoundException,
     ServiceUnavailableException,
 )
+from gpustack.schemas.post_training import DatasetSourceSort
 from gpustack.server.post_training_dataset_card import catalog_configs
 
 _HUGGINGFACE = "https://huggingface.co"
 _MODELSCOPE = "https://modelscope.cn"
+_MODELSCOPE_DATASETS = "https://www.modelscope.cn/api/v1/dolphin/datasets"
 _HUGGINGFACE_HOSTS = frozenset({"huggingface.co"})
 _MODELSCOPE_HOSTS = frozenset({"modelscope.cn", "www.modelscope.cn"})
 _HUGGINGFACE_DOWNLOAD_HOSTS = _HUGGINGFACE_HOSTS | {
@@ -45,6 +48,13 @@ _MAX_README_BYTES = 128 * 1024
 _MAX_TREE_ENTRIES = 1000
 _TREE_PAGE_SIZE = 100
 _SEARCH_RESULTS = 20
+_BROWSE_RESULTS = 60
+_HUGGINGFACE_SORT = {
+    "trending": "trendingScore",
+    "likes": "likes",
+    "downloads": "downloads",
+    "updated": "lastModified",
+}
 
 
 def _valid_repository(value: object) -> bool:
@@ -184,19 +194,21 @@ def _modelscope_data(body: bytes) -> object:
 
 
 async def _huggingface_info(
-    client: httpx.AsyncClient, repository: str, revision: Optional[str]
+    client: httpx.AsyncClient,
+    repository: str,
+    revision: Optional[str],
+    *,
+    files_metadata: bool = False,
 ) -> dict:
     url = f"{_HUGGINGFACE}/api/datasets/{repository}"
     if revision is not None:
         url += f"/revision/{quote(revision, safe='')}"
-    data = _json(
-        await _get(
-            client,
-            url,
-            _HUGGINGFACE_HOSTS,
-            params={"expand": ["sha", "siblings", "private", "gated"]},
-        )
+    params = (
+        {"blobs": "true"}
+        if files_metadata
+        else {"expand": ["sha", "siblings", "private", "gated"]}
     )
+    data = _json(await _get(client, url, _HUGGINGFACE_HOSTS, params=params))
     if not isinstance(data, dict):
         raise _hub_failure()
     sha = data.get("sha")
@@ -264,7 +276,7 @@ async def _modelscope_revision(
 
 async def _modelscope_paths(
     client: httpx.AsyncClient, repository: str, revision: str
-) -> list[str]:
+) -> dict[str, Optional[int]]:
     metadata = _modelscope_data(
         await _get(
             client,
@@ -278,7 +290,7 @@ async def _modelscope_paths(
     if not re.fullmatch(r"[1-9][0-9]{0,18}", dataset_id):
         raise _hub_failure()
 
-    files = []
+    files = {}
     url = f"{_MODELSCOPE}/api/v1/datasets/{dataset_id}/repo/tree"
     for page in range(1, _MAX_TREE_ENTRIES // _TREE_PAGE_SIZE + 1):
         data = _modelscope_data(
@@ -302,15 +314,17 @@ async def _modelscope_paths(
             raise _hub_failure()
         if total > _MAX_TREE_ENTRIES:
             _raise_size_limit(_MAX_METADATA_BYTES)
-        files.extend(
-            item["Path"]
-            for item in data["Files"]
-            if isinstance(item, dict)
-            and item.get("Type") == "blob"
-            and _valid_path(item.get("Path"))
+        files.update(
+            {
+                item["Path"]: _nonnegative_int(item.get("Size"))
+                for item in data["Files"]
+                if isinstance(item, dict)
+                and item.get("Type") == "blob"
+                and _valid_path(item.get("Path"))
+            }
         )
         if page * _TREE_PAGE_SIZE >= total:
-            return sorted(set(files))
+            return files
     raise _hub_failure()
 
 
@@ -335,7 +349,7 @@ async def search_dataset_sources(provider: str, query: str) -> list[str]:
             data = _modelscope_data(
                 await _get(
                     client,
-                    "https://www.modelscope.cn/api/v1/dolphin/datasets",
+                    _MODELSCOPE_DATASETS,
                     _MODELSCOPE_HOSTS,
                     params={
                         "Query": query,
@@ -363,28 +377,141 @@ async def search_dataset_sources(provider: str, query: str) -> list[str]:
     return list(dict.fromkeys(result))[:_SEARCH_RESULTS]
 
 
+def _nonnegative_int(value: object) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _browse_date(value: object) -> Optional[str]:
+    try:
+        if isinstance(value, str) and len(value) <= 40:
+            date = datetime.fromisoformat(value)
+            return date.astimezone(timezone.utc).isoformat() if date.tzinfo else None
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return datetime.fromtimestamp(value, timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        pass
+    return None
+
+
+def _browse_entry(provider: str, item: dict) -> Optional[dict]:
+    if provider == "huggingface":
+        if item.get("private") or item.get("gated") or item.get("disabled"):
+            return None
+        repository = item.get("id")
+        likes = item.get("likes")
+        downloads = item.get("downloads")
+        updated_at = item.get("lastModified")
+    else:
+        namespace = item.get("Namespace")
+        name = item.get("Name")
+        if (
+            item.get("Visibility") != 5
+            or not isinstance(namespace, str)
+            or not isinstance(name, str)
+        ):
+            return None
+        repository = f"{namespace}/{name}"
+        likes = item.get("Likes")
+        downloads = item.get("Downloads")
+        updated_at = item.get("LastUpdatedTime")
+
+    if not _valid_repository(repository):
+        return None
+    return {
+        "repository": repository,
+        "likes": _nonnegative_int(likes),
+        "downloads": _nonnegative_int(downloads),
+        "updated_at": _browse_date(updated_at),
+    }
+
+
+async def browse_dataset_sources(
+    provider: str, query: Optional[str], sort: DatasetSourceSort
+) -> list[dict]:
+    """Browse a bounded first page of public datasets using the Hub's native order."""
+    _validate_provider(provider)
+    query = (query or "").strip()
+    if len(query) > 120:
+        raise InvalidException(message="Enter at most 120 characters to search the Hub")
+
+    async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
+        if provider == "huggingface":
+            params = {
+                "limit": _BROWSE_RESULTS,
+                "sort": _HUGGINGFACE_SORT[sort],
+                "gated": "false",
+                "expand": [
+                    "private",
+                    "gated",
+                    "disabled",
+                    "lastModified",
+                    "likes",
+                    "downloads",
+                ],
+            }
+            if query:
+                params["search"] = query
+            data = _json(
+                await _get(
+                    client,
+                    f"{_HUGGINGFACE}/api/datasets",
+                    _HUGGINGFACE_HOSTS,
+                    params=params,
+                )
+            )
+        else:
+            data = _modelscope_data(
+                await _get(
+                    client,
+                    _MODELSCOPE_DATASETS,
+                    _MODELSCOPE_HOSTS,
+                    params={
+                        "Query": query,
+                        "Sort": "downloads" if sort == "downloads" else "",
+                        "PageNumber": 1,
+                        "PageSize": _BROWSE_RESULTS,
+                    },
+                )
+            )
+    if not isinstance(data, list):
+        raise _hub_failure()
+
+    results = {}
+    for item in data:
+        if isinstance(item, dict) and (entry := _browse_entry(provider, item)):
+            results.setdefault(entry["repository"], entry)
+            if len(results) == _BROWSE_RESULTS:
+                break
+    return list(results.values())
+
+
 async def _resolve_hub_paths(
     client: httpx.AsyncClient,
     provider: str,
     repository: str,
     revision: Optional[str],
-) -> tuple[str, list[str]]:
+    *,
+    files_metadata: bool = False,
+) -> tuple[str, dict[str, Optional[int]]]:
     if provider == "huggingface":
         info = await _huggingface_info(
-            client, repository, _revision(revision) if revision else None
+            client,
+            repository,
+            _revision(revision) if revision else None,
+            files_metadata=files_metadata,
         )
         siblings = info.get("siblings")
         if not isinstance(siblings, list):
             raise _hub_failure()
         if len(siblings) > _MAX_TREE_ENTRIES:
             _raise_size_limit(_MAX_METADATA_BYTES)
-        paths = sorted(
-            {
-                item["rfilename"]
-                for item in siblings
-                if isinstance(item, dict) and _valid_path(item.get("rfilename"))
-            }
-        )
+        paths = {
+            item["rfilename"]: _nonnegative_int(item.get("size"))
+            for item in siblings
+            if isinstance(item, dict) and _valid_path(item.get("rfilename"))
+        }
         return info["sha"].lower(), paths
 
     resolved = await _modelscope_revision(
@@ -450,12 +577,12 @@ async def list_dataset_source_files(
     """Resolve a dataset revision and list its supported text files."""
     _validate_source(provider, repository)
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
-        resolved, paths = await _resolve_hub_paths(
+        resolved, entries = await _resolve_hub_paths(
             client, provider, repository, revision
         )
     return {
         "revision": resolved,
-        "files": [path for path in paths if _supported_file(path)],
+        "files": [path for path in sorted(entries) if _supported_file(path)],
     }
 
 
@@ -465,14 +592,18 @@ async def inspect_dataset_source(
     """Inspect a pinned repository's card and explicitly declared dataset splits."""
     _validate_source(provider, repository)
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
-        resolved, paths = await _resolve_hub_paths(
-            client, provider, repository, revision
+        resolved, entries = await _resolve_hub_paths(
+            client, provider, repository, revision, files_metadata=True
         )
+        paths = sorted(entries)
         readme = await _read_dataset_card(client, provider, repository, resolved, paths)
     files = [path for path in paths if _supported_file(path)]
     return {
         "revision": resolved,
         "files": files,
+        "file_sizes": {
+            path: entries[path] for path in files if entries[path] is not None
+        },
         "readme": readme,
         "configs": catalog_configs(readme, paths, files) if readme is not None else [],
     }

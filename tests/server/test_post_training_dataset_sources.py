@@ -201,6 +201,112 @@ async def test_search_only_lists_public_repositories(monkeypatch, provider):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("sort", "hub_sort"),
+    [
+        ("trending", "trendingScore"),
+        ("likes", "likes"),
+        ("downloads", "downloads"),
+        ("updated", "lastModified"),
+    ],
+)
+async def test_browse_huggingface_keeps_public_repositories_and_stats(
+    monkeypatch, sort, hub_sort
+):
+    def handle(request):
+        params = request.url.params
+        assert request.url.host == "huggingface.co"
+        assert request.url.path == "/api/datasets"
+        assert params["sort"] == hub_sort
+        assert params["gated"] == "false"
+        assert int(params["limit"]) == 60
+        assert "search" not in params
+        sample = {
+            "id": "org/sample",
+            "downloads": 123,
+            "likes": 0,
+            "lastModified": "2026-10-03T05:06:07.000Z",
+        }
+        return _payload(
+            [
+                {"id": "org/gated", "gated": "auto"},
+                {"id": "org/private", "private": True},
+                {"id": "org/disabled", "disabled": True},
+                {"id": "org/../invalid"},
+                sample,
+                sample,
+                {
+                    "id": "org/no-stats",
+                    "downloads": -1,
+                    "likes": True,
+                    "lastModified": "unavailable",
+                },
+            ]
+        )
+
+    _mock_hub(monkeypatch, handle)
+    assert await sources.browse_dataset_sources("huggingface", None, sort) == [
+        {
+            "repository": "org/sample",
+            "downloads": 123,
+            "likes": 0,
+            "updated_at": "2026-10-03T05:06:07+00:00",
+        },
+        {
+            "repository": "org/no-stats",
+            "downloads": None,
+            "likes": None,
+            "updated_at": None,
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sort", "hub_sort"),
+    [("trending", ""), ("downloads", "downloads"), ("likes", ""), ("updated", "")],
+)
+async def test_browse_modelscope_bounds_results_and_uses_supported_sort(
+    monkeypatch, sort, hub_sort
+):
+    def handle(request):
+        params = request.url.params
+        assert request.url.host == "www.modelscope.cn"
+        assert request.url.path == "/api/v1/dolphin/datasets"
+        assert params["Query"] == "sample"
+        assert params["Sort"] == hub_sort
+        assert params["PageNumber"] == "1"
+        assert int(params["PageSize"]) == 60
+        rows = [
+            {"Namespace": "org", "Name": "private", "Visibility": 1},
+            {"Namespace": "org", "Name": "missing-visibility"},
+        ]
+        rows.extend(
+            {
+                "Namespace": "org",
+                "Name": f"sample-{index}",
+                "Visibility": 5,
+                "Downloads": 456,
+                "Likes": 5,
+                "LastUpdatedTime": 1791003967,
+            }
+            for index in range(65)
+        )
+        return _payload({"Code": 200, "Data": rows})
+
+    _mock_hub(monkeypatch, handle)
+    results = await sources.browse_dataset_sources("modelscope", " sample ", sort)
+    assert len(results) == 60
+    assert results[0] == {
+        "repository": "org/sample-0",
+        "downloads": 456,
+        "likes": 5,
+        "updated_at": "2026-10-03T05:06:07+00:00",
+    }
+    assert results[-1]["repository"] == "org/sample-59"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("provider", "repository", "revision", "path"),
     [
         ("other", "safe/repo", _COMMIT, "file.jsonl"),
@@ -297,14 +403,18 @@ configs:
 
     def handle(request):
         if request.url.path == "/api/datasets/team/sample/revision/stable":
+            assert request.url.params["blobs"] == "true"
             return _payload(
                 {
                     "sha": _COMMIT,
-                    "siblings": [
-                        {"rfilename": name}
+                    "siblings": [{"rfilename": "data/start.csv", "size": 31}]
+                    + [
+                        {
+                            "rfilename": name,
+                            "size": 50 if name.endswith(".parquet") else None,
+                        }
                         for name in (
                             "README.md",
-                            "data/start.csv",
                             "data/root.jsonl",
                             "data/sub/shard.jsonl",
                             "mixed/usable.csv",
@@ -324,6 +434,7 @@ configs:
     assert catalog["revision"] == _COMMIT
     assert "# Pinned dataset card" in catalog["readme"]
     assert "mixed/unsupported.parquet" not in catalog["files"]
+    assert catalog["file_sizes"] == {"data/start.csv": 31}
     assert catalog["configs"] == [
         {
             "name": "default",
@@ -408,7 +519,7 @@ async def test_modelscope_catalog_fetches_card_at_resolved_commit(monkeypatch):
                         "TotalCount": 2,
                         "Files": [
                             {"Type": "blob", "Path": "README.md"},
-                            {"Type": "blob", "Path": "train.jsonl"},
+                            {"Type": "blob", "Path": "train.jsonl", "Size": 37},
                         ],
                     },
                 }
@@ -423,6 +534,7 @@ async def test_modelscope_catalog_fetches_card_at_resolved_commit(monkeypatch):
         "revision": _COMMIT,
         "readme": "# ModelScope dataset",
         "files": ["train.jsonl"],
+        "file_sizes": {"train.jsonl": 37},
         "configs": [],
     }
 

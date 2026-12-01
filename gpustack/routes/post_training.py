@@ -30,6 +30,8 @@ from gpustack.schemas.post_training import (
     DatasetFileRequest,
     DatasetPreview,
     DatasetRepositoryRequest,
+    DatasetSourceBrowse,
+    DatasetSourceBrowseResult,
     DatasetSourceCatalog,
     DatasetSourceFile,
     DatasetSourceFiles,
@@ -54,6 +56,7 @@ from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
 from gpustack.server.post_training_dataset_sources import (
+    browse_dataset_sources,
     inspect_dataset_source,
     list_dataset_source_files,
     read_dataset_source_file,
@@ -319,6 +322,11 @@ async def list_training_datasets(
 @router.post("/datasets/sources/search", response_model=list[str])
 async def find_training_dataset_repositories(payload: DatasetSourceSearch):
     return await search_dataset_sources(payload.provider, payload.query)
+
+
+@router.post("/datasets/sources/browse", response_model=list[DatasetSourceBrowseResult])
+async def browse_training_dataset_repositories(payload: DatasetSourceBrowse):
+    return await browse_dataset_sources(payload.provider, payload.query, payload.sort)
 
 
 @router.post("/datasets/sources/files", response_model=DatasetSourceFiles)

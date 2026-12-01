@@ -77,11 +77,25 @@ class TrainingRecord(BaseModel):
 
 DatasetSplit = Literal["rows", "validation_rows", "evaluation_rows"]
 DatasetSourceProvider = Literal["huggingface", "modelscope"]
+DatasetSourceSort = Literal["trending", "likes", "downloads", "updated"]
 
 
 class DatasetSourceSearch(BaseModel):
     provider: DatasetSourceProvider
     query: str = InputField(min_length=1, max_length=80)
+
+
+class DatasetSourceBrowse(BaseModel):
+    provider: DatasetSourceProvider
+    query: Optional[str] = InputField(None, max_length=120)
+    sort: DatasetSourceSort = "trending"
+
+
+class DatasetSourceBrowseResult(BaseModel):
+    repository: str
+    likes: Optional[int] = None
+    downloads: Optional[int] = None
+    updated_at: Optional[str] = None
 
 
 class DatasetRepositoryRequest(BaseModel):
@@ -148,6 +162,7 @@ class DatasetCatalogConfig(BaseModel):
 class DatasetSourceCatalog(DatasetSourceFiles):
     readme: Optional[str] = None
     configs: list[DatasetCatalogConfig] = InputField(default_factory=list)
+    file_sizes: dict[str, int] = InputField(default_factory=dict)
 
 
 class DatasetSourceFile(BaseModel):

@@ -12,6 +12,7 @@ from gpustack.schemas.post_training import (
     DatasetFileRequest,
     DatasetRepositoryRequest,
     DatasetSource,
+    DatasetSourceBrowse,
     DatasetSourceSearch,
     PostTrainingDataset,
     PostTrainingDatasetCreate,
@@ -109,6 +110,20 @@ async def test_hub_endpoints_pass_only_explicit_source_arguments(monkeypatch):
     )
     search.assert_awaited_once_with("modelscope", "sample")
     assert result == ["owner/sample"]
+
+
+@pytest.mark.asyncio
+async def test_hub_browse_accepts_an_empty_query(monkeypatch):
+    response = [{"repository": "owner/sample", "likes": 4}]
+    browse = AsyncMock(return_value=response)
+    monkeypatch.setattr(post_training, "browse_dataset_sources", browse)
+    assert (
+        await post_training.browse_training_dataset_repositories(
+            DatasetSourceBrowse(provider="huggingface")
+        )
+        == response
+    )
+    browse.assert_awaited_once_with("huggingface", None, "trending")
 
 
 @pytest.mark.asyncio

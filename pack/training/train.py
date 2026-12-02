@@ -643,11 +643,62 @@ def build_trainer(job, output, refs, callback):
     return trainer
 
 
+def append_metrics(output, attempt, step, values):
+    if not values:
+        return
+    with (output / "metrics.jsonl").open("a", encoding="utf-8") as stream:
+        for name, value in values.items():
+            stream.write(
+                json.dumps(
+                    {"step": step, "name": name, "value": value, "attempt": attempt}
+                )
+                + "\n"
+            )
+
+
+def record_cuda_peaks(output, attempt, step, previous):
+    if os.getenv("GPUSTACK_TRAINING_CPU") == "1":
+        return
+    try:
+        import torch
+
+        if not torch.cuda.is_initialized():
+            return
+        # Each attempt runs in a fresh process. Reading allocator high-water marks
+        # captures peaks between observations, including generation and evaluation.
+        values = {
+            "resource/cuda_peak_allocated_gib": torch.cuda.max_memory_allocated()
+            / 2**30,
+            "resource/cuda_peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
+        }
+        increases = {
+            name: value
+            for name, value in values.items()
+            if value > previous.get(name, 0)
+        }
+        append_metrics(output, attempt, step, increases)
+        previous.update(increases)
+    except Exception as error:
+        # A diagnostic write during exception unwinding must preserve the training error.
+        print(f"Could not record CUDA memory peaks: {error}", file=sys.stderr)
+
+
 def training_callback(output, attempt):
     from transformers import TrainerCallback
 
     class TrainingCallback(TrainerCallback):
+        def __init__(self):
+            self.step = 0
+            self.primary = True
+            self.peaks = {}
+
+        def record_cuda_peaks(self):
+            if self.primary:
+                record_cuda_peaks(output, attempt, self.step, self.peaks)
+
         def on_step_end(self, args, state, control, **kwargs):
+            self.step = state.global_step
+            self.primary = state.is_world_process_zero
             if STOP_REQUESTED:
                 control.should_training_stop = True
                 control.should_save = True
@@ -662,31 +713,24 @@ def training_callback(output, attempt):
             return control
 
         def on_log(self, args, state, control, logs=None, **kwargs):
-            if not state.is_world_process_zero:
+            self.step = state.global_step
+            self.primary = state.is_world_process_zero
+            if not self.primary:
                 return
-            with (output / "metrics.jsonl").open("a", encoding="utf-8") as stream:
-                for name, value in (logs or {}).items():
-                    if not isinstance(value, (int, float)) or not math.isfinite(value):
-                        continue
-                    # TRL carries its cumulative training count into eval logs.
-                    if name == "eval_num_tokens":
-                        continue
+            values = {}
+            for name, value in (logs or {}).items():
+                if not isinstance(value, (int, float)) or not math.isfinite(value):
+                    continue
+                # TRL carries its cumulative training count into eval logs.
+                if name != "eval_num_tokens":
                     metric = (
                         "eval/" + name[5:]
                         if name.startswith("eval_")
                         else "train/" + name
                     )
-                    stream.write(
-                        json.dumps(
-                            {
-                                "step": state.global_step,
-                                "name": metric,
-                                "value": value,
-                                "attempt": attempt,
-                            }
-                        )
-                        + "\n"
-                    )
+                    values[metric] = value
+            append_metrics(output, attempt, self.step, values)
+            self.record_cuda_peaks()
 
     return TrainingCallback()
 
@@ -734,8 +778,15 @@ def run_training(job, output):
     if job["attempt"] > 1 and resume is None:
         raise ValueError("There is no complete checkpoint to resume.")
     callback = training_callback(output, job["attempt"])
+    try:
+        return train_and_save(job, output, refs, resume, callback)
+    finally:
+        callback.record_cuda_peaks()
+
+
+def train_and_save(job, output, refs, resume, callback):
     trainer = build_trainer(job, output, refs, callback)
-    atomic_json(revision_path, refs)
+    atomic_json(output / "input-manifest.json", refs)
     if STOP_REQUESTED:
         return 143
     trainer.train(resume_from_checkpoint=str(resume) if resume else None)

@@ -22,6 +22,8 @@ from train import (
     main,
     model_reference,
     resolve_model_source,
+    run_training,
+    training_callback,
     validate_model_selection,
     write_result,
 )
@@ -36,6 +38,88 @@ _ASSIGNED_GPU = {
 
 
 class TrainingContractTests(unittest.TestCase):
+    def test_cuda_metrics_include_train_eval_and_artifact_save_peaks(self):
+        gib = 2**30
+        cuda = Mock()
+        cuda.is_initialized.return_value = True
+        cuda.max_memory_allocated.return_value = 2 * gib
+        cuda.max_memory_reserved.return_value = 3 * gib
+        state = SimpleNamespace(is_world_process_zero=True, global_step=1)
+
+        def trainer(job, output, refs, callback):
+            def train(**kwargs):
+                callback.on_log(None, state, None, {"loss": 1.0})
+                cuda.max_memory_allocated.return_value = 4 * gib
+                cuda.max_memory_reserved.return_value = 5 * gib
+                callback.on_log(None, state, None, {"eval_loss": 0.5})
+
+            def save(artifact):
+                cuda.max_memory_reserved.return_value = 6 * gib
+                (Path(artifact) / "adapter_model.safetensors").touch()
+
+            return SimpleNamespace(train=train, save_model=save, state=state)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(
+                sys.modules,
+                {
+                    "transformers": SimpleNamespace(TrainerCallback=object),
+                    "torch": SimpleNamespace(cuda=cuda),
+                },
+            ),
+            patch.dict("os.environ", {"GPUSTACK_TRAINING_CPU": "0"}),
+            patch("train.build_trainer", side_effect=trainer),
+            patch("train.signal.signal"),
+        ):
+            output = Path(directory)
+            run_training({"model_id": "example/model", "attempt": 1}, output)
+            rows = [
+                json.loads(line)
+                for line in (output / "metrics.jsonl").read_text().splitlines()
+            ]
+        self.assertEqual(
+            [(row["name"], row["value"]) for row in rows],
+            [
+                ("train/loss", 1),
+                ("resource/cuda_peak_allocated_gib", 2),
+                ("resource/cuda_peak_reserved_gib", 3),
+                ("eval/loss", 0.5),
+                ("resource/cuda_peak_allocated_gib", 4),
+                ("resource/cuda_peak_reserved_gib", 5),
+                ("resource/cuda_peak_reserved_gib", 6),
+            ],
+        )
+        self.assertTrue(all(row["attempt"] == 1 and row["step"] == 1 for row in rows))
+        cuda.reset_peak_memory_stats.assert_not_called()
+        cuda.synchronize.assert_not_called()
+
+    def test_cuda_diagnostics_preserve_failures_and_skip_cpu(self):
+        cuda = Mock()
+        cuda.is_initialized.side_effect = RuntimeError("No allocator")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(
+                sys.modules,
+                {
+                    "transformers": SimpleNamespace(TrainerCallback=object),
+                    "torch": SimpleNamespace(cuda=cuda),
+                },
+            ),
+            patch("train.build_trainer", side_effect=ValueError("Original failure")),
+            patch("train.signal.signal"),
+            patch.dict("os.environ", {"GPUSTACK_TRAINING_CPU": "0"}),
+        ):
+            output = Path(directory)
+            with self.assertRaisesRegex(ValueError, "Original failure"):
+                run_training({"model_id": "example/model", "attempt": 1}, output)
+            cuda.is_initialized.assert_called_once()
+            cuda.reset_mock()
+            with patch.dict("os.environ", {"GPUSTACK_TRAINING_CPU": "1"}):
+                training_callback(output, 2).record_cuda_peaks()
+            cuda.is_initialized.assert_not_called()
+            self.assertFalse((output / "metrics.jsonl").exists())
+
     def test_gpu_verification_flag_requires_the_assignment_before_training(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"

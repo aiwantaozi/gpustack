@@ -18,6 +18,7 @@ from gpustack.schemas.workers import Worker
 
 def _session():
     session = MagicMock()
+    session.exec = AsyncMock(return_value=MagicMock(first=lambda: None))
     session.commit = AsyncMock()
     session.rollback = AsyncMock()
     return session

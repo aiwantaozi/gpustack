@@ -233,6 +233,67 @@ def test_reregistration_rechecks_cluster_after_worker_lock(registration):
     api.persist.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("has_principal", "disable_training", "active", "expected"),
+    [
+        (True, False, True, 200),
+        (True, True, True, 409),
+        (False, False, True, 409),
+        (True, True, False, 200),
+        (False, False, False, 200),
+    ],
+)
+def test_reregistration_preserves_active_training_ownership(
+    registration, has_principal, disable_training, active, expected
+):
+    api = registration
+    api.app.dependency_overrides[get_current_user] = lambda: _principal("cluster")
+    payload = _payload(100, True)
+    worker = Worker.model_validate(
+        {
+            **payload,
+            "id": 20,
+            "labels": {**payload["labels"], "post-training": "enabled"},
+            "token": "synthetic-worker-token",
+            "system_principal_id": 30 if has_principal else None,
+        }
+    )
+    api.get_cluster.return_value = Cluster(
+        id=100, name="cluster", provider=ClusterProvider.Docker
+    )
+    api.list_workers.return_value = [worker]
+    api.get_worker.return_value = worker
+    if has_principal:
+        api.get_principal.return_value = SimpleNamespace(api_keys=[object()])
+    if disable_training:
+        payload["labels"]["post-training"] = "disabled"
+
+    def read_attempt(statement):
+        api.get_worker.assert_awaited_once_with(
+            api.session, worker.id, for_update=True, refresh=True
+        )
+        assert "FROM post_training_jobs" in str(statement)
+        assert str(statement).endswith("FOR UPDATE")
+        return MagicMock(first=lambda: 9 if active else None)
+
+    api.session.exec.side_effect = read_attempt
+    with TestClient(api.app) as client:
+        response = client.post("/v2/workers", json=payload)
+
+    assert response.status_code == expected, response.text
+    if has_principal and not disable_training:
+        api.session.exec.assert_not_awaited()
+    else:
+        api.session.exec.assert_awaited_once()
+    if expected == 409:
+        api.persist.assert_not_awaited()
+    else:
+        api.persist.assert_awaited_once()
+        assert response.json()["labels"]["post-training"] == (
+            "disabled" if disable_training else "enabled"
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'binding', ['main', 'subordinate', 'workload', 'legacy_router', 'none']
@@ -616,6 +677,7 @@ def test_registration_repair_binding_obeys_only_assigned_managed_cohort(
     )
     registration.session.exec.return_value = MagicMock()
     registration.session.exec.return_value.all.return_value = [engine, router]
+    registration.session.exec.return_value.first.return_value = None
     payload = WorkerCreate.model_validate(_payload(100, True))
     payload.worker_version = '2.3.1'
     with TestClient(registration.app) as client:

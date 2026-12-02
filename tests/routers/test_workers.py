@@ -295,6 +295,7 @@ async def test_delete_worker_allowed_for_org_admin_in_owning_org():
     worker = _worker(owner_principal_id=10)
     ctx = _ctx(current_principal_id=10, org_role=OrgRole.OWNER)
     session = MagicMock()
+    session.exec = AsyncMock(return_value=MagicMock(first=lambda: None))
 
     with (
         _patch_worker_one_by_id(worker),
@@ -355,6 +356,7 @@ async def test_delete_worker_allowed_for_platform_admin():
     worker = _worker(owner_principal_id=10)
     ctx = _ctx(is_platform_admin=True, current_principal_id=None)
     session = MagicMock()
+    session.exec = AsyncMock(return_value=MagicMock(first=lambda: None))
 
     with (
         _patch_worker_one_by_id(worker),

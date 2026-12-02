@@ -43,6 +43,7 @@ def batch(monkeypatch):
     session = AsyncMock()
     result = MagicMock()
     result.all.side_effect = lambda: rows
+    result.first.return_value = None
     session.exec.return_value = result
     save = AsyncMock()
     monkeypatch.setattr(WorkerService, "batch_update", save)
@@ -98,6 +99,51 @@ def test_batch_locks_fresh_live_rows_in_id_order_with_tenant_scope(batch, dialec
 def test_duplicate_targets_are_updated_once(batch):
     assert _post(batch, ids=[2, 1, 1]).status_code == 204
     batch.save.assert_awaited_once_with(batch.rows)
+
+
+def test_batch_cannot_release_training_worker_with_an_active_attempt(batch):
+    batch.rows[1].labels = {"post-training": "enabled"}
+    original = [dict(row.labels) for row in batch.rows]
+    workers_result = batch.session.exec.return_value
+    batch.session.exec.side_effect = [workers_result, MagicMock(first=lambda: 9)]
+
+    response = _post(batch, labels={"post-training": "disabled", "env": "prod"})
+
+    assert response.status_code == 409, response.text
+    assert [row.labels for row in batch.rows] == original
+    batch.save.assert_not_awaited()
+    worker_statement, job_statement = (
+        call.args[0] for call in batch.session.exec.await_args_list
+    )
+    sql = [
+        str(statement.compile(compile_kwargs={"literal_binds": True}))
+        for statement in (worker_statement, job_statement)
+    ]
+    assert "FROM workers" in sql[0] and "FOR UPDATE" in sql[0]
+    assert "FROM post_training_jobs" in sql[1] and "FOR UPDATE" in sql[1]
+    assert "post_training_jobs.worker_id IN (2)" in sql[1]
+    assert "('claimed', 'running', 'cancelling')" in sql[1]
+
+
+def test_batch_can_release_training_worker_after_attempt_exits(batch):
+    batch.rows[1].labels = {"post-training": "enabled"}
+    workers_result = batch.session.exec.return_value
+    batch.session.exec.side_effect = [workers_result, MagicMock(first=lambda: None)]
+
+    response = _post(batch, labels={"post-training": "disabled"})
+
+    assert response.status_code == 204, response.text
+    assert batch.rows[1].labels == {"post-training": "disabled"}
+    assert batch.session.exec.await_count == 2
+    batch.save.assert_awaited_once_with(batch.rows)
+
+
+def test_batch_can_edit_other_labels_on_training_worker(batch):
+    batch.rows[1].labels = {"post-training": "enabled"}
+
+    assert _post(batch).status_code == 204
+    assert batch.rows[1].labels == {"post-training": "enabled", "env": "prod"}
+    batch.session.exec.assert_awaited_once()
 
 
 @pytest.mark.parametrize("labels", [{}, {"env": "old"}])
@@ -195,6 +241,34 @@ async def test_single_worker_edit_still_replaces_labels(batch, monkeypatch, labe
     assert worker.labels == labels
 
 
+@pytest.mark.asyncio
+async def test_single_worker_edit_cannot_remove_active_training_label(
+    batch, monkeypatch
+):
+    worker = batch.rows[1]
+    worker.labels = {"post-training": "enabled"}
+    lookup = AsyncMock(return_value=worker)
+    monkeypatch.setattr(Worker, "one_by_id", lookup)
+    save = AsyncMock()
+    monkeypatch.setattr(WorkerService, "update", save)
+    batch.session.exec.return_value.first.return_value = 9
+
+    with pytest.raises(ConflictException) as error:
+        await workers.update_worker(
+            ctx=batch.ctx,
+            session=batch.session,
+            id=worker.id,
+            worker_in=WorkerUpdate(name=worker.name, labels={}),
+        )
+
+    assert "Wait for the active training attempt" in error.value.message
+    lookup.assert_awaited_once_with(
+        batch.session, worker.id, for_update=True, refresh=True
+    )
+    assert worker.labels == {"post-training": "enabled"}
+    save.assert_not_awaited()
+
+
 def test_worker_delete_preserves_stop_barrier_conflict(batch, monkeypatch):
     lookup = AsyncMock(return_value=batch.rows[0])
     monkeypatch.setattr(Worker, "one_by_id", lookup)
@@ -208,6 +282,32 @@ def test_worker_delete_preserves_stop_barrier_conflict(batch, monkeypatch):
     assert lookup.await_args.kwargs["for_update"] is True
 
 
+@pytest.mark.parametrize("external_id", [None, "cloud-instance"])
+def test_worker_delete_refuses_active_training_assignment(
+    batch, monkeypatch, external_id
+):
+    worker = batch.rows[0]
+    worker.external_id = external_id
+    worker.worker_uuid = "f6580403-d217-44f9-8afc-20d9701dd859"
+    lookup = AsyncMock(return_value=worker)
+    monkeypatch.setattr(Worker, "one_by_id", lookup)
+    delete = AsyncMock()
+    monkeypatch.setattr(WorkerService, "delete", delete)
+    release_client = AsyncMock()
+    batch.client.app.state.message_server_handler = SimpleNamespace(
+        release_client=release_client
+    )
+    batch.session.exec.return_value.first.return_value = 9
+
+    response = batch.client.delete("/v2/workers/1")
+
+    assert response.status_code == 409, response.text
+    assert "Wait for the active training attempt" in response.text
+    assert lookup.await_args.kwargs["for_update"] is True
+    delete.assert_not_awaited()
+    release_client.assert_not_awaited()
+
+
 def test_worker_delete_checks_tenant_before_stop_barrier(batch, monkeypatch):
     batch.rows[0].owner_principal_id = 20
     monkeypatch.setattr(Worker, "one_by_id", AsyncMock(return_value=batch.rows[0]))
@@ -215,6 +315,7 @@ def test_worker_delete_checks_tenant_before_stop_barrier(batch, monkeypatch):
     monkeypatch.setattr(WorkerService, "delete", delete)
     assert batch.client.delete("/v2/workers/1").status_code == 404
     delete.assert_not_awaited()
+    batch.session.exec.assert_not_awaited()
 
 
 def test_cloud_worker_delete_locks_before_changing_state(batch, monkeypatch):

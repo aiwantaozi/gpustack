@@ -96,6 +96,7 @@ from gpustack.cloud_providers.common import key_bytes_to_openssh_pem
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.labels import LabelFilter
 from gpustack.utils.network import is_offline
+from gpustack.utils.post_training import is_training_worker
 
 router = APIRouter()
 system_name_prefix = "system/worker"
@@ -381,6 +382,26 @@ async def get_worker_label_options(
     ]
 
 
+async def _assert_training_workers_idle(
+    session: SessionDep, worker_ids: list[int]
+) -> None:
+    if not worker_ids:
+        return
+    # Callers hold the Worker locks. Read the current attempts in the same
+    # Worker-then-job lock order used by training admission and reporting.
+    active = await session.exec(
+        select(PostTrainingJob.id)
+        .where(
+            col(PostTrainingJob.worker_id).in_(worker_ids),
+            col(PostTrainingJob.state).in_(("claimed", "running", "cancelling")),
+        )
+        .limit(1)
+        .with_for_update()
+    )
+    if active.first() is not None:
+        raise ConflictException(message="Wait for the active training attempt to exit")
+
+
 @router.post("/labels", status_code=204)
 async def update_worker_labels(
     ctx: TenantContextDep,
@@ -398,6 +419,11 @@ async def update_worker_labels(
         worker = by_id.get(worker_id)
         assert_resource_visible(ctx, worker, not_found_message="worker not found")
         assert_org_owned_writable(ctx, worker, resource_label="worker")
+
+    if body.labels.get("post-training", "enabled") != "enabled":
+        await _assert_training_workers_idle(
+            session, [worker.id for worker in workers if is_training_worker(worker)]
+        )
 
     changed = []
     for worker in workers:
@@ -959,10 +985,19 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
             if cluster is None or cluster.deleted_at is not None:
                 raise NotFoundException(message="Cluster not found")
 
-            instances = await _registration_instances(session, existing_worker)
             existing_principal = await _resolve_existing_worker_principal(
                 session, existing_worker
             )
+            if existing_worker is not None and (
+                existing_principal is None
+                or (
+                    is_training_worker(existing_worker)
+                    and worker_in.labels.get("post-training", "enabled") != "enabled"
+                )
+            ):
+                await _assert_training_workers_idle(session, [existing_worker.id])
+
+            instances = await _registration_instances(session, existing_worker)
             if existing_worker is not None and existing_principal is None:
                 WorkerService.assert_model_cohort_stopped(existing_worker, instances)
 
@@ -1048,21 +1083,10 @@ async def update_worker(
     patch = worker_in.model_dump(exclude_unset=True)
     if (
         worker_in.labels is not None
-        and (worker.labels or {}).get("post-training") == "enabled"
+        and is_training_worker(worker)
         and worker_in.labels.get("post-training") != "enabled"
     ):
-        active = await session.exec(
-            select(PostTrainingJob.id)
-            .where(
-                PostTrainingJob.worker_id == id,
-                col(PostTrainingJob.state).in_(("claimed", "running", "cancelling")),
-            )
-            .limit(1)
-        )
-        if active.first() is not None:
-            raise ConflictException(
-                message="Wait for the active training attempt to exit"
-            )
+        await _assert_training_workers_idle(session, [id])
     if worker_in.maintenance is not None:
         worker.maintenance = _maintenance_with_server_liveness(
             worker_in.maintenance, worker, worker.proxy_mode
@@ -1094,6 +1118,7 @@ async def delete_worker(
         worker = None
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     assert_org_owned_writable(ctx, worker, resource_label="worker")
+    await _assert_training_workers_idle(session, [id])
     worker_uuid = worker.worker_uuid
     try:
         soft = worker.external_id is not None

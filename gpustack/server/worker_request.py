@@ -94,6 +94,7 @@ async def _request_to_worker(
     headers: Optional[Dict[str, str]] = None,
     timeout: Optional[aiohttp.ClientTimeout] = None,
     raise_on_error: bool = True,
+    bounded_read: bool = False,
 ):
     """
     Async context manager for worker requests. Yields resp and auto-closes on exit.
@@ -132,6 +133,11 @@ async def _request_to_worker(
             headers=req_headers,
             timeout=timeout,
             proxy=worker.get_proxy_address(),
+            **(
+                {"allow_redirects": False, "auto_decompress": False}
+                if bounded_read
+                else {}
+            ),
         )
         if resp.status >= 400 and raise_on_error:
             error_text = await resp.text()
@@ -161,9 +167,13 @@ async def request_to_worker(
     headers: Optional[Dict[str, str]] = None,
     timeout: Optional[aiohttp.ClientTimeout] = None,
     raise_on_error: bool = True,
+    max_response_bytes: Optional[int] = None,
 ) -> Tuple[aiohttp.ClientResponse, Optional[bytes]]:
     """
     Send a request to a worker.
+
+    With a byte limit, read an uncompressed response incrementally and
+    keep the request on the addressed Worker.
 
     Returns:
         Tuple of (response, body_bytes). Body is None if no content.
@@ -181,9 +191,22 @@ async def request_to_worker(
         data=data,
         headers=headers,
         timeout=timeout,
-        raise_on_error=raise_on_error,
+        raise_on_error=raise_on_error and max_response_bytes is None,
+        bounded_read=max_response_bytes is not None,
     ) as resp:
-        body = await resp.read()
+        if max_response_bytes is None:
+            body = await resp.read()
+        else:
+            if raise_on_error:
+                resp.raise_for_status()
+            if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+                raise aiohttp.ClientError("Encoded Worker metadata is unsupported")
+            buffer = bytearray()
+            async for chunk in resp.content.iter_chunked(16384):
+                if len(buffer) + len(chunk) > max_response_bytes:
+                    raise aiohttp.ClientError("Worker response exceeds size limit")
+                buffer.extend(chunk)
+            body = bytes(buffer)
         return resp, body if body else None
 
 

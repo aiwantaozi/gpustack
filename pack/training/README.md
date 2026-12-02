@@ -62,7 +62,21 @@ The server records the selected device for the attempt, and the runner checks
 the visible device UUID and CUDA capacity before loading model weights. The
 request is a device selection constraint. Actual training memory depends on
 the recipe, model, batch, sequence length, and other activity on the device.
-Jobs that omit the request use the default single-GPU selection.
+When the request is omitted, the server reads the base model configuration
+and, for OPD, the teacher configuration. Standard dense Llama, Mistral, Qwen2
+and Qwen3 layouts have a single-GPU estimate for each supported recipe. The
+server saves the BF16 and FP32 estimates with the job and uses the candidate
+device's compute capability to choose a capacity floor. A manual minimum takes
+precedence. Older jobs and jobs with unavailable or unsupported metadata use
+the default single-GPU selection.
+
+The static model estimates resident weights, LoRA state and the peak of the
+training, generation and scoring phases. It assumes memory-efficient attention.
+Online recipes currently assume a 1,024-token prompt; agentic rollouts include
+an allowance for tool context. CUDA workspace and allocator headroom use
+heuristic allowances. Job metrics `resource/cuda_peak_allocated_gib` and
+`resource/cuda_peak_reserved_gib` report PyTorch allocator high-water marks
+from the training process for comparison.
 
 ## SFT and DPO tokenizer preview
 

@@ -1,5 +1,6 @@
 """REST endpoints for dedicated-worker post-training jobs."""
 
+import asyncio
 import json
 import os
 from datetime import datetime, timezone
@@ -75,6 +76,9 @@ from gpustack.server.post_training_dataset_sources import (
     search_dataset_sources,
 )
 from gpustack.utils.model_instance_workers import get_model_instance_worker_match
+from gpustack.server.post_training_model_metadata import load_training_model_config
+from gpustack.server.post_training_resource_estimate import estimate_training_gpu_memory
+from gpustack.utils.gpu import compare_compute_capability
 from gpustack.utils.post_training import (
     GIB,
     pinnable_training_devices,
@@ -447,10 +451,10 @@ async def _visible_training_dataset(
 
 
 async def require_active_training_dataset(
-    session: SessionDep, ctx: TenantContextDep, dataset_id: int
+    session: SessionDep, ctx: TenantContextDep, dataset_id: int, *, lock: bool = True
 ) -> PostTrainingDataset:
-    """Lock an eligible input until the caller commits the new job."""
-    dataset = await _visible_training_dataset(session, ctx, dataset_id, lock=True)
+    """Check input eligibility, locking by default through the caller's commit."""
+    dataset = await _visible_training_dataset(session, ctx, dataset_id, lock=lock)
     if dataset.archived_at is not None:
         raise ConflictException(message="Training dataset is archived")
     return dataset
@@ -615,6 +619,42 @@ async def list_training_jobs(
     return (await session.exec(statement)).all()
 
 
+async def _job_resource_estimate(
+    session, ctx, cluster_id, payload, model, teacher, options
+):
+    workers = []
+    if model.startswith("/") or (teacher and teacher.startswith("/")):
+        workers = (
+            await session.exec(
+                select(Worker)
+                .where(
+                    Worker.cluster_id == cluster_id,
+                    Worker.state == WorkerStateEnum.READY,
+                    col(Worker.deleted_at).is_(None),
+                    *tenant_list_conditions(ctx, Worker),
+                )
+                .order_by(Worker.id)
+            )
+        ).all()
+    configs = [load_training_model_config(model, payload.model_source, workers)]
+    if teacher:
+        configs.append(
+            load_training_model_config(teacher, payload.teacher_model_source, workers)
+        )
+    base, *teachers = await asyncio.gather(*configs)
+    estimate = (
+        estimate_training_gpu_memory(
+            payload.recipe,
+            base,
+            teacher_config=teachers[0] if teachers else None,
+            options=options,
+        )
+        if base
+        else None
+    )
+    return estimate or {"method": "unavailable"}
+
+
 @router.post("/jobs", response_model=PostTrainingJobPublic, status_code=201)
 async def create_training_job(
     payload: PostTrainingJobCreate, session: SessionDep, ctx: TenantContextDep
@@ -627,7 +667,10 @@ async def create_training_job(
         teacher = payload.teacher_model_id or _teacher_model()
         if teacher is None:
             raise InvalidException(message="Choose a teacher model for the OPD recipe")
-    dataset = await require_active_training_dataset(session, ctx, payload.dataset_id)
+    automatic = payload.min_gpu_memory_gib is None
+    dataset = await require_active_training_dataset(
+        session, ctx, payload.dataset_id, lock=not automatic
+    )
     _validate_job_dataset(payload.recipe, dataset.rows, dataset.validation_rows)
     owner = ctx.current_principal_id or dataset.owner_principal_id
     cluster = await _target_cluster(session, ctx, payload.cluster_id, owner)
@@ -640,6 +683,19 @@ async def create_training_job(
         opd_options = (payload.opd_options or OpdOptions()).model_dump()
     elif payload.recipe == "dpo":
         dpo_options = (payload.dpo_options or DpoOptions()).model_dump()
+    estimate = None
+    if automatic:
+        estimate = await _job_resource_estimate(
+            session,
+            ctx,
+            cluster.id,
+            payload,
+            model,
+            teacher,
+            opd_options or dpo_options,
+        )
+        # Recheck archive/ownership under lock after the bounded metadata lookup.
+        await require_active_training_dataset(session, ctx, payload.dataset_id)
     return await _saved(
         session,
         PostTrainingJob(
@@ -656,6 +712,7 @@ async def create_training_job(
             dpo_options=dpo_options,
             max_steps=payload.max_steps,
             min_gpu_memory_gib=payload.min_gpu_memory_gib,
+            resource_estimate=estimate,
         ),
     )
 
@@ -821,6 +878,9 @@ async def _claim_payload(session: SessionDep, job: PostTrainingJob) -> dict:
     dataset = await session.get(PostTrainingDataset, job.dataset_id)
     return {
         **job.model_dump(),
+        # The Worker/runner contract enforces the frozen floor for this attempt.
+        "min_gpu_memory_gib": job.min_gpu_memory_gib
+        or (job.assigned_gpu or {}).get("required_memory_gib"),
         "dataset": PostTrainingDatasetInput(
             id=dataset.id,
             rows=dataset.rows,
@@ -850,6 +910,49 @@ async def _busy_with_inference(session: SessionDep, worker: Worker) -> bool:
     )
 
 
+def _estimate_precision(device: GPUDeviceStatus) -> str:
+    return (
+        "bf16_gib"
+        if compare_compute_capability(device.compute_capability, "8.0") >= 0
+        else "fp32_gib"
+    )
+
+
+def _needs_training_gpu_assignment(job: PostTrainingJob) -> bool:
+    return (
+        job.min_gpu_memory_gib is not None
+        or (job.resource_estimate or {}).get("method") == "static_v1"
+    )
+
+
+def _device_floor_gib(job: PostTrainingJob, device: GPUDeviceStatus) -> int:
+    return job.min_gpu_memory_gib or job.resource_estimate[_estimate_precision(device)]
+
+
+def _fits_training_gpu(job: PostTrainingJob, device: GPUDeviceStatus) -> bool:
+    return (training_gpu_memory_bytes(device) or 0) >= _device_floor_gib(
+        job, device
+    ) * GIB
+
+
+def _eligible_training_resources(devices: list[GPUDeviceStatus]):
+    capacity = {"bf16_gib": 0, "fp32_gib": 0}
+    for device in devices:
+        precision = _estimate_precision(device)
+        capacity[precision] = max(
+            capacity[precision], (training_gpu_memory_bytes(device) or 0) // GIB
+        )
+    manual = col(PostTrainingJob.min_gpu_memory_gib)
+    estimate = col(PostTrainingJob.resource_estimate)
+    auto_fits = (
+        estimate.is_(None)
+        | (estimate["method"].as_string() == "unavailable")
+        | (estimate["bf16_gib"].as_integer() <= capacity["bf16_gib"])
+        | (estimate["fp32_gib"].as_integer() <= capacity["fp32_gib"])
+    )
+    return (manual <= max(capacity.values())) | (manual.is_(None) & auto_fits)
+
+
 async def _queue_reason(
     session: SessionDep, job: PostTrainingJob
 ) -> TrainingQueueReason:
@@ -875,18 +978,14 @@ async def _queue_reason(
     cuda = [worker for worker in ready if training_cuda_devices(worker)]
     if not cuda:
         return "no_cuda_worker"
-    if job.min_gpu_memory_gib is not None:
+    if _needs_training_gpu_assignment(job):
         pinnable = [(worker, pinnable_training_devices(worker)) for worker in cuda]
         if not any(devices for _, devices in pinnable):
             return "gpu_pinning_unavailable"
-        required_bytes = job.min_gpu_memory_gib * GIB
         cuda = [
             worker
             for worker, devices in pinnable
-            if any(
-                (training_gpu_memory_bytes(device) or 0) >= required_bytes
-                for device in devices
-            )
+            if any(_fits_training_gpu(job, device) for device in devices)
         ]
         if not cuda:
             return "insufficient_gpu_memory"
@@ -942,10 +1041,6 @@ async def claim_training_job(
     if await _busy_with_inference(session, worker):
         return None
     devices = pinnable_training_devices(worker) if payload.supports_gpu_pinning else []
-    max_memory_gib = max(
-        ((training_gpu_memory_bytes(device) or 0) // GIB for device in devices),
-        default=0,
-    )
     statement = (
         select(PostTrainingJob)
         .where(
@@ -953,8 +1048,7 @@ async def claim_training_job(
             PostTrainingJob.state == "queued",
             (col(PostTrainingJob.worker_id).is_(None))
             | (PostTrainingJob.worker_id == worker.id),
-            (col(PostTrainingJob.min_gpu_memory_gib).is_(None))
-            | (col(PostTrainingJob.min_gpu_memory_gib) <= max_memory_gib),
+            _eligible_training_resources(devices),
         )
         .order_by(PostTrainingJob.id)
         .limit(1)
@@ -974,16 +1068,11 @@ async def claim_training_job(
 def _training_gpu_assignment(
     job: PostTrainingJob, devices: list[GPUDeviceStatus]
 ) -> dict | None:
-    if job.min_gpu_memory_gib is None:
+    if not _needs_training_gpu_assignment(job):
         return None
-    minimum_bytes = job.min_gpu_memory_gib * GIB
     # Prefer the smallest device that meets the declared capacity.
     device = min(
-        (
-            device
-            for device in devices
-            if (training_gpu_memory_bytes(device) or 0) >= minimum_bytes
-        ),
+        (device for device in devices if _fits_training_gpu(job, device)),
         key=lambda device: (training_gpu_memory_bytes(device), device.index),
     )
     return TrainingGPUAssignment(
@@ -991,6 +1080,9 @@ def _training_gpu_assignment(
         uuid=device.uuid,
         name=device.name,
         memory_bytes=training_gpu_memory_bytes(device),
+        required_memory_gib=(
+            _device_floor_gib(job, device) if job.min_gpu_memory_gib is None else None
+        ),
     ).model_dump()
 
 

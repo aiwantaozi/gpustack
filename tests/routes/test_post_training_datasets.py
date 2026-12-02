@@ -142,6 +142,9 @@ async def test_dataset_archive_restore_and_rename_keep_the_saved_input(
 
     job = PostTrainingJobCreate(name="Job", dataset_id=identifier, recipe="sft-lora")
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "sft-lora")
+    monkeypatch.setattr(
+        post_training, "load_training_model_config", AsyncMock(return_value=None)
+    )
     cluster = AsyncMock(return_value=SimpleNamespace(id=3))
     monkeypatch.setattr(post_training, "_target_cluster", cluster)
     with pytest.raises(ConflictException) as error:

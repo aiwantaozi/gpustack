@@ -188,6 +188,11 @@ async def test_create_opd_job_persists_resolved_options_and_teacher(
         post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
     )
     monkeypatch.setattr(
+        post_training,
+        "_job_resource_estimate",
+        AsyncMock(return_value={"method": "unavailable"}),
+    )
+    monkeypatch.setattr(
         post_training, "_saved", AsyncMock(side_effect=lambda _, job: job)
     )
     job = await post_training.create_training_job(
@@ -290,6 +295,11 @@ async def test_dpo_recipe_publishes_defaults_and_freezes_job_parameters(monkeypa
         post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
     )
     monkeypatch.setattr(
+        post_training,
+        "_job_resource_estimate",
+        AsyncMock(return_value={"method": "unavailable"}),
+    )
+    monkeypatch.setattr(
         post_training, "_saved", AsyncMock(side_effect=lambda _, job: job)
     )
     overrides = {"max_length": 768, "beta": 0.25}
@@ -381,6 +391,11 @@ async def test_create_job_persists_configured_or_explicit_model(
     )
     monkeypatch.setattr(
         post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
+    )
+    monkeypatch.setattr(
+        post_training,
+        "_job_resource_estimate",
+        AsyncMock(return_value={"method": "unavailable"}),
     )
     monkeypatch.setattr(
         post_training, "_saved", AsyncMock(side_effect=lambda _, job: job)
@@ -674,6 +689,130 @@ def test_job_minimum_gpu_memory_is_a_bounded_integer(minimum):
         PostTrainingJobCreate(
             name="SFT", recipe="sft-lora", dataset_id=3, min_gpu_memory_gib=minimum
         )
+
+
+@pytest.mark.asyncio
+async def test_estimate_selects_precision_specific_capacity_before_claim(monkeypatch):
+    small = _cuda_gpu(0, 16).model_copy(update={"compute_capability": "7.5"})
+    recent = _cuda_gpu(1, 16).model_copy(update={"compute_capability": "8.0"})
+    worker = _training_worker(small, recent, supports_pinning=True)
+    monkeypatch.setattr(post_training, "_worker", AsyncMock(return_value=worker))
+    monkeypatch.setattr(
+        post_training, "_busy_with_inference", AsyncMock(return_value=False)
+    )
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(PostTrainingDataset.__table__.create)
+            await conn.run_sync(PostTrainingJob.__table__.create)
+        async with AsyncSession(engine) as session:
+            dataset = PostTrainingDataset(
+                id=3,
+                name="test",
+                rows=_ROWS,
+                validation_rows=[],
+                evaluation_rows=[],
+                row_count=1,
+                validation_row_count=0,
+                evaluation_row_count=0,
+            )
+            session.add(dataset)
+            for job_id, bf16 in [(1, 20), (2, 10)]:
+                estimate = {"method": "static_v1", "bf16_gib": bf16, "fp32_gib": 30}
+                session.add(
+                    _job(
+                        id=job_id,
+                        worker_id=None,
+                        state="queued",
+                        attempt=0,
+                        resource_estimate=estimate,
+                    )
+                )
+            await session.commit()
+            old_worker = PostTrainingJobClaimRequest(worker_id=9)
+            assert (
+                await post_training.claim_training_job(old_worker, session, Mock())
+                is None
+            )
+            claim = await post_training.claim_training_job(
+                PostTrainingJobClaimRequest(worker_id=9, supports_gpu_pinning=True),
+                session,
+                Mock(),
+            )
+            assert claim["id"] == 2
+            assert claim["min_gpu_memory_gib"] == 10
+            assert claim["assigned_gpu"]["index"] == 1
+            public = PostTrainingJobPublic.model_validate(
+                await session.get(PostTrainingJob, 2), from_attributes=True
+            )
+            assert public.min_gpu_memory_gib is None
+            assert public.resource_estimate.fp32_gib == 30
+            assert public.assigned_gpu.required_memory_gib == 10
+            assert (await session.get(PostTrainingJob, 1)).state == "queued"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_automatic_distillation_reads_both_configs(monkeypatch):
+    config = dict(
+        model_type="qwen2",
+        hidden_size=896,
+        intermediate_size=4864,
+        num_hidden_layers=24,
+        num_attention_heads=14,
+        num_key_value_heads=2,
+        vocab_size=151936,
+        tie_word_embeddings=True,
+        max_position_embeddings=32768,
+    )
+    loader = AsyncMock(return_value=config)
+    monkeypatch.setattr(post_training, "load_training_model_config", loader)
+    payload = PostTrainingJobCreate(
+        name="OPD",
+        recipe="opd",
+        dataset_id=3,
+        model_source="huggingface",
+        model_id="org/student",
+        teacher_model_source="modelscope",
+        teacher_model_id="org/teacher",
+    )
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_RECIPES", "opd")
+    monkeypatch.setattr(
+        post_training, "_target_cluster", AsyncMock(return_value=SimpleNamespace(id=2))
+    )
+    ctx = SimpleNamespace(user=None, is_platform_admin=False, current_principal_id=1)
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(PostTrainingDataset.__table__.create)
+            await conn.run_sync(PostTrainingJob.__table__.create)
+        async with AsyncSession(engine) as session:
+            session.add(
+                PostTrainingDataset(
+                    id=3,
+                    name="prompts",
+                    owner_principal_id=1,
+                    rows=_ROWS,
+                    row_count=1,
+                    validation_rows=[],
+                    validation_row_count=0,
+                    evaluation_rows=[],
+                    evaluation_row_count=0,
+                )
+            )
+            await session.commit()
+            created = await post_training.create_training_job(payload, session, ctx)
+            assert created.min_gpu_memory_gib is None
+            estimate = created.resource_estimate
+    finally:
+        await engine.dispose()
+    assert [call.args for call in loader.await_args_list] == [
+        ("org/student", "huggingface", []),
+        ("org/teacher", "modelscope", []),
+    ]
+    assert estimate["method"] == "static_v1"
+    assert 0 < estimate["bf16_gib"] <= estimate["fp32_gib"]
 
 
 @pytest.mark.asyncio

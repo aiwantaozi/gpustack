@@ -2,6 +2,8 @@ from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+MAX_TRAINING_CONFIG_BYTES = 128 * 1024
+
 
 class FileExistsResponse(BaseModel):
     """Response indicating whether a path exists."""

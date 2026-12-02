@@ -1,16 +1,20 @@
 import asyncio
+from contextlib import ExitStack
 import json
 import logging
 import os
+from pathlib import Path
+import stat
 import subprocess
 import traceback
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from gpustack.api.auth import worker_auth
 from gpustack.config.config import Config
 from gpustack.schemas.filesystem import (
+    MAX_TRAINING_CONFIG_BYTES,
     FileExistsResponse,
     GGUFParseRequest,
     GGUFParseResponse,
@@ -22,7 +26,6 @@ from gpustack.scheduler.calculator import (
     GPUOffloadEnum,
     calculate_local_model_weight_size,
 )
-
 
 router = APIRouter(dependencies=[Depends(worker_auth)])
 
@@ -43,6 +46,52 @@ ALLOWED_CONFIG_FILES = {
 def is_config_file(filename: str) -> bool:
     """Check if a file is a model config file."""
     return filename in ALLOWED_CONFIG_FILES
+
+
+def _read_training_config(directory: str) -> bytes:
+    mount = os.getenv("GPUSTACK_POST_TRAINING_MODEL_DIR")
+    if not mount:
+        raise FileNotFoundError
+    model = Path(directory)
+    if not model.is_absolute() or ".." in model.parts:
+        raise ValueError("Invalid model directory")
+    root = Path(mount).resolve(strict=True)
+    if not model.resolve(strict=True).is_relative_to(root):
+        raise ValueError("Model is outside training mount")
+    relative = (model / "config.json").resolve(strict=True).relative_to(root)
+    # Pin the resolved directories so concurrent replacements cannot redirect
+    # a subsequent open outside the training mount. Hub blob symlinks inside
+    # the mount are supported.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        current = os.open(root, flags)
+        stack.callback(os.close, current)
+        for part in relative.parts[:-1]:
+            current = os.open(part, flags, dir_fd=current)
+            stack.callback(os.close, current)
+        fd = os.open(
+            relative.name,
+            os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+            dir_fd=current,
+        )
+        stream = stack.enter_context(os.fdopen(fd, "rb"))
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_TRAINING_CONFIG_BYTES:
+            raise ValueError("Invalid model config")
+        body = stream.read(MAX_TRAINING_CONFIG_BYTES + 1)
+    if len(body) > MAX_TRAINING_CONFIG_BYTES or not isinstance(json.loads(body), dict):
+        raise ValueError("Invalid model config")
+    return body
+
+
+@router.get("/files/training-model-config")
+async def read_training_model_config(directory: str = Query(..., max_length=512)):
+    """Read only config.json from the Worker's mounted training models."""
+    try:
+        body = await asyncio.to_thread(_read_training_config, directory)
+    except (OSError, ValueError, RuntimeError):
+        raise HTTPException(404, detail="Training model configuration unavailable")
+    return Response(body, media_type="application/json")
 
 
 def validate_path_security(path: str, base_path: str = None) -> str:

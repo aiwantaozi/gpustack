@@ -3,7 +3,7 @@ import logging
 from typing import Dict, Optional
 
 import aiohttp
-from gpustack.schemas.filesystem import FileExistsResponse
+from gpustack.schemas.filesystem import MAX_TRAINING_CONFIG_BYTES, FileExistsResponse
 from gpustack.schemas.models import Model
 from gpustack.schemas.workers import Worker
 from gpustack.server.worker_request import request_to_worker
@@ -76,6 +76,26 @@ class WorkerFilesystemClient:
                 return None
             response.raise_for_status()
         return json.loads(body)
+
+    async def read_training_model_config(
+        self, worker: Worker, directory: str
+    ) -> Optional[Dict]:
+        response, body = await request_to_worker(
+            worker=worker,
+            method="GET",
+            path="files/training-model-config",
+            proxy_client=self._http_client,
+            no_proxy_client=self._http_client_no_proxy,
+            params={"directory": directory},
+            headers={"Accept-Encoding": "identity"},
+            timeout=aiohttp.ClientTimeout(total=3, sock_connect=1),
+            max_response_bytes=MAX_TRAINING_CONFIG_BYTES,
+            raise_on_error=False,
+        )
+        if response.status != 200 or not body:
+            return None
+        config = json.loads(body)
+        return config if isinstance(config, dict) else None
 
     async def path_exists(
         self,

@@ -390,6 +390,20 @@ class TrainingGPUAssignment(BaseModel):
     uuid: str
     name: str
     memory_bytes: Optional[int]
+    required_memory_gib: Optional[int] = InputField(
+        None, exclude_if=lambda v: v is None
+    )
+
+
+class TrainingResourceEstimate(BaseModel):
+    method: Literal["static_v1", "unavailable"]
+    bf16_gib: Optional[int] = None
+    fp32_gib: Optional[int] = None
+    bf16_peak_phase: Optional[str] = None
+    fp32_peak_phase: Optional[str] = None
+    prompt_tokens: Optional[int] = None
+    prompt_tokens_assumed: bool = False
+    assumptions: list[str] = InputField(default_factory=list)
 
 
 class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
@@ -427,6 +441,9 @@ class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
     )
     max_steps: int
     min_gpu_memory_gib: Optional[int] = None
+    resource_estimate: Optional[dict] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
     assigned_gpu: Optional[dict] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
@@ -491,6 +508,7 @@ class PostTrainingJobPublic(BaseModel):
     )
     max_steps: int
     min_gpu_memory_gib: Optional[int] = None
+    resource_estimate: Optional[TrainingResourceEstimate] = None
     assigned_gpu: Optional[TrainingGPUAssignment] = None
     state: str
     attempt: int

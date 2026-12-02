@@ -38,3 +38,39 @@ async def test_optional_model_config_distinguishes_absence_from_failure(
             )
         assert error.value.status == status
     assert request.call_args.kwargs["raise_on_error"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["valid", "oversize", "compressed", "old_worker"])
+async def test_training_config_bounds_worker_responses(scenario):
+    async def chunks(_size):
+        yield b'{"model_type":"llama"}'
+        if scenario == "oversize":
+            yield b" " * module.MAX_TRAINING_CONFIG_BYTES
+
+    response = Mock(
+        status=404 if scenario == "old_worker" else 200,
+        headers={"Content-Encoding": "gzip"} if scenario == "compressed" else {},
+        content=SimpleNamespace(iter_chunked=chunks),
+    )
+    session = SimpleNamespace(request=AsyncMock(return_value=response))
+    worker = SimpleNamespace(
+        id=1,
+        advertise_address=None,
+        ip="127.0.0.1",
+        port=10000,
+        get_proxy_address=lambda: None,
+        token="test-worker-token",
+    )
+    client = module.WorkerFilesystemClient.__new__(module.WorkerFilesystemClient)
+    client._http_client = client._http_client_no_proxy = session
+    if scenario in ("oversize", "compressed"):
+        with pytest.raises(aiohttp.ClientError):
+            await client.read_training_model_config(worker, "/models/example")
+    else:
+        result = await client.read_training_model_config(worker, "/models/example")
+        assert result == (None if scenario == "old_worker" else {"model_type": "llama"})
+    options = session.request.await_args.kwargs
+    assert options["allow_redirects"] is False and options["auto_decompress"] is False
+    assert options["headers"]["Authorization"] == "Bearer test-worker-token"
+    response.close.assert_called_once()

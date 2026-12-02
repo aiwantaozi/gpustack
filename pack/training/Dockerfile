@@ -10,5 +10,5 @@ RUN pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY train.py agentic_rl.py evaluate.py .
+COPY train.py tokenizer_preview.py agentic_rl.py evaluate.py .
 ENTRYPOINT ["python", "-u", "/training/train.py"]

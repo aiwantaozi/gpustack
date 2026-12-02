@@ -26,6 +26,7 @@ CHECKPOINT_FILES = {
     "rng_state.pth",
 }
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+DEFAULT_SEQUENCE_LENGTH = 1024
 STOP_REQUESTED = False
 MODEL_SOURCES = {"huggingface", "modelscope", "local_path"}
 SNAPSHOT_PATTERNS = (
@@ -351,15 +352,20 @@ def validate_dpo_targets(trainer, training, validation, max_length):
         if len(source) != len(prepared):
             raise ValueError("A DPO prompt fills the context before its answers.")
         for row in prepared:
-            available = max_length - len(row["prompt_ids"])
-            if available <= 0:
-                raise ValueError("A DPO prompt fills the context before its answers.")
-            chosen = row["chosen_ids"][:available]
-            rejected = row["rejected_ids"][:available]
-            if not chosen or not rejected or chosen == rejected:
-                raise ValueError(
-                    "A DPO answer pair has no distinct targets after truncation."
-                )
+            error = dpo_target_error(row, max_length)
+            if error:
+                raise ValueError(error)
+
+
+def dpo_target_error(row, max_length):
+    available = max_length - len(row["prompt_ids"])
+    if available <= 0:
+        return "A DPO prompt fills the context before its answers."
+    chosen = row["chosen_ids"][:available]
+    rejected = row["rejected_ids"][:available]
+    if not chosen or not rejected or chosen == rejected:
+        return "A DPO answer pair has no distinct targets after truncation."
+    return None
 
 
 def load_training_model(job, output, refs, role, dtype):
@@ -532,12 +538,14 @@ def build_trainer(job, output, refs, callback):
     }
     if recipe == "sft-lora":
         trainer = SFTTrainer(
-            args=SFTConfig(**options, max_length=1024, completion_only_loss=True),
+            args=SFTConfig(
+                **options, max_length=DEFAULT_SEQUENCE_LENGTH, completion_only_loss=True
+            ),
             **trainer_args,
         )
         validate_sft_targets(trainer)
     elif recipe == "dpo":
-        max_length = recipe_options.get("max_length", 1024)
+        max_length = recipe_options.get("max_length", DEFAULT_SEQUENCE_LENGTH)
         trainer = DPOTrainer(
             args=DPOConfig(
                 **options, max_length=max_length, beta=recipe_options.get("beta", 0.1)
@@ -635,11 +643,16 @@ def training_callback(output, attempt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tokenizer-preview", action="store_true")
     parser.add_argument("job", type=Path)
     parser.add_argument("output", type=Path)
     cli = parser.parse_args()
     output = cli.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    if cli.tokenizer_preview:
+        from tokenizer_preview import run_tokenizer_preview
+
+        return run_tokenizer_preview(cli.job, output)
     try:
         return run_training(load_job(cli.job), output)
     except TrainingInputError as error:

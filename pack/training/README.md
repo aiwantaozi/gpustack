@@ -49,6 +49,12 @@ The process appends metric points to `metrics.jsonl`, with `step`, `attempt`, `n
 
 Run contract tests from this directory with `python -m unittest discover -v`. Set `GPUSTACK_TRAINING_CPU=1` only for small CPU probes.
 
+## SFT and DPO tokenizer preview
+
+Pass `--tokenizer-preview /input/job.json /output` to the image to inspect samples using the same chat template and TRL preprocessing as training. Run this mode without requesting a GPU. It loads only the tokenizer from a mounted local model or a Hugging Face repository pinned with `model_revision`.
+
+Use the usual model and dataset fields with at most 10 rows across `rows` and `validation_rows` and a 1 MiB JSON limit. `tokenizer-preview.json` contains counts before and after truncation, the tokens that contribute to loss, and row-specific input errors. DPO reports chosen and rejected sequences independently. Row numbers start at 1 within the submitted split. An input or tokenizer error prevents report creation and is written to `training-error.txt`.
+
 ## Offline adapter comparison
 
 Use the base snapshot referenced in the adapter configuration and matching prompt and label JSONL files. The evaluator checks case IDs, reloads the exported ZIP with PEFT, and compares greedy decoding for the same held-out cases. Its report includes paired responses, JSON format validity, category accuracy, and the change in next-token logits on the first case.

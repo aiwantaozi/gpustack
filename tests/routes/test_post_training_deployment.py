@@ -12,6 +12,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.auth import get_current_user
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
+from gpustack.routes.plugins.capability_policy import CapabilityPolicy
 from gpustack.routes.routes import management_router
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.links import ModelRoutePrincipalLink
@@ -65,6 +66,7 @@ async def deployment(tmp_path, config, monkeypatch, request):
         ModelRouteTarget,
         ModelRoutePrincipalLink,
         ModelProvider,
+        CapabilityPolicy,
     )
     async with engine.begin() as conn:
         for schema in tables:
@@ -170,6 +172,8 @@ async def test_deploys_current_adapter_without_baseline_or_holdout(
         cluster_name="training-cluster",
         base_model=_BASE,
         backend="vLLM",
+        attempt=2,
+        worker_selector=_LABELS,
     )
     assert not list(mount.iterdir())
 
@@ -228,6 +232,115 @@ async def test_deploys_current_adapter_without_baseline_or_holdout(
     duplicate = await client.post(_PATH, json=payload)
     assert duplicate.status_code == 409, duplicate.text
     assert len((await session.exec(select(Model))).all()) == 1
+
+
+def _deployment_form(**overrides):
+    return {
+        "name": "from-local-file",
+        "cluster_id": 2,
+        "source": "local_path",
+        "local_path": _BASE,
+        "backend": "vLLM",
+        "enable_model_route": True,
+        "distributed_inference_across_workers": False,
+        **overrides,
+    }
+
+
+@pytest.mark.asyncio
+async def test_deployment_accepts_standard_local_file_options(deployment):
+    client, session, _, _, worker, mount, archive = deployment
+    worker.labels = {**_LABELS, "rack": "lab"}
+    await session.commit()
+    response = await client.post(
+        _PATH,
+        json={
+            "attempt": 2,
+            "deployment": _deployment_form(
+                description="Serving a trained model from the deployment form",
+                replicas=2,
+                backend_version="0.33.0",
+                backend_parameters=["--gpu-memory-utilization", "0.25"],
+                distributed_inference_across_workers=None,
+                worker_selector={"rack": "lab"},
+                gpu_selector={"gpu_ids": ["worker:cuda:0"], "gpus_per_replica": 1},
+                lora_list=[
+                    {
+                        "lora_name": "extra",
+                        "source": "local_path",
+                        "local_path": "/models/extra",
+                    }
+                ],
+            ),
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["route_name"] == "training/from-local-file:trained"
+    model = await Model.one_by_id(session, response.json()["model_id"])
+    assert model.description == "Serving a trained model from the deployment form"
+    assert model.replicas == 2
+    assert model.backend_version == "0.33.0"
+    assert model.backend_parameters == [
+        "--load-format=safetensors",
+        "--gpu-memory-utilization",
+        "0.25",
+    ]
+    assert model.worker_selector == {**_LABELS, "rack": "lab"}
+    assert model.gpu_selector.gpu_ids == ["worker:cuda:0"]
+    assert model.distributed_inference_across_workers is False
+    assert model.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
+    digest = file_sha256(archive)
+    assert model.meta["post_training_artifact"] == dict(
+        job_id=4, attempt=2, sha256=digest
+    )
+    assert [(item.lora_name, item.local_path) for item in model.lora_list] == [
+        ("from-local-file:trained", str(mount / "4" / f"2-{digest}")),
+        ("from-local-file:extra", "/models/extra"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        ({"cluster_id": 11}, "training cluster"),
+        ({"local_path": "/models/unrelated"}, "training base"),
+        ({"backend": "SGLang"}, "vLLM"),
+        ({"distributed_inference_across_workers": True}, "single-worker"),
+        ({"enable_model_route": False}, "model route"),
+        ({"worker_selector": {CANDIDATE_WORKER_LABEL: "disabled"}}, "shared"),
+        ({"image_name": "other:vllm"}, "standard vLLM runtime"),
+        ({"run_command": "vllm serve"}, "standard vLLM runtime"),
+        (
+            {"backend_parameters": ["--gpu-memory-utilization=0.25 --lora_modules=[]"]},
+            "lora-modules",
+        ),
+        ({"backend_parameters": ["--load-format", "pt"]}, "Safetensors"),
+        ({"lora_list": [{"lora_name": "trained"}]}, "reserved"),
+        ({"lora_list": [{"lora_name": "from-local-file:trained"}]}, "reserved"),
+    ],
+)
+async def test_deployment_form_keeps_trained_identity(deployment, overrides, message):
+    client, session, _, _, _, mount, _ = deployment
+    response = await client.post(
+        _PATH, json={"attempt": 2, "deployment": _deployment_form(**overrides)}
+    )
+    assert response.status_code == 400, response.text
+    assert message in response.json()["message"]
+    assert not (await session.exec(select(Model))).all()
+    assert not list(mount.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_deployment_form_rejects_stale_attempt(deployment):
+    client, session, _, _, _, mount, _ = deployment
+    response = await client.post(
+        _PATH, json={"attempt": 1, "deployment": _deployment_form()}
+    )
+    assert response.status_code == 409, response.text
+    assert "attempt has changed" in response.json()["message"]
+    assert not (await session.exec(select(Model))).all()
+    assert not list(mount.iterdir())
 
 
 @pytest.mark.asyncio

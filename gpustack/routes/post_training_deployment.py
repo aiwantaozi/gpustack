@@ -4,7 +4,11 @@ from fastapi import APIRouter, Depends
 from sqlmodel import col, select
 from starlette.concurrency import run_in_threadpool
 
-from gpustack.api.exceptions import ConflictException, NotFoundException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    ConflictException,
+    NotFoundException,
+)
 from gpustack.policies.worker_filters.label_matching_filter import label_matching
 from gpustack.routes import models
 from gpustack.routes.post_training import (
@@ -15,11 +19,15 @@ from gpustack.routes.post_training import (
 )
 from gpustack.routes.post_training_candidates import _cluster
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.model_routes import effective_route_name
+from gpustack.schemas.model_routes import (
+    effective_route_name,
+    validate_model_route_name,
+)
 from gpustack.schemas.models import BackendEnum, LoraListEntry, ModelCreate, SourceEnum
 from gpustack.schemas.post_training import PostTrainingJob, _validate_model_reference
 from gpustack.schemas.post_training_deployment import (
     PostTrainingDeploymentCreate,
+    PostTrainingDeploymentFormCreate,
     PostTrainingDeploymentPublic,
     PostTrainingDeploymentReadiness,
 )
@@ -32,12 +40,27 @@ from gpustack.server.post_training_candidates import (
     candidate_root,
     stage_adapter,
 )
+from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.lora_model_source import lora_route_name_for
 
 router = APIRouter(dependencies=[Depends(_require_enabled), Depends(_require_user)])
 _PATH = "/jobs/{job_id}/deployment"
 _ADAPTER_NAME = "trained"
 _WORKER_SELECTOR = {CANDIDATE_WORKER_LABEL: "enabled"}
+_PROTECTED_RUNTIME_OPTIONS = {
+    "config",
+    "model",
+    "model-tag",
+    "revision",
+    "tokenizer",
+    "tokenizer-revision",
+    "hf-config-path",
+    "hf-overrides",
+    "model-impl",
+    "trust-remote-code",
+    "lora-modules",
+    "no-enable-lora",
+}
 
 
 async def _deployment_job(
@@ -150,28 +173,18 @@ async def get_training_deployment(
         cluster_id=cluster.id if cluster else None,
         cluster_name=cluster.name if cluster else None,
         base_model=job.model_id,
+        attempt=job.attempt,
+        worker_selector=_WORKER_SELECTOR,
     )
 
 
-@router.post(_PATH, response_model=PostTrainingDeploymentPublic, status_code=201)
-async def create_training_deployment(
-    job_id: int,
-    payload: PostTrainingDeploymentCreate,
-    session: SessionDep,
-    ctx: TenantContextDep,
-) -> PostTrainingDeploymentPublic:
-    job, cluster = await _deployment_job(session, ctx, job_id, lock=True)
-    artifact = await _deployment_artifact(session, job, cluster, publish=True)
-    platform_org = cluster.owner_principal_id == platform_principal_id()
-    owner = (
-        None
-        if platform_org
-        else await session.get(Principal, cluster.owner_principal_id)
-    )
+def _legacy_spec(
+    job: PostTrainingJob, payload: PostTrainingDeploymentCreate
+) -> ModelCreate:
     parameters = ["--load-format=safetensors"]
     if payload.gpu_memory_utilization is not None:
         parameters.append(f"--gpu-memory-utilization={payload.gpu_memory_utilization}")
-    spec = ModelCreate(
+    return ModelCreate(
         name=payload.name,
         description=f"LoRA deployment from post-training job {job.id}, attempt {job.attempt}",
         cluster_id=job.cluster_id,
@@ -183,21 +196,126 @@ async def create_training_deployment(
         worker_selector=_WORKER_SELECTOR,
         distributed_inference_across_workers=False,
         enable_model_route=True,
-        meta={
-            "post_training_artifact": {
-                "job_id": job.id,
-                "attempt": job.attempt,
-                "sha256": artifact.artifact_sha256,
-            }
-        },
-        lora_list=[
-            LoraListEntry(
-                lora_name=_ADAPTER_NAME,
-                source=SourceEnum.LOCAL_PATH,
-                local_path=str(artifact.path),
-            )
-        ],
     )
+
+
+def _deployment_parameters(parameters: list[str] | None) -> list[str]:
+    params = parameters or []
+    try:
+        argv = flatten_to_argv(params)
+    except ValueError as exc:
+        raise BadRequestException(message="Invalid vLLM backend parameters.") from exc
+    has_load_format = False
+    for i, token in enumerate(argv):
+        if not token.startswith("-"):
+            continue
+        flag, equals, value = token.partition("=")
+        flag = flag.lstrip("-").replace("_", "-")
+        if flag in _PROTECTED_RUNTIME_OPTIONS:
+            raise BadRequestException(
+                message=f"--{flag} cannot override the training model or its adapter."
+            )
+        if flag == "load-format":
+            has_load_format = True
+            if not equals:
+                value = argv[i + 1] if i + 1 < len(argv) else ""
+            if value != "safetensors":
+                raise BadRequestException(
+                    message="The training deployment requires the Safetensors load format."
+                )
+    return params if has_load_format else ["--load-format=safetensors", *params]
+
+
+def _native_spec(
+    job: PostTrainingJob, payload: PostTrainingDeploymentFormCreate
+) -> ModelCreate:
+    if payload.attempt != job.attempt:
+        raise ConflictException(
+            message="The training attempt has changed. Reopen the deployment form."
+        )
+    spec = payload.deployment
+    if spec.cluster_id != job.cluster_id:
+        raise BadRequestException(message="Deploy to the training cluster.")
+    if spec.source != SourceEnum.LOCAL_PATH or spec.local_path != job.model_id:
+        raise BadRequestException(message="Use the mounted training base model.")
+    if spec.backend != BackendEnum.VLLM:
+        raise BadRequestException(message="The training artifact requires vLLM.")
+    if spec.image_name or spec.run_command:
+        raise BadRequestException(message="Use the standard vLLM runtime.")
+    if (
+        spec.roles
+        or spec.disaggregation
+        or spec.gather
+        or spec.distributed_inference_across_workers
+    ):
+        raise BadRequestException(
+            message="The training artifact requires single-worker placement per replica."
+        )
+    if spec.enable_model_route is False:
+        raise BadRequestException(
+            message="Enable the model route for the trained adapter."
+        )
+    try:
+        validate_model_route_name(spec.name)
+    except ValueError as exc:
+        raise BadRequestException(message=str(exc)) from exc
+    worker_selector = spec.worker_selector or {}
+    if worker_selector.get(CANDIDATE_WORKER_LABEL, "enabled") != "enabled":
+        raise BadRequestException(
+            message="The shared adapter requires the "
+            f"{CANDIDATE_WORKER_LABEL}=enabled Worker label."
+        )
+    reserved_names = {_ADAPTER_NAME, lora_route_name_for(spec.name, _ADAPTER_NAME)}
+    if any(entry.lora_name.strip() in reserved_names for entry in spec.lora_list or []):
+        raise BadRequestException(
+            message=f"The adapter name {_ADAPTER_NAME!r} is reserved."
+        )
+    return spec.model_copy(
+        update={
+            "backend_parameters": _deployment_parameters(spec.backend_parameters),
+            "worker_selector": {**worker_selector, **_WORKER_SELECTOR},
+            "distributed_inference_across_workers": False,
+            "enable_model_route": True,
+        }
+    )
+
+
+@router.post(_PATH, response_model=PostTrainingDeploymentPublic, status_code=201)
+async def create_training_deployment(
+    job_id: int,
+    payload: PostTrainingDeploymentFormCreate | PostTrainingDeploymentCreate,
+    session: SessionDep,
+    ctx: TenantContextDep,
+) -> PostTrainingDeploymentPublic:
+    job, cluster = await _deployment_job(session, ctx, job_id, lock=True)
+    spec = (
+        _native_spec(job, payload)
+        if isinstance(payload, PostTrainingDeploymentFormCreate)
+        else _legacy_spec(job, payload)
+    )
+    artifact = await _deployment_artifact(session, job, cluster, publish=True)
+    platform_org = cluster.owner_principal_id == platform_principal_id()
+    owner = (
+        None
+        if platform_org
+        else await session.get(Principal, cluster.owner_principal_id)
+    )
+    spec.meta = {
+        **(spec.meta or {}),
+        "post_training_artifact": {
+            "job_id": job.id,
+            "attempt": job.attempt,
+            "sha256": artifact.artifact_sha256,
+        },
+    }
+    spec.lora_list = [
+        LoraListEntry(
+            lora_name=_ADAPTER_NAME,
+            source=SourceEnum.LOCAL_PATH,
+            local_path=str(artifact.path),
+        ),
+        *(spec.lora_list or []),
+    ]
     model = await models.create_model(session, ctx, spec)
     return PostTrainingDeploymentPublic(
         model_id=model.id,

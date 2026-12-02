@@ -303,6 +303,7 @@ class WorkerStatus(SystemInfo):
     gpu_devices: Optional[GPUDevicesStatus] = Field(
         sa_column=Column(JSON), default=None
     )
+    supports_training_gpu_pinning: bool = False
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )

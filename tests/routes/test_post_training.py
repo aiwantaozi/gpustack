@@ -17,16 +17,17 @@ from gpustack.api.exceptions import (
 from gpustack.routes import post_training
 from gpustack.schemas.post_training import (
     PostTrainingClaim,
-    PostTrainingClaimRequest,
     PostTrainingDataset,
     PostTrainingDatasetCreate,
     PostTrainingJob,
+    PostTrainingJobClaimRequest,
     PostTrainingJobCreate,
     PostTrainingJobPublic,
     PostTrainingWorkerReport,
 )
 from gpustack.schemas.principals import PrincipalType
-from gpustack.schemas.workers import WorkerStateEnum
+from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, WorkerStateEnum
+from gpustack.utils.post_training import GIB
 
 _ROWS = [{"messages": [{"role": "user", "content": "1 + 1?"}]}]
 _OPD_DEFAULTS = {
@@ -61,6 +62,31 @@ def _job(**updates):
 def _report(**updates):
     fields = dict(worker_id=9, job_id=8, attempt=1, state="running")
     return PostTrainingWorkerReport.model_validate(fields | updates)
+
+
+def _training_worker(*devices, supports_pinning=False, **updates):
+    fields = {
+        "id": 9,
+        "name": "trainer",
+        "state": WorkerStateEnum.READY,
+        "unreachable": False,
+        "labels": {"post-training": "enabled"},
+        "cluster_id": 2,
+        "status": SimpleNamespace(
+            gpu_devices=list(devices), supports_training_gpu_pinning=supports_pinning
+        ),
+    }
+    return SimpleNamespace(**(fields | updates))
+
+
+def _cuda_gpu(index, gib):
+    return GPUDeviceStatus(
+        type="cuda",
+        index=index,
+        uuid=f"GPU-00000000-0000-0000-0000-{index:012}",
+        name=f"GPU {index}",
+        memory=MemoryInfo(total=gib * GIB),
+    )
 
 
 def test_schema_validates_prompt_and_artifact_path():
@@ -513,14 +539,7 @@ async def test_a_worker_cannot_claim_for_another_worker():
 
 @pytest.mark.asyncio
 async def test_claim_freezes_assignment_and_returns_dataset(monkeypatch):
-    worker = SimpleNamespace(
-        id=9,
-        name="trainer",
-        state=WorkerStateEnum.READY,
-        unreachable=False,
-        labels={"post-training": "enabled"},
-        cluster_id=2,
-    )
+    worker = _training_worker(_cuda_gpu(0, 24))
     job = _job(state="queued", worker_id=None, attempt=0)
     dataset = PostTrainingDataset(
         id=3,
@@ -547,7 +566,7 @@ async def test_claim_freezes_assignment_and_returns_dataset(monkeypatch):
         get=AsyncMock(return_value=dataset),
     )
     payload = await post_training.claim_training_job(
-        PostTrainingClaimRequest(worker_id=9), session, Mock()
+        PostTrainingJobClaimRequest(worker_id=9), session, Mock()
     )
     assert payload["state"] == "claimed" and payload["attempt"] == 1
     assert payload["worker_id"] == 9
@@ -557,14 +576,7 @@ async def test_claim_freezes_assignment_and_returns_dataset(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_inference_ownership_blocks_training_admission(monkeypatch):
-    worker = SimpleNamespace(
-        id=9,
-        name="trainer",
-        state=WorkerStateEnum.READY,
-        unreachable=False,
-        labels={"post-training": "enabled"},
-        cluster_id=2,
-    )
+    worker = _training_worker(_cuda_gpu(0, 24))
     monkeypatch.setattr(post_training, "_worker", AsyncMock(return_value=worker))
     monkeypatch.setattr(
         post_training, "_busy_with_inference", AsyncMock(return_value=True)
@@ -573,14 +585,104 @@ async def test_inference_ownership_blocks_training_admission(monkeypatch):
         exec=AsyncMock(return_value=SimpleNamespace(first=lambda: None))
     )
     result = await post_training.claim_training_job(
-        PostTrainingClaimRequest(worker_id=9), session, Mock()
+        PostTrainingJobClaimRequest(worker_id=9), session, Mock()
     )
     assert result is None
+    post_training._busy_with_inference.assert_awaited_once_with(session, worker)
+
+
+@pytest.mark.asyncio
+async def test_a_training_worker_without_cuda_leaves_jobs_queued(monkeypatch):
+    worker = _training_worker(GPUDeviceStatus(type="rocm", index=0))
+    monkeypatch.setattr(post_training, "_worker", AsyncMock(return_value=worker))
+    session = SimpleNamespace(exec=AsyncMock(return_value=Mock(first=lambda: None)))
+
+    assert (
+        await post_training.claim_training_job(
+            PostTrainingJobClaimRequest(worker_id=9), session, Mock()
+        )
+        is None
+    )
+    session.exec.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_pinning", [True, False])
+async def test_training_claim_skips_incompatible_jobs_and_keeps_assignment(
+    monkeypatch, supports_pinning
+):
+    worker = _training_worker(
+        _cuda_gpu(0, 80), _cuda_gpu(1, 24), _cuda_gpu(2, 8), supports_pinning=True
+    )
+    monkeypatch.setattr(post_training, "_worker", AsyncMock(return_value=worker))
+    monkeypatch.setattr(
+        post_training, "_busy_with_inference", AsyncMock(return_value=False)
+    )
+    claim_payload = AsyncMock(side_effect=lambda _, job: job)
+    monkeypatch.setattr(post_training, "_claim_payload", claim_payload)
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(PostTrainingJob.__table__.create)
+        async with AsyncSession(engine) as session:
+            session.add_all(
+                [
+                    _job(
+                        id=job_id,
+                        state="queued",
+                        attempt=0,
+                        worker_id=None,
+                        min_gpu_memory_gib=minimum,
+                    )
+                    for job_id, minimum in [(1, 96), (2, 16), (3, None)]
+                ]
+            )
+            await session.commit()
+            request = PostTrainingJobClaimRequest(
+                worker_id=9, supports_gpu_pinning=supports_pinning
+            )
+            claim = await post_training.claim_training_job(request, session, Mock())
+            assert claim.id == (2 if supports_pinning else 3)
+            assert claim.attempt == 1
+            if supports_pinning:
+                assert claim.assigned_gpu == {
+                    "index": 1,
+                    "uuid": _cuda_gpu(1, 24).uuid,
+                    "name": "GPU 1",
+                    "memory_bytes": 24 * GIB,
+                }
+                assert (
+                    await post_training.claim_training_job(
+                        PostTrainingJobClaimRequest(worker_id=9), session, Mock()
+                    )
+                    is None
+                )
+            else:
+                assert claim.assigned_gpu is None
+            repeated = await post_training.claim_training_job(request, session, Mock())
+            assert repeated.id == claim.id and repeated.attempt == 1
+            assert repeated.assigned_gpu == claim.assigned_gpu
+            blocked = await session.get(PostTrainingJob, 1)
+            assert blocked.state == "queued" and blocked.attempt == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("minimum", [0, -1, 1025, "24", 24.5, True])
+def test_job_minimum_gpu_memory_is_a_bounded_integer(minimum):
+    with pytest.raises(ValidationError, match="min_gpu_memory_gib"):
+        PostTrainingJobCreate(
+            name="SFT", recipe="sft-lora", dataset_id=3, min_gpu_memory_gib=minimum
+        )
 
 
 @pytest.mark.asyncio
 async def test_cancel_resumes_on_worker_with_committed_checkpoint(monkeypatch):
-    job = _job(state="running")
+    job = _job(
+        state="running",
+        min_gpu_memory_gib=16,
+        assigned_gpu={"index": 0, "uuid": _cuda_gpu(0, 24).uuid},
+    )
     monkeypatch.setattr(post_training, "_visible_job", AsyncMock(return_value=job))
     monkeypatch.setattr(post_training, "_job", AsyncMock(return_value=job))
     monkeypatch.setattr(
@@ -601,9 +703,11 @@ async def test_cancel_resumes_on_worker_with_committed_checkpoint(monkeypatch):
         _report(state="cancelled", checkpoint="checkpoint-1"), session, actor
     )
     assert finished.state == "cancelled"
+    assert finished.assigned_gpu is not None
     resumed = await post_training.resume_training_job(8, session, actor)
     assert resumed.state == "queued" and resumed.worker_id == 9
     assert resumed.checkpoint == "checkpoint-1"
+    assert resumed.min_gpu_memory_gib == 16 and resumed.assigned_gpu is None
     with pytest.raises(ConflictException) as error:
         await post_training.report_training_job(_report(), session, actor)
 
@@ -782,12 +886,10 @@ async def test_training_log_is_scoped_and_can_read_older_attempts(
 async def test_queue_reason_tracks_worker_eligibility(
     monkeypatch, enabled, reachable, inference, reason
 ):
-    worker = SimpleNamespace(
-        id=1,
+    worker = _training_worker(
+        _cuda_gpu(0, 24),
         labels={"post-training": "enabled"} if enabled else {},
-        state=WorkerStateEnum.READY,
         unreachable=not reachable,
-        status=SimpleNamespace(gpu_devices=[SimpleNamespace(type="cuda")]),
     )
     session = SimpleNamespace(
         exec=AsyncMock(side_effect=[Mock(all=lambda: [worker]), Mock(all=lambda: [])])
@@ -795,5 +897,34 @@ async def test_queue_reason_tracks_worker_eligibility(
     monkeypatch.setattr(
         post_training, "_busy_with_inference", AsyncMock(return_value=inference)
     )
-    job = SimpleNamespace(cluster_id=2, worker_id=None)
+    job = _job(state="queued", worker_id=None)
+    assert await post_training._queue_reason(session, job) == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("devices", "supports_pinning", "reason"),
+    [
+        ([], True, "no_cuda_worker"),
+        ([_cuda_gpu(0, 24)], False, "gpu_pinning_unavailable"),
+        (
+            [_cuda_gpu(0, 24).model_copy(update={"uuid": "MIG-0001"})],
+            True,
+            "gpu_pinning_unavailable",
+        ),
+        ([_cuda_gpu(0, 12), _cuda_gpu(1, 12)], True, "insufficient_gpu_memory"),
+        ([_cuda_gpu(0, 24)], True, "waiting_for_assignment"),
+    ],
+)
+async def test_queue_reason_uses_single_device_capacity(
+    monkeypatch, devices, supports_pinning, reason
+):
+    worker = _training_worker(*devices, supports_pinning=supports_pinning)
+    session = SimpleNamespace(
+        exec=AsyncMock(side_effect=[Mock(all=lambda: [worker]), Mock(all=lambda: [])])
+    )
+    monkeypatch.setattr(
+        post_training, "_busy_with_inference", AsyncMock(return_value=False)
+    )
+    job = _job(state="queued", worker_id=None, min_gpu_memory_gib=24)
     assert await post_training._queue_reason(session, job) == reason

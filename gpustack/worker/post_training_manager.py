@@ -16,6 +16,7 @@ from gpustack_runtime.deployer import (
     ContainerMountModeEnum,
     ContainerResources,
     ContainerRestartPolicyEnum,
+    DockerDeployer,
     WorkloadPlan,
     WorkloadStatusStateEnum,
     create_workload,
@@ -29,7 +30,13 @@ from gpustack.schemas.post_training import (
     TRAINING_LOG_LIMIT,
     TrainingTrajectoryEvent,
 )
-from gpustack.utils.post_training import is_tokenizer_preview_worker, is_training_worker
+from gpustack.utils.post_training import (
+    GIB,
+    is_tokenizer_preview_worker,
+    is_training_worker,
+    training_cuda_devices,
+    training_gpu_memory_bytes,
+)
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.worker.container_logs import _read_runtime_logs
 from gpustack.worker.post_training_tokenizer_preview import TrainingTokenizerPreview
@@ -179,7 +186,11 @@ class PostTrainingManager:
             if not is_training_worker(worker):
                 return
             response = client.post(
-                "/post-training/worker/claim", json={"worker_id": worker.id}
+                "/post-training/worker/claim",
+                json={
+                    "worker_id": worker.id,
+                    "supports_gpu_pinning": DockerDeployer.is_supported(),
+                },
             )
             response.raise_for_status()
             job = response.json()
@@ -233,10 +244,7 @@ class PostTrainingManager:
         self._finish(client, worker.id, job, workload, name, output)
 
     def _launch(self, worker, job, name, inputs, output):
-        devices = getattr(worker.status, "gpu_devices", None) or []
-        device = next((gpu for gpu in devices if gpu.type == "cuda"), None)
-        if device is None:
-            raise RuntimeError("The training worker requires an NVIDIA CUDA GPU")
+        device_index = _training_gpu_index(worker, job)
         inputs.mkdir(parents=True, mode=0o700)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
         (output / "result.json").unlink(missing_ok=True)
@@ -260,14 +268,16 @@ class PostTrainingManager:
             mounts.append(
                 ContainerMount(path=local_models, mode=ContainerMountModeEnum.ROX)
             )
+        args = [str(config), str(output)]
+        if job.get("assigned_gpu") is not None:
+            # A runner without the assignment contract must fail at argument parsing.
+            args.insert(0, "--verify-gpu-assignment")
         container = Container(
             name="trainer",
             image=self._image,
-            execution=ContainerExecution(
-                args=[str(config), str(output)], privileged=False
-            ),
+            execution=ContainerExecution(args=args, privileged=False),
             restart_policy=ContainerRestartPolicyEnum.NEVER,
-            resources=ContainerResources(**{"nvidia.com/devices": str(device.index)}),
+            resources=ContainerResources(**{"nvidia.com/devices": str(device_index)}),
             mounts=mounts,
             envs=envs,
         )
@@ -377,3 +387,33 @@ class PostTrainingManager:
             },
         )
         response.raise_for_status()
+
+
+def _training_gpu_index(worker, job) -> int:
+    devices = training_cuda_devices(worker)
+    if not devices:
+        raise RuntimeError("The training worker requires an NVIDIA CUDA GPU")
+    assignment = job.get("assigned_gpu")
+    minimum = job.get("min_gpu_memory_gib")
+    if assignment is None:
+        if minimum is not None:
+            raise RuntimeError("The training attempt has no compatible GPU assignment")
+        return devices[0].index
+    if not DockerDeployer.is_supported():
+        raise RuntimeError("A GPU-pinned training attempt requires the Docker runtime")
+    matching = [
+        device
+        for device in devices
+        if device.index == assignment["index"] and device.uuid == assignment["uuid"]
+    ]
+    if len(matching) != 1:
+        raise RuntimeError(
+            "The assigned GPU is no longer present on the training worker"
+        )
+    if minimum is not None and (
+        (training_gpu_memory_bytes(matching[0]) or 0) < minimum * GIB
+    ):
+        raise RuntimeError(
+            "The assigned GPU no longer meets the minimum memory requirement"
+        )
+    return matching[0].index

@@ -4,6 +4,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo
+from gpustack.utils.post_training import GIB
 from gpustack.worker.post_training_manager import (
     PostTrainingManager,
     _checkpoint,
@@ -56,6 +58,83 @@ def test_checkpoint_visibility_requires_commit_marker(tmp_path):
 def test_artifact_rejects_escaped_path(tmp_path):
     with pytest.raises(ValueError):
         _contained_path(tmp_path, "../other")
+
+
+def _gpu_worker():
+    return SimpleNamespace(
+        status=SimpleNamespace(
+            gpu_devices=[
+                GPUDeviceStatus(type="cuda", index=0, uuid="GPU-other"),
+                GPUDeviceStatus(
+                    type="cuda",
+                    index=1,
+                    uuid="GPU-assigned",
+                    memory=MemoryInfo(total=24 * GIB),
+                ),
+            ]
+        )
+    )
+
+
+def test_worker_pins_the_selected_gpu_and_requires_the_runner_contract(tmp_path):
+    manager = PostTrainingManager(lambda: 4, Mock(), Mock(data_dir=str(tmp_path)))
+    manager._image = "runner:gpu-pinning"
+    manager._directory.mkdir()
+    inputs = tmp_path / "input"
+    output = tmp_path / "output"
+    job = {
+        "assigned_gpu": {"index": 1, "uuid": "GPU-assigned"},
+        "min_gpu_memory_gib": 16,
+    }
+    with (
+        patch(
+            "gpustack.worker.post_training_manager.DockerDeployer.is_supported",
+            return_value=True,
+        ),
+        patch(
+            "gpustack.worker.post_training_manager.transform_workload_plan",
+            side_effect=lambda _, plan: plan,
+        ),
+        patch("gpustack.worker.post_training_manager.create_workload") as create,
+    ):
+        manager._launch(_gpu_worker(), job, "training", inputs, output)
+    container = create.call_args.args[0].containers[0]
+    assert container.resources["nvidia.com/devices"] == "1"
+    assert container.execution.args == [
+        "--verify-gpu-assignment",
+        str(inputs / "job.json"),
+        str(output),
+    ]
+    assert json.loads((inputs / "job.json").read_text()) == job
+
+
+@pytest.mark.parametrize(
+    "job, message",
+    [
+        (
+            {"assigned_gpu": {"index": 1, "uuid": "GPU-replaced"}},
+            "no longer present",
+        ),
+        (
+            {
+                "assigned_gpu": {"index": 1, "uuid": "GPU-assigned"},
+                "min_gpu_memory_gib": 32,
+            },
+            "minimum memory",
+        ),
+        ({"min_gpu_memory_gib": 16}, "no compatible GPU assignment"),
+    ],
+)
+def test_worker_rejects_mismatched_device_before_launch(tmp_path, job, message):
+    manager = PostTrainingManager(lambda: 4, Mock(), Mock(data_dir=str(tmp_path)))
+    inputs = tmp_path / "input"
+    with patch(
+        "gpustack.worker.post_training_manager.DockerDeployer.is_supported",
+        return_value=True,
+    ):
+        with pytest.raises(RuntimeError, match=message):
+            manager._launch(_gpu_worker(), job, "training", inputs, tmp_path / "output")
+    assert not inputs.exists()
 
 
 def test_cancellation_keeps_lease_until_workload_has_exited(tmp_path):

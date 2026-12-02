@@ -11,7 +11,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import Column, Double, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Column, Double, Index, JSON, String, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
@@ -25,6 +25,8 @@ TrainingQueueReason = Literal[
     "no_training_worker",
     "worker_unavailable",
     "no_cuda_worker",
+    "gpu_pinning_unavailable",
+    "insufficient_gpu_memory",
     "inference_busy",
     "training_busy",
     "waiting_for_assignment",
@@ -354,6 +356,7 @@ class PostTrainingJobCreate(BaseModel):
     teacher_model_source: Optional[TrainingModelSource] = None
     cluster_id: Optional[int] = InputField(None, gt=0)
     max_steps: int = InputField(default=5, ge=1, le=200)
+    min_gpu_memory_gib: Optional[int] = InputField(None, strict=True, ge=1, le=1024)
     opd_options: Optional[OpdOptions] = None
     dpo_options: Optional[DpoOptions] = None
 
@@ -382,8 +385,18 @@ class PostTrainingJobCreate(BaseModel):
         return self
 
 
+class TrainingGPUAssignment(BaseModel):
+    index: int
+    uuid: str
+    name: str
+    memory_bytes: Optional[int]
+
+
 class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
     __tablename__ = "post_training_jobs"
+    __table_args__ = (
+        Index("ix_post_training_jobs_queue", "cluster_id", "state", "id"),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     owner_principal_id: Optional[int] = Field(
@@ -413,6 +426,10 @@ class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
     max_steps: int
+    min_gpu_memory_gib: Optional[int] = None
+    assigned_gpu: Optional[dict] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
     state: str = Field(default="queued", max_length=16, index=True)
     attempt: int = 0
     error: Optional[str] = Field(default=None, sa_column=Column(Text))
@@ -473,6 +490,8 @@ class PostTrainingJobPublic(BaseModel):
         None, exclude_if=lambda value: value is None
     )
     max_steps: int
+    min_gpu_memory_gib: Optional[int] = None
+    assigned_gpu: Optional[TrainingGPUAssignment] = None
     state: str
     attempt: int
     worker_id: Optional[int]
@@ -489,6 +508,10 @@ class PostTrainingClaim(PostTrainingJobPublic):
 
 class PostTrainingClaimRequest(BaseModel):
     worker_id: int = InputField(gt=0)
+
+
+class PostTrainingJobClaimRequest(PostTrainingClaimRequest):
+    supports_gpu_pinning: bool = False
 
 
 RelativeOutput = Annotated[

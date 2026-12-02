@@ -1,6 +1,9 @@
 import socket
 import logging
+import os
 from typing import Callable, List
+
+from gpustack_runtime.deployer import DockerDeployer
 from gpustack.config.config import Config
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.detectors.base import GPUDetectExepction
@@ -117,6 +120,9 @@ class WorkerStatusCollector:
         self._inject_computed_filesystem_usage(status)
         self._inject_topology_facts(status)
         self._inject_kv_transfer_ifname(status)
+        status.supports_training_gpu_pinning = bool(
+            os.getenv("GPUSTACK_POST_TRAINING_IMAGE") and DockerDeployer.is_supported()
+        )
 
         # If disable_worker_metrics is set, set metrics_port to -1
         metrics_port = self._cfg.worker_metrics_port

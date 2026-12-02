@@ -45,25 +45,26 @@ from gpustack.schemas.post_training import (
     DpoOptions,
     OpdOptions,
     PostTrainingClaim,
-    PostTrainingClaimRequest,
     PostTrainingDataset,
     PostTrainingDatasetCreate,
     PostTrainingDatasetInput,
     PostTrainingDatasetPublic,
     PostTrainingDatasetUpdate,
     PostTrainingJob,
+    PostTrainingJobClaimRequest,
     PostTrainingJobCreate,
     PostTrainingJobPublic,
     PostTrainingMetric,
     PostTrainingRecipe,
     PostTrainingWorkerReport,
+    TrainingGPUAssignment,
     TrainingMetricPublic,
     TrainingModelSource,
     TrainingQueueReason,
     TrainingTrajectoryEvent,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
-from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
 from gpustack.server.post_training_dataset_sources import (
     browse_dataset_sources,
@@ -74,6 +75,12 @@ from gpustack.server.post_training_dataset_sources import (
     search_dataset_sources,
 )
 from gpustack.utils.model_instance_workers import get_model_instance_worker_match
+from gpustack.utils.post_training import (
+    GIB,
+    pinnable_training_devices,
+    training_cuda_devices,
+    training_gpu_memory_bytes,
+)
 
 _ACTIVE = ("claimed", "running", "cancelling")
 _TERMINAL = ("succeeded", "failed", "cancelled")
@@ -256,7 +263,9 @@ async def _lock_worker(
 ) -> Worker:
     worker = (
         await session.exec(
-            select(Worker).where(Worker.id == worker_id).with_for_update()
+            select(Worker)
+            .where(Worker.id == worker_id, col(Worker.deleted_at).is_(None))
+            .with_for_update()
         )
     ).first()
     if worker is None:
@@ -646,6 +655,7 @@ async def create_training_job(
             opd_options=opd_options,
             dpo_options=dpo_options,
             max_steps=payload.max_steps,
+            min_gpu_memory_gib=payload.min_gpu_memory_gib,
         ),
     )
 
@@ -693,6 +703,7 @@ async def resume_training_job(job_id: int, session: SessionDep, ctx: TenantConte
     job.state = "queued"
     job.error = None
     job.artifact = None
+    job.assigned_gpu = None
     # Checkpoints are on the previous Worker's persistent volume.
     return await _saved(session, job)
 
@@ -861,16 +872,24 @@ async def _queue_reason(
     ]
     if not ready:
         return "worker_unavailable"
-    cuda = [
-        worker
-        for worker in ready
-        if any(
-            gpu.type == "cuda"
-            for gpu in (getattr(worker.status, "gpu_devices", None) or [])
-        )
-    ]
+    cuda = [worker for worker in ready if training_cuda_devices(worker)]
     if not cuda:
         return "no_cuda_worker"
+    if job.min_gpu_memory_gib is not None:
+        pinnable = [(worker, pinnable_training_devices(worker)) for worker in cuda]
+        if not any(devices for _, devices in pinnable):
+            return "gpu_pinning_unavailable"
+        required_bytes = job.min_gpu_memory_gib * GIB
+        cuda = [
+            worker
+            for worker, devices in pinnable
+            if any(
+                (training_gpu_memory_bytes(device) or 0) >= required_bytes
+                for device in devices
+            )
+        ]
+        if not cuda:
+            return "insufficient_gpu_memory"
     available = [
         worker.id for worker in cuda if not await _busy_with_inference(session, worker)
     ]
@@ -893,27 +912,40 @@ async def _queue_reason(
 
 @worker_router.post("/worker/claim", response_model=Optional[PostTrainingClaim])
 async def claim_training_job(
-    payload: PostTrainingClaimRequest, session: SessionDep, principal: _WorkerPrincipal
+    payload: PostTrainingJobClaimRequest,
+    session: SessionDep,
+    principal: _WorkerPrincipal,
 ):
     worker = await _worker(session, principal, payload.worker_id)
     current = (
         await session.exec(
-            select(PostTrainingJob).where(
+            select(PostTrainingJob)
+            .where(
                 PostTrainingJob.worker_id == worker.id,
                 col(PostTrainingJob.state).in_(_ACTIVE),
             )
+            .limit(1)
+            .with_for_update()
         )
     ).first()
     if current:
+        if current.assigned_gpu is not None and not payload.supports_gpu_pinning:
+            return None
         return await _claim_payload(session, current)
     if (
         not _training_worker(worker)
         or worker.unreachable
         or worker.state != WorkerStateEnum.READY
+        or not training_cuda_devices(worker)
     ):
         return None
     if await _busy_with_inference(session, worker):
         return None
+    devices = pinnable_training_devices(worker) if payload.supports_gpu_pinning else []
+    max_memory_gib = max(
+        ((training_gpu_memory_bytes(device) or 0) // GIB for device in devices),
+        default=0,
+    )
     statement = (
         select(PostTrainingJob)
         .where(
@@ -921,6 +953,8 @@ async def claim_training_job(
             PostTrainingJob.state == "queued",
             (col(PostTrainingJob.worker_id).is_(None))
             | (PostTrainingJob.worker_id == worker.id),
+            (col(PostTrainingJob.min_gpu_memory_gib).is_(None))
+            | (col(PostTrainingJob.min_gpu_memory_gib) <= max_memory_gib),
         )
         .order_by(PostTrainingJob.id)
         .limit(1)
@@ -932,8 +966,32 @@ async def claim_training_job(
     job.worker_id = worker.id
     job.attempt += 1
     job.state = "claimed"
+    job.assigned_gpu = _training_gpu_assignment(job, devices)
     await _saved(session, job)
     return await _claim_payload(session, job)
+
+
+def _training_gpu_assignment(
+    job: PostTrainingJob, devices: list[GPUDeviceStatus]
+) -> dict | None:
+    if job.min_gpu_memory_gib is None:
+        return None
+    minimum_bytes = job.min_gpu_memory_gib * GIB
+    # Prefer the smallest device that meets the declared capacity.
+    device = min(
+        (
+            device
+            for device in devices
+            if (training_gpu_memory_bytes(device) or 0) >= minimum_bytes
+        ),
+        key=lambda device: (training_gpu_memory_bytes(device), device.index),
+    )
+    return TrainingGPUAssignment(
+        index=device.index,
+        uuid=device.uuid,
+        name=device.name,
+        memory_bytes=training_gpu_memory_bytes(device),
+    ).model_dump()
 
 
 def _assert_assignment(job: PostTrainingJob, worker: Worker, attempt: int) -> None:

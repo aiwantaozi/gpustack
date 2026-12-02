@@ -49,6 +49,21 @@ The process appends metric points to `metrics.jsonl`, with `step`, `attempt`, `n
 
 Run contract tests from this directory with `python -m unittest discover -v`. Set `GPUSTACK_TRAINING_CPU=1` only for small CPU probes.
 
+## GPU capacity requests
+
+A GPUStack training job can request `min_gpu_memory_gib` on a dedicated Docker
+Worker. Update the Worker and rebuild the image configured by
+`GPUSTACK_POST_TRAINING_IMAGE` before enabling the request. The server matches
+against the reported total bytes of a single CUDA device. One GiB is
+1,073,741,824 bytes. A request of 24 GiB requires at least that much reported
+capacity, regardless of the product's advertised size.
+
+The server records the selected device for the attempt, and the runner checks
+the visible device UUID and CUDA capacity before loading model weights. The
+request is a device selection constraint. Actual training memory depends on
+the recipe, model, batch, sequence length, and other activity on the device.
+Jobs that omit the request use the default single-GPU selection.
+
 ## SFT and DPO tokenizer preview
 
 Pass `--tokenizer-preview /input/job.json /output` to the image to inspect samples using the same chat template and TRL preprocessing as training. Run this mode without requesting a GPU. It loads only the tokenizer from a mounted local model or a Hugging Face repository pinned with `model_revision`.

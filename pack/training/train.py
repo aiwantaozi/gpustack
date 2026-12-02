@@ -40,7 +40,7 @@ SNAPSHOT_PATTERNS = (
 
 
 class TrainingInputError(ValueError):
-    """An actionable model or dataset error safe to show on the training job."""
+    """An actionable input or runtime error safe to show on the training job."""
 
 
 def messages_from(row):
@@ -452,8 +452,61 @@ def load_opd_models(job, output, refs, dtype):
     return student, student_tokenizer, teacher
 
 
+def validate_training_device(job, cuda, use_cpu):
+    assigned = job.get("assigned_gpu")
+    minimum = job.get("min_gpu_memory_gib")
+    if minimum is not None and (type(minimum) is not int or minimum < 1):
+        raise TrainingInputError(
+            "Minimum GPU memory must be a positive integer in GiB."
+        )
+    if assigned is None:
+        if minimum is not None:
+            raise TrainingInputError("A GPU memory request requires an assigned GPU.")
+        if not use_cpu and not cuda.is_available():
+            raise RuntimeError("CUDA is unavailable to the training container.")
+        return
+    if not isinstance(assigned, dict) or not isinstance(assigned.get("uuid"), str):
+        raise TrainingInputError("The GPU assignment requires a device UUID.")
+    expected_uuid = assigned["uuid"].lower().removeprefix("gpu-")
+    if not expected_uuid:
+        raise TrainingInputError("The GPU assignment requires a device UUID.")
+    if use_cpu:
+        raise TrainingInputError("Disable CPU training to use the assigned GPU.")
+    if not cuda.is_available():
+        raise TrainingInputError(
+            "CUDA is unavailable in the training container. Check the Worker's GPU runtime."
+        )
+    count = cuda.device_count()
+    if count != 1:
+        raise TrainingInputError(
+            f"The training container needs exactly one CUDA device, but sees {count}. "
+            "Check the Worker's GPU device mapping."
+        )
+    try:
+        device = cuda.get_device_properties(0)
+    except RuntimeError as error:
+        raise TrainingInputError(
+            "Could not inspect the assigned CUDA device. Check the Worker's GPU runtime."
+        ) from error
+    actual_uuid = str(getattr(device, "uuid", "") or "").lower().removeprefix("gpu-")
+    if actual_uuid != expected_uuid:
+        raise TrainingInputError(
+            "The container's CUDA device does not match the assigned GPU. "
+            "Check the Worker's GPU device mapping."
+        )
+    if minimum is not None and device.total_memory < minimum * 1024**3:
+        raise TrainingInputError(
+            f"Training requires at least {minimum} GiB of total GPU memory. "
+            "The assigned device's CUDA capacity falls below this requirement."
+        )
+
+
 def build_trainer(job, output, refs, callback):
     import torch
+
+    use_cpu = os.getenv("GPUSTACK_TRAINING_CPU") == "1"
+    validate_training_device(job, torch.cuda, use_cpu)
+
     from datasets import Dataset
     from peft import LoraConfig
     from trl import (
@@ -471,9 +524,6 @@ def build_trainer(job, output, refs, callback):
     recipe_options = (
         job.get(f"{recipe}_options") or {} if recipe in ("opd", "dpo") else {}
     )
-    use_cpu = os.getenv("GPUSTACK_TRAINING_CPU") == "1"
-    if not use_cpu and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable to the training container.")
     use_bf16 = not use_cpu and torch.cuda.is_bf16_supported()
     dtype = torch.bfloat16 if use_bf16 else torch.float32
     teacher = None
@@ -643,7 +693,9 @@ def training_callback(output, attempt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tokenizer-preview", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tokenizer-preview", action="store_true")
+    mode.add_argument("--verify-gpu-assignment", action="store_true")
     parser.add_argument("job", type=Path)
     parser.add_argument("output", type=Path)
     cli = parser.parse_args()
@@ -654,7 +706,10 @@ def main():
 
         return run_tokenizer_preview(cli.job, output)
     try:
-        return run_training(load_job(cli.job), output)
+        job = load_job(cli.job)
+        if cli.verify_gpu_assignment and job.get("assigned_gpu") is None:
+            raise TrainingInputError("This training attempt requires a GPU assignment.")
+        return run_training(job, output)
     except TrainingInputError as error:
         (output / "training-error.txt").write_text(str(error), encoding="utf-8")
         raise

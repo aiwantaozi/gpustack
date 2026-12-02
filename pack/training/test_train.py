@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from train import (
+    TrainingInputError,
     build_trainer,
     checkpoint_complete,
     exact_reward,
@@ -18,14 +19,70 @@ from train import (
     last_checkpoint,
     load_job,
     load_opd_models,
+    main,
     model_reference,
     resolve_model_source,
     validate_model_selection,
     write_result,
 )
 
+_GPU_UUID = "a1b2c3d4-1234-5678-9abc-aabbccddeeff"
+_ASSIGNED_GPU = {
+    "index": 3,
+    "uuid": f"GPU-{_GPU_UUID.upper()}",
+    "name": "Fixture GPU",
+    "memory_bytes": 24 * 1024**3,
+}
+
 
 class TrainingContractTests(unittest.TestCase):
+    def test_gpu_verification_flag_requires_the_assignment_before_training(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["train.py", "--verify-gpu-assignment", "job.json", str(output)],
+                ),
+                patch("train.load_job", return_value={}),
+                patch("train.run_training") as run,
+            ):
+                with self.assertRaisesRegex(
+                    TrainingInputError, "requires a GPU assignment"
+                ):
+                    main()
+            run.assert_not_called()
+            self.assertIn("GPU assignment", (output / "training-error.txt").read_text())
+
+    def test_gpu_preflight_rejects_invalid_runtime_before_model_loading(self):
+        job = {"assigned_gpu": _ASSIGNED_GPU, "min_gpu_memory_gib": 24}
+        cases = [
+            ({"is_available": False}, {}, "CUDA is unavailable"),
+            ({"device_count": 2}, {}, "exactly one CUDA device"),
+            ({"uuid": "other-device"}, {}, "does not match the assigned GPU"),
+            ({"total_memory": 24 * 1024**3 - 1}, {}, "requires at least 24 GiB"),
+            ({}, {"min_gpu_memory_gib": True}, "positive integer"),
+            ({}, {"assigned_gpu": None}, "requires an assigned GPU"),
+        ]
+        for cuda_changes, job_changes, message in cases:
+            with self.subTest(message=message):
+                cuda = Mock()
+                cuda.is_available.return_value = cuda_changes.get("is_available", True)
+                cuda.device_count.return_value = cuda_changes.get("device_count", 1)
+                cuda.get_device_properties.return_value = SimpleNamespace(
+                    uuid=cuda_changes.get("uuid", _GPU_UUID),
+                    total_memory=cuda_changes.get("total_memory", 24 * 1024**3),
+                )
+                with (
+                    patch.dict(sys.modules, {"torch": SimpleNamespace(cuda=cuda)}),
+                    patch.dict("os.environ", {"GPUSTACK_TRAINING_CPU": "0"}),
+                    patch("train.load_training_model") as load,
+                    self.assertRaisesRegex(TrainingInputError, message),
+                ):
+                    build_trainer(job | job_changes, Path("output"), {}, None)
+                load.assert_not_called()
+
     def test_opd_rejects_mismatched_tokenizers_before_loading_weights(self):
         student = SimpleNamespace(
             get_vocab=lambda: {"a": 0}, eos_token_id=1, bos_token_id=2
@@ -129,10 +186,18 @@ class TrainingContractTests(unittest.TestCase):
             "max_steps": 5,
             "dataset": {"rows": [row]},
             "dpo_options": parameters,
+            "assigned_gpu": _ASSIGNED_GPU,
+            "min_gpu_memory_gib": 24,
         }
         options, lora = Mock(), Mock()
+        cuda = Mock()
+        cuda.is_available.return_value = True
+        cuda.device_count.return_value = 1
+        cuda.get_device_properties.return_value = SimpleNamespace(
+            uuid=_GPU_UUID, total_memory=24 * 1024**3
+        )
         modules = {
-            "torch": SimpleNamespace(cuda=Mock(), bfloat16="bf16", float32="fp32"),
+            "torch": SimpleNamespace(cuda=cuda, bfloat16="bf16", float32="fp32"),
             "datasets": SimpleNamespace(Dataset=Mock()),
             "peft": SimpleNamespace(LoraConfig=lora),
             "transformers": SimpleNamespace(
@@ -152,8 +217,13 @@ class TrainingContractTests(unittest.TestCase):
                 SFTTrainer=Mock(),
             ),
         }
-        with patch.dict(sys.modules, modules), patch("train.validate_dpo_targets"):
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict("os.environ", {"GPUSTACK_TRAINING_CPU": "0"}),
+            patch("train.validate_dpo_targets"),
+        ):
             build_trainer(job, Path("output"), {"model_revision": None}, None)
+        cuda.get_device_properties.assert_called_once_with(0)
         for name in parameters.keys() - {"lora_rank", "lora_alpha"}:
             self.assertEqual(options.call_args.kwargs.get(name), parameters[name])
         self.assertEqual(lora.call_args.kwargs["r"], 4)

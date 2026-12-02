@@ -62,3 +62,9 @@ Use the base snapshot referenced in the adapter configuration and matching promp
 ```sh
 python evaluate.py /models/base adapter.zip banking77-eval-prompts.jsonl banking77-eval.jsonl comparison.json
 ```
+
+For the GPUStack Worker flow, configure `GPUSTACK_POST_TRAINING_TOKENIZER_PREVIEW=1`
+on the server and on each Worker with the preview-enabled runner image and the
+mounted model directory. An inference Worker can opt in to CPU previews with
+`post-training-tokenizer-preview=enabled`. Dedicated training Workers with
+`post-training=enabled` can also claim previews.

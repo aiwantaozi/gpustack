@@ -17,7 +17,6 @@ from gpustack.routes.post_training import (
     _resolve_training_model,
     _saved,
     _target_cluster,
-    _training_worker,
     _validate_job_dataset,
     _worker,
     _WorkerPrincipal,
@@ -42,6 +41,7 @@ from gpustack.schemas.post_training_tokenizer_preview import (
 from gpustack.schemas.principals import Principal, platform_principal_id
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.utils.post_training import is_tokenizer_preview_worker
 
 _PATH = "/tokenizer-previews"
 _WORKER_PATH = "/worker/tokenizer-previews"
@@ -252,7 +252,7 @@ async def claim_tokenizer_preview(
         worker.deleted_at is not None
         or worker.unreachable
         or worker.state != WorkerStateEnum.READY
-        or not _training_worker(worker)
+        or not is_tokenizer_preview_worker(worker)
     ):
         return None
 

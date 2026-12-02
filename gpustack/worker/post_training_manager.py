@@ -29,7 +29,7 @@ from gpustack.schemas.post_training import (
     TRAINING_LOG_LIMIT,
     TrainingTrajectoryEvent,
 )
-from gpustack.utils.post_training import is_training_worker
+from gpustack.utils.post_training import is_tokenizer_preview_worker, is_training_worker
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.worker.container_logs import _read_runtime_logs
 from gpustack.worker.post_training_tokenizer_preview import TrainingTokenizerPreview
@@ -158,7 +158,8 @@ class PostTrainingManager:
         self._tokenizer_preview = (
             TrainingTokenizerPreview(config, self._image, self._directory)
             if self._image
-            and os.getenv("GPUSTACK_POST_TRAINING_TOKENIZER_PREVIEW") == "1"
+            and os.getenv("GPUSTACK_POST_TRAINING_TOKENIZER_PREVIEW", "").lower()
+            in ("1", "true", "yes")
             else None
         )
 
@@ -168,15 +169,15 @@ class PostTrainingManager:
         try:
             clientset = self._clientset()
             worker = clientset.workers.get(self._worker_id(), use_cache=False)
-            # The server independently checks the worker's identity and pool.
-            if not is_training_worker(worker):
-                return
             client = clientset.http_client.get_httpx_client()
-            if self._tokenizer_preview:
+            if self._tokenizer_preview and is_tokenizer_preview_worker(worker):
                 try:
                     self._tokenizer_preview.sync(client, worker)
                 except Exception:
                     logger.exception("Could not reconcile the tokenizer preview")
+            # The server independently checks the worker's identity and pool.
+            if not is_training_worker(worker):
+                return
             response = client.post(
                 "/post-training/worker/claim", json={"worker_id": worker.id}
             )

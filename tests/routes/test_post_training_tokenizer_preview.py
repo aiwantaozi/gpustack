@@ -82,7 +82,11 @@ async def previews(monkeypatch):
                         ifname="eth0",
                         worker_uuid=str(worker_id),
                         state=WorkerStateEnum.READY,
-                        labels={"post-training": "enabled"},
+                        labels=(
+                            {"post-training-tokenizer-preview": "enabled"}
+                            if worker_id == 11
+                            else {"post-training": "enabled"}
+                        ),
                     )
                     for worker_id, cluster_id, owner in (
                         (11, 2, 9),

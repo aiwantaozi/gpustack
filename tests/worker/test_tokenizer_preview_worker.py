@@ -59,3 +59,24 @@ def test_preview_keeps_result_until_server_acknowledges_it(tmp_path, monkeypatch
     )
     delete.assert_called_once_with(name)
     assert not root.exists()
+
+
+def test_preview_worker_does_not_claim_a_training_job(tmp_path, monkeypatch):
+    from gpustack.worker.post_training_manager import PostTrainingManager
+
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_IMAGE", "runner:test")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_TOKENIZER_PREVIEW", "1")
+    clientset = Mock()
+    worker = SimpleNamespace(
+        id=3, labels={"post-training-tokenizer-preview": "enabled"}
+    )
+    clientset.workers.get.return_value = worker
+    client = clientset.http_client.get_httpx_client.return_value
+    client.post.return_value.json.return_value = None
+    manager = PostTrainingManager(lambda: 3, lambda: clientset, Mock(data_dir=tmp_path))
+
+    manager.sync()
+
+    client.post.assert_called_once_with(
+        "/post-training/worker/tokenizer-previews/claim", json={"worker_id": 3}
+    )

@@ -32,6 +32,7 @@ from gpustack.schemas.post_training import (
 from gpustack.utils.post_training import is_training_worker
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.worker.container_logs import _read_runtime_logs
+from gpustack.worker.post_training_tokenizer_preview import TrainingTokenizerPreview
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,12 @@ class PostTrainingManager:
         self._config = config
         self._image = os.getenv("GPUSTACK_POST_TRAINING_IMAGE")
         self._directory = Path(config.data_dir) / "post-training"
+        self._tokenizer_preview = (
+            TrainingTokenizerPreview(config, self._image, self._directory)
+            if self._image
+            and os.getenv("GPUSTACK_POST_TRAINING_TOKENIZER_PREVIEW") == "1"
+            else None
+        )
 
     def sync(self):
         if not self._image or not self._worker_id():
@@ -165,6 +172,11 @@ class PostTrainingManager:
             if not is_training_worker(worker):
                 return
             client = clientset.http_client.get_httpx_client()
+            if self._tokenizer_preview:
+                try:
+                    self._tokenizer_preview.sync(client, worker)
+                except Exception:
+                    logger.exception("Could not reconcile the tokenizer preview")
             response = client.post(
                 "/post-training/worker/claim", json={"worker_id": worker.id}
             )

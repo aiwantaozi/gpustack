@@ -114,6 +114,9 @@ from gpustack.schemas.post_training_eval_tasks import (  # noqa: F401 table regi
     PostTrainingEvaluationLog,
     PostTrainingEvaluationTask,
 )
+from gpustack.schemas.post_training_tokenizer_preview import (  # noqa: F401 table registration
+    PostTrainingTokenizerPreview,
+)
 from gpustack.schemas.benchmark_monitoring_payload import (  # noqa: F401 table registration
     BenchmarkMonitoringPayload,
 )

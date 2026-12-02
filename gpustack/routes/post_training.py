@@ -58,6 +58,7 @@ from gpustack.schemas.post_training import (
     PostTrainingRecipe,
     PostTrainingWorkerReport,
     TrainingMetricPublic,
+    TrainingModelSource,
     TrainingQueueReason,
     TrainingTrajectoryEvent,
 )
@@ -130,6 +131,20 @@ def _configured_models(recipe: str) -> list[str]:
     models = [_configured_model(recipe)]
     models.extend(model.strip() for model in extra.split(",") if model.strip())
     return list(dict.fromkeys(models))
+
+
+def _resolve_training_model(
+    recipe: str, model_id: Optional[str], model_source: Optional[TrainingModelSource]
+) -> str:
+    if recipe not in _enabled_recipes():
+        raise InvalidException(message="Training recipe is not enabled")
+    models = _configured_models(recipe)
+    model = model_id if model_id is not None else models[0]
+    if model_source is None and model not in models:
+        raise InvalidException(
+            message="Choose a base model configured for this training recipe"
+        )
+    return model
 
 
 def _teacher_model() -> Optional[str]:
@@ -595,14 +610,9 @@ async def list_training_jobs(
 async def create_training_job(
     payload: PostTrainingJobCreate, session: SessionDep, ctx: TenantContextDep
 ):
-    if payload.recipe not in _enabled_recipes():
-        raise InvalidException(message="Training recipe is not enabled")
-    models = _configured_models(payload.recipe)
-    model = payload.model_id if payload.model_id is not None else models[0]
-    if payload.model_source is None and model not in models:
-        raise InvalidException(
-            message="Choose a base model configured for this training recipe"
-        )
+    model = _resolve_training_model(
+        payload.recipe, payload.model_id, payload.model_source
+    )
     teacher = None
     if payload.recipe == "opd":
         teacher = payload.teacher_model_id or _teacher_model()

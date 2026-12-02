@@ -59,6 +59,7 @@ from gpustack.routes import (
     post_training_candidates,
     post_training_deployment,
     post_training_eval_tasks,
+    post_training_tokenizer_preview,
     gpu_instance_persistent_volume_types,
     gpu_instance_persistent_volumes,
     gpu_instance_types,
@@ -123,6 +124,8 @@ SYSTEM_ROUTES = frozenset(
         ("POST", post_training.claim_training_job),
         ("POST", post_training.report_training_job),
         ("POST", post_training.upload_training_artifact),
+        ("POST", post_training_tokenizer_preview.claim_tokenizer_preview),
+        ("POST", post_training_tokenizer_preview.report_tokenizer_preview),
         ("GET", inference_backend.get_runner_override_entries),
         ("GET", inference_backend.get_inference_backends),
         ("GET", inference_backend.get_all_inference_backends),
@@ -452,6 +455,11 @@ worker_client_router.include_router(
     prefix="/post-training",
     include_in_schema=False,
 )
+worker_client_router.include_router(
+    post_training_tokenizer_preview.worker_router,
+    prefix="/post-training",
+    include_in_schema=False,
+)
 
 # Platform-only routers — admin can manage globally; non-admin gets 403.
 admin_routers = [
@@ -467,6 +475,11 @@ admin_routers = [
     },
     {
         "router": post_training_deployment.router,
+        "prefix": "/post-training",
+        "tags": ["Post-training"],
+    },
+    {
+        "router": post_training_tokenizer_preview.router,
         "prefix": "/post-training",
         "tags": ["Post-training"],
     },

@@ -38,6 +38,59 @@ _ASSIGNED_GPU = {
 
 
 class TrainingContractTests(unittest.TestCase):
+    def test_probe_separately_times_startup_optimizer_updates_and_adapter_save(self):
+        cuda = Mock()
+        cuda.is_initialized.return_value = True
+        cuda.max_memory_allocated.return_value = 0
+        cuda.max_memory_reserved.return_value = 0
+        state = SimpleNamespace(is_world_process_zero=True, global_step=0)
+
+        def trainer(job, output, refs, callback):
+            def train(**kwargs):
+                for index in (1, 2):
+                    callback.on_step_begin(None, state, None)
+                    state.global_step = index
+                    callback.on_step_end(None, state, SimpleNamespace())
+
+            def save(artifact):
+                (Path(artifact) / "adapter_model.safetensors").touch()
+
+            return SimpleNamespace(train=train, save_model=save, state=state)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(
+                sys.modules,
+                {
+                    "transformers": SimpleNamespace(TrainerCallback=object),
+                    "torch": SimpleNamespace(cuda=cuda),
+                },
+            ),
+            patch.dict("os.environ", {"GPUSTACK_TRAINING_PROBE_TIMING": "1"}),
+            patch("train.build_trainer", side_effect=trainer),
+            patch("train.signal.signal"),
+            patch("time.monotonic", side_effect=[100, 103, 105, 111, 112, 120, 124]),
+        ):
+            output = Path(directory)
+            self.assertEqual(
+                run_training({"model_id": "example/model", "attempt": 1}, output), 0
+            )
+            self.assertEqual(
+                [
+                    (row["step"], row["name"], row["value"])
+                    for row in map(
+                        json.loads, (output / "metrics.jsonl").read_text().splitlines()
+                    )
+                ],
+                [
+                    (1, "timing/startup_before_first_optimizer_step_seconds", 3),
+                    (1, "timing/optimizer_step_seconds", 2),
+                    (2, "timing/optimizer_step_seconds", 1),
+                    (2, "timing/final_adapter_save_seconds", 4),
+                ],
+            )
+        self.assertEqual(cuda.synchronize.call_count, 6)
+
     def test_cuda_metrics_include_train_eval_and_artifact_save_peaks(self):
         gib = 2**30
         cuda = Mock()
@@ -74,7 +127,10 @@ class TrainingContractTests(unittest.TestCase):
                     "torch": SimpleNamespace(cuda=cuda),
                 },
             ),
-            patch.dict("os.environ", {"GPUSTACK_TRAINING_CPU": "0"}),
+            patch.dict(
+                "os.environ",
+                {"GPUSTACK_TRAINING_CPU": "0", "GPUSTACK_TRAINING_PROBE_TIMING": "0"},
+            ),
             patch("train.build_trainer", side_effect=trainer),
             patch("train.signal.signal"),
         ):

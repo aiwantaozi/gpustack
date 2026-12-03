@@ -9,6 +9,7 @@ import re
 import signal
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from agentic_rl import ToolUseGame, TrajectoryWriter, grounded_reward, validated_facts
@@ -683,7 +684,41 @@ def record_cuda_peaks(output, attempt, step, previous):
         print(f"Could not record CUDA memory peaks: {error}", file=sys.stderr)
 
 
-def training_callback(output, attempt):
+def probe_timestamp():
+    import torch
+
+    if torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+    return time.monotonic()
+
+
+def record_probe_step(output, attempt, step, probe_started_at, step_started_at):
+    if step_started_at is None:
+        return
+    elapsed = probe_timestamp() - step_started_at
+    values = {}
+    if step == 1:
+        values["timing/startup_before_first_optimizer_step_seconds"] = (
+            step_started_at - probe_started_at
+        )
+    values["timing/optimizer_step_seconds"] = elapsed
+    append_metrics(output, attempt, step, values)
+
+
+def trainer_log_metrics(logs):
+    values = {}
+    for name, value in (logs or {}).items():
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            continue
+        # TRL carries its cumulative training count into eval logs.
+        if name == "eval_num_tokens":
+            continue
+        metric = "eval/" + name[5:] if name.startswith("eval_") else "train/" + name
+        values[metric] = value
+    return values
+
+
+def training_callback(output, attempt, probe_started_at=None):
     from transformers import TrainerCallback
 
     class TrainingCallback(TrainerCallback):
@@ -691,14 +726,24 @@ def training_callback(output, attempt):
             self.step = 0
             self.primary = True
             self.peaks = {}
+            self.probe_timing = probe_started_at is not None
+            self.step_started_at = None
 
         def record_cuda_peaks(self):
             if self.primary:
                 record_cuda_peaks(output, attempt, self.step, self.peaks)
 
+        def on_step_begin(self, args, state, control, **kwargs):
+            if self.probe_timing and state.is_world_process_zero:
+                self.step_started_at = probe_timestamp()
+
         def on_step_end(self, args, state, control, **kwargs):
             self.step = state.global_step
             self.primary = state.is_world_process_zero
+            record_probe_step(
+                output, attempt, self.step, probe_started_at, self.step_started_at
+            )
+            self.step_started_at = None
             if STOP_REQUESTED:
                 control.should_training_stop = True
                 control.should_save = True
@@ -717,19 +762,7 @@ def training_callback(output, attempt):
             self.primary = state.is_world_process_zero
             if not self.primary:
                 return
-            values = {}
-            for name, value in (logs or {}).items():
-                if not isinstance(value, (int, float)) or not math.isfinite(value):
-                    continue
-                # TRL carries its cumulative training count into eval logs.
-                if name != "eval_num_tokens":
-                    metric = (
-                        "eval/" + name[5:]
-                        if name.startswith("eval_")
-                        else "train/" + name
-                    )
-                    values[metric] = value
-            append_metrics(output, attempt, self.step, values)
+            append_metrics(output, attempt, self.step, trainer_log_metrics(logs))
             self.record_cuda_peaks()
 
     return TrainingCallback()
@@ -760,6 +793,9 @@ def main():
 
 
 def run_training(job, output):
+    probe_started_at = (
+        time.monotonic() if os.getenv("GPUSTACK_TRAINING_PROBE_TIMING") == "1" else None
+    )
     signal.signal(signal.SIGTERM, stopping)
     signal.signal(signal.SIGINT, stopping)
     revision_path = output / "input-manifest.json"
@@ -777,7 +813,7 @@ def run_training(job, output):
     resume = last_checkpoint(output / "checkpoints")
     if job["attempt"] > 1 and resume is None:
         raise ValueError("There is no complete checkpoint to resume.")
-    callback = training_callback(output, job["attempt"])
+    callback = training_callback(output, job["attempt"], probe_started_at)
     try:
         return train_and_save(job, output, refs, resume, callback)
     finally:
@@ -793,7 +829,17 @@ def train_and_save(job, output, refs, resume, callback):
     if STOP_REQUESTED:
         return 143
     artifact = Path(tempfile.mkdtemp(prefix=f"adapter-{job['attempt']}-", dir=output))
+    save_started_at = (
+        probe_timestamp() if callback.probe_timing and callback.primary else None
+    )
     trainer.save_model(str(artifact))
+    if save_started_at is not None:
+        append_metrics(
+            output,
+            job["attempt"],
+            trainer.state.global_step,
+            {"timing/final_adapter_save_seconds": probe_timestamp() - save_started_at},
+        )
     if not (artifact / "adapter_model.safetensors").is_file():
         raise RuntimeError("Trainer did not create a deployable adapter.")
     runtime = {}

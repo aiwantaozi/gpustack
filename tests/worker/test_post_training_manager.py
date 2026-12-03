@@ -185,3 +185,43 @@ def test_workload_log_tail_keeps_recent_output_and_closes_stream():
     assert stream.closed
     assert len(tail) <= 65536 and tail.endswith("\nnewest\n")
     assert read.call_args.kwargs["follow"] is False
+
+
+@pytest.mark.parametrize("precision", ["bf16", "invalid"])
+def test_success_report_carries_valid_runner_measurement_context(tmp_path, precision):
+    from gpustack_runtime.deployer import WorkloadStatusStateEnum
+
+    manager = PostTrainingManager(lambda: 4, Mock(), Mock(data_dir=str(tmp_path)))
+    client = Mock()
+    output = tmp_path / "output"
+    adapter = output / "adapter"
+    adapter.mkdir(parents=True)
+    (adapter / "adapter_config.json").touch()
+    (adapter / "adapter_model.safetensors").touch()
+    runtime = {
+        "precision": precision,
+        "signature": "b" * 64,
+        "model_revision": "a" * 40,
+        "teacher_model_revision": None,
+    }
+    (output / "result.json").write_text(
+        json.dumps(
+            {"attempt": 1, "artifact": "adapter", "calibration_runtime": runtime}
+        )
+    )
+    workload = SimpleNamespace(state=WorkloadStatusStateEnum.INACTIVE, exits=[])
+    with (
+        patch.object(manager, "_upload_artifact"),
+        patch("gpustack.worker.post_training_manager.delete_workload"),
+        patch(
+            "gpustack.worker.post_training_manager._workload_log_tail",
+            return_value=None,
+        ),
+    ):
+        manager._finish(client, 4, {"id": 5, "attempt": 1}, workload, "trainer", output)
+    report = client.post.call_args.kwargs["json"]
+    assert report["state"] == "succeeded"
+    if precision == "bf16":
+        assert report["calibration_runtime"] == runtime
+    else:
+        assert "calibration_runtime" not in report

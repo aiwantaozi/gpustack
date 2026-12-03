@@ -20,6 +20,7 @@ from gpustack.schemas.workers import (
 )
 from gpustack.utils.profiling import time_decorator
 from gpustack.worker.topology_facts import facts_from_devices
+from gpustack.utils.post_training_calibration import training_image_digest
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,10 @@ class WorkerStatusCollector:
         status.supports_training_gpu_pinning = bool(
             os.getenv("GPUSTACK_POST_TRAINING_IMAGE") and DockerDeployer.is_supported()
         )
+        if status.supports_training_gpu_pinning:
+            status.training_image_digest = training_image_digest(
+                os.getenv("GPUSTACK_POST_TRAINING_IMAGE")
+            )
 
         # If disable_worker_metrics is set, set metrics_port to -1
         metrics_port = self._cfg.worker_metrics_port

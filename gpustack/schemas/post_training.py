@@ -16,6 +16,7 @@ from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import UTCDateTime
+from gpustack.schemas.post_training_calibration import TrainingCalibrationRuntime
 
 RecipeName = Literal["sft-lora", "grpo", "opd", "dpo", "agentic-grpo"]
 ReportState = Literal["running", "succeeded", "failed", "cancelled"]
@@ -396,6 +397,10 @@ class TrainingGPUAssignment(BaseModel):
 
 
 class TrainingResourceEstimate(BaseModel):
+    schema_version: Optional[int] = None
+    estimator_version: Optional[str] = None
+    evidence: Optional[dict] = None
+    breakdown: Optional[dict] = None
     method: Literal["static_v1", "unavailable"]
     bf16_gib: Optional[int] = None
     fp32_gib: Optional[int] = None
@@ -521,6 +526,8 @@ class PostTrainingJobPublic(BaseModel):
 
 
 class PostTrainingClaim(PostTrainingJobPublic):
+    model_revision: Optional[str] = None
+    teacher_model_revision: Optional[str] = None
     dataset: PostTrainingDatasetInput
 
 
@@ -558,6 +565,7 @@ class TrainingTrajectoryEvent(BaseModel):
 
 
 class PostTrainingWorkerReport(PostTrainingClaimRequest):
+    calibration_runtime: Optional[TrainingCalibrationRuntime] = None
     job_id: int = InputField(gt=0)
     attempt: int = InputField(gt=0)
     state: ReportState

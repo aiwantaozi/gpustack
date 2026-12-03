@@ -1,6 +1,5 @@
 """REST endpoints for dedicated-worker post-training jobs."""
 
-import asyncio
 import json
 import os
 from datetime import datetime, timezone
@@ -76,8 +75,7 @@ from gpustack.server.post_training_dataset_sources import (
     search_dataset_sources,
 )
 from gpustack.utils.model_instance_workers import get_model_instance_worker_match
-from gpustack.server.post_training_model_metadata import load_training_model_config
-from gpustack.server.post_training_resource_estimate import estimate_training_gpu_memory
+from gpustack.server.post_training_sizing import compute_job_estimate
 from gpustack.utils.gpu import compare_compute_capability
 from gpustack.utils.post_training import (
     GIB,
@@ -620,10 +618,10 @@ async def list_training_jobs(
 
 
 async def _job_resource_estimate(
-    session, ctx, cluster_id, payload, model, teacher, options
+    session, ctx, cluster_id, payload, model, teacher, options, dataset, owner
 ):
     workers = []
-    if model.startswith("/") or (teacher and teacher.startswith("/")):
+    if payload.recipe in {"grpo", "agentic-grpo", "opd"} or model.startswith("/"):
         workers = (
             await session.exec(
                 select(Worker)
@@ -636,23 +634,23 @@ async def _job_resource_estimate(
                 .order_by(Worker.id)
             )
         ).all()
-    configs = [load_training_model_config(model, payload.model_source, workers)]
-    if teacher:
-        configs.append(
-            load_training_model_config(teacher, payload.teacher_model_source, workers)
-        )
-    base, *teachers = await asyncio.gather(*configs)
-    estimate = (
-        estimate_training_gpu_memory(
-            payload.recipe,
-            base,
-            teacher_config=teachers[0] if teachers else None,
-            options=options,
-        )
-        if base
-        else None
+    rows, validation_rows = dataset.rows, dataset.validation_rows or []
+    # Release the read transaction before Hub requests or CPU tokenizer work.
+    for worker in workers:
+        session.expunge(worker)
+    await session.commit()
+    return await compute_job_estimate(
+        session,
+        payload=payload,
+        model=model,
+        teacher=teacher,
+        options=options,
+        workers=workers,
+        rows=rows,
+        validation_rows=validation_rows,
+        owner_id=owner,
+        cluster_id=cluster_id,
     )
-    return estimate or {"method": "unavailable"}
 
 
 @router.post("/jobs", response_model=PostTrainingJobPublic, status_code=201)
@@ -683,25 +681,29 @@ async def create_training_job(
         opd_options = (payload.opd_options or OpdOptions()).model_dump()
     elif payload.recipe == "dpo":
         dpo_options = (payload.dpo_options or DpoOptions()).model_dump()
+    cluster_id = cluster.id
     estimate = None
     if automatic:
         estimate = await _job_resource_estimate(
             session,
             ctx,
-            cluster.id,
+            cluster_id,
             payload,
             model,
             teacher,
             opd_options or dpo_options,
+            dataset,
+            owner,
         )
         # Recheck archive/ownership under lock after the bounded metadata lookup.
         await require_active_training_dataset(session, ctx, payload.dataset_id)
+        await _target_cluster(session, ctx, cluster_id, owner)
     return await _saved(
         session,
         PostTrainingJob(
             name=name,
             dataset_id=payload.dataset_id,
-            cluster_id=cluster.id,
+            cluster_id=cluster_id,
             owner_principal_id=owner,
             recipe=payload.recipe,
             model_id=model,
@@ -874,10 +876,21 @@ async def has_training_logs(
     )
 
 
+def _planned_revision(job: PostTrainingJob, key: str) -> str | None:
+    evidence = (job.resource_estimate or {}).get("evidence", {}).get(key) or {}
+    return (
+        evidence.get("revision")
+        if evidence.get("source") == "huggingface_safetensors"
+        else None
+    )
+
+
 async def _claim_payload(session: SessionDep, job: PostTrainingJob) -> dict:
     dataset = await session.get(PostTrainingDataset, job.dataset_id)
     return {
         **job.model_dump(),
+        "model_revision": _planned_revision(job, "model_weights"),
+        "teacher_model_revision": _planned_revision(job, "teacher_weights"),
         # The Worker/runner contract enforces the frozen floor for this attempt.
         "min_gpu_memory_gib": job.min_gpu_memory_gib
         or (job.assigned_gpu or {}).get("required_memory_gib"),
@@ -1217,6 +1230,11 @@ async def report_training_job(
         job.state = report.state
         job.artifact = report.artifact if report.state == "succeeded" else None
         job.error = report.error if report.state == "failed" else None
+    if job.state == "succeeded" and job.assigned_gpu and report.calibration_runtime:
+        job.assigned_gpu = {
+            **job.assigned_gpu,
+            "calibration_runtime": report.calibration_runtime.model_dump(),
+        }
     return await _saved(session, job)
 
 

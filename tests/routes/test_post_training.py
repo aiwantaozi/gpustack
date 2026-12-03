@@ -15,6 +15,7 @@ from gpustack.api.exceptions import (
     InvalidException,
 )
 from gpustack.routes import post_training
+from gpustack.server import post_training_sizing
 from gpustack.schemas.post_training import (
     PostTrainingClaim,
     PostTrainingDataset,
@@ -766,8 +767,18 @@ async def test_automatic_distillation_reads_both_configs(monkeypatch):
         tie_word_embeddings=True,
         max_position_embeddings=32768,
     )
-    loader = AsyncMock(return_value=config)
-    monkeypatch.setattr(post_training, "load_training_model_config", loader)
+    loader = AsyncMock(return_value=(config, None, None))
+    monkeypatch.setattr(post_training_sizing, "_model_inputs", loader)
+    calculate = Mock(
+        return_value={
+            "method": "static_v1",
+            "bf16_gib": 8,
+            "fp32_gib": 13,
+            "estimator_version": "0.1.0",
+            "schema_version": 1,
+        }
+    )
+    monkeypatch.setattr(post_training_sizing, "estimator_api", lambda: calculate)
     payload = PostTrainingJobCreate(
         name="OPD",
         recipe="opd",
@@ -787,6 +798,7 @@ async def test_automatic_distillation_reads_both_configs(monkeypatch):
         async with engine.begin() as conn:
             await conn.run_sync(PostTrainingDataset.__table__.create)
             await conn.run_sync(PostTrainingJob.__table__.create)
+            await conn.run_sync(post_training.Worker.__table__.create)
         async with AsyncSession(engine) as session:
             session.add(
                 PostTrainingDataset(
@@ -811,6 +823,10 @@ async def test_automatic_distillation_reads_both_configs(monkeypatch):
         ("org/student", "huggingface", []),
         ("org/teacher", "modelscope", []),
     ]
+    sent = calculate.call_args.args[0]
+    assert sent["recipe"] == "opd" and sent["schema_version"] == 1
+    assert sent["model_config"] == sent["teacher_config"] == config
+    assert sent["observations"] == [] and sent["prompt_measurement"] is None
     assert estimate["method"] == "static_v1"
     assert 0 < estimate["bf16_gib"] <= estimate["fp32_gib"]
 

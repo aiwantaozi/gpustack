@@ -1,5 +1,7 @@
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
+from functools import partial
 import json
 import logging
 import os
@@ -20,6 +22,7 @@ from gpustack.schemas.filesystem import (
     GGUFParseResponse,
 )
 from gpustack.schemas.models import Model
+from gpustack.schemas.post_training_weight_metadata import TrainingWeightMetadata
 from gpustack.scheduler.calculator import (
     _gguf_parser_command,
     _gguf_parser_env,
@@ -48,7 +51,8 @@ def is_config_file(filename: str) -> bool:
     return filename in ALLOWED_CONFIG_FILES
 
 
-def _read_training_config(directory: str) -> bytes:
+@contextmanager
+def _training_file(directory: str, filename: str):
     mount = os.getenv("GPUSTACK_POST_TRAINING_MODEL_DIR")
     if not mount:
         raise FileNotFoundError
@@ -58,7 +62,7 @@ def _read_training_config(directory: str) -> bytes:
     root = Path(mount).resolve(strict=True)
     if not model.resolve(strict=True).is_relative_to(root):
         raise ValueError("Model is outside training mount")
-    relative = (model / "config.json").resolve(strict=True).relative_to(root)
+    relative = (model / filename).resolve(strict=True).relative_to(root)
     # Pin the resolved directories so concurrent replacements cannot redirect
     # a subsequent open outside the training mount. Hub blob symlinks inside
     # the mount are supported.
@@ -76,12 +80,35 @@ def _read_training_config(directory: str) -> bytes:
         )
         stream = stack.enter_context(os.fdopen(fd, "rb"))
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_TRAINING_CONFIG_BYTES:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Expected a regular training model file")
+        yield stream, info.st_size
+
+
+def _read_training_config(directory: str) -> bytes:
+    with _training_file(directory, "config.json") as (stream, size):
+        if size > MAX_TRAINING_CONFIG_BYTES:
             raise ValueError("Invalid model config")
         body = stream.read(MAX_TRAINING_CONFIG_BYTES + 1)
     if len(body) > MAX_TRAINING_CONFIG_BYTES or not isinstance(json.loads(body), dict):
         raise ValueError("Invalid model config")
     return body
+
+
+def _read_training_weights(directory: str) -> TrainingWeightMetadata:
+    from gpustack_training_estimator.safetensors import inspect_weights
+
+    inventory = inspect_weights(partial(_training_file, directory))
+    return TrainingWeightMetadata(source="local_safetensors", **asdict(inventory))
+
+
+@router.get("/files/training-weight-metadata", response_model=TrainingWeightMetadata)
+async def read_training_weight_metadata(directory: str = Query(..., max_length=512)):
+    """Summarize only the Safetensors selected by the mounted checkpoint."""
+    try:
+        return await asyncio.to_thread(_read_training_weights, directory)
+    except (ImportError, OSError, ValueError, RuntimeError):
+        raise HTTPException(404, detail="Training weight metadata unavailable")
 
 
 @router.get("/files/training-model-config")

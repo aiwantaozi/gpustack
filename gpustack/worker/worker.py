@@ -34,6 +34,7 @@ from gpustack.routes.worker import (
     filesystem,
     cluster_proxy,
     port_reservations,
+    post_training_prompts,
 )
 from gpustack.routes.token import worker_auth
 from gpustack.api.auth import worker_auth as worker_request_auth
@@ -427,6 +428,7 @@ class Worker:
         )
         app.include_router(proxy.router)
         app.include_router(filesystem.router)
+        app.include_router(post_training_prompts.router)
         app.include_router(cluster_proxy.router)
         app.include_router(port_reservations.router)
         app.add_api_route(

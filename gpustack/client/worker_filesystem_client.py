@@ -5,6 +5,7 @@ from typing import Dict, Optional
 import aiohttp
 from gpustack.schemas.filesystem import MAX_TRAINING_CONFIG_BYTES, FileExistsResponse
 from gpustack.schemas.models import Model
+from gpustack.schemas.post_training_weight_metadata import TrainingWeightMetadata
 from gpustack.schemas.workers import Worker
 from gpustack.server.worker_request import request_to_worker
 from gpustack import envs
@@ -80,10 +81,27 @@ class WorkerFilesystemClient:
     async def read_training_model_config(
         self, worker: Worker, directory: str
     ) -> Optional[Dict]:
+        body = await self._training_metadata(
+            worker, directory, "files/training-model-config"
+        )
+        config = json.loads(body) if body else None
+        return config if isinstance(config, dict) else None
+
+    async def read_training_weight_metadata(
+        self, worker: Worker, directory: str
+    ) -> TrainingWeightMetadata | None:
+        body = await self._training_metadata(
+            worker, directory, "files/training-weight-metadata"
+        )
+        return TrainingWeightMetadata.model_validate_json(body) if body else None
+
+    async def _training_metadata(
+        self, worker: Worker, directory: str, path: str
+    ) -> bytes | None:
         response, body = await request_to_worker(
             worker=worker,
             method="GET",
-            path="files/training-model-config",
+            path=path,
             proxy_client=self._http_client,
             no_proxy_client=self._http_client_no_proxy,
             params={"directory": directory},
@@ -94,8 +112,7 @@ class WorkerFilesystemClient:
         )
         if response.status != 200 or not body:
             return None
-        config = json.loads(body)
-        return config if isinstance(config, dict) else None
+        return body
 
     async def path_exists(
         self,

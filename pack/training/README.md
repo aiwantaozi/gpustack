@@ -51,6 +51,23 @@ Run contract tests from this directory with `python -m unittest discover -v`. Se
 
 ## GPU capacity requests
 
+Automatic sizing uses the separately released `gpustack-training-estimator`
+package (protocol 1, first release 0.1.0). Install its wheel in the Server's
+Python environment. Install the same wheel on training Workers for local
+Safetensors inspection. Public Hub inspection uses the package's Hub extra
+and the HTTP dependencies included with the Server. For example, from a local
+release directory:
+
+```sh
+python -m pip install './gpustack_training_estimator-0.1.0-py3-none-any.whl[hub]'
+gpustack-training-estimator --version
+```
+
+A missing or incompatible tool produces an actionable error for a new
+automatic task. Explicit capacity requests continue to use the scheduler
+directly. Estimates created by older versions remain readable.
+
+
 A GPUStack training job can request `min_gpu_memory_gib` on a dedicated Docker
 Worker. Update the Worker and rebuild the image configured by
 `GPUSTACK_POST_TRAINING_IMAGE` before enabling the request. The server matches
@@ -72,11 +89,18 @@ the default single-GPU selection.
 
 The static model estimates resident weights, LoRA state and the peak of the
 training, generation and scoring phases. It assumes memory-efficient attention.
-Online recipes currently assume a 1,024-token prompt; agentic rollouts include
-an allowance for tool context. CUDA workspace and allocator headroom use
+Online jobs can count up to 32 sampled training/validation prompts using a CPU
+container and the training tokenizer. It reads mounted local or already
+cached, revision-pinned HF tokenizers. The 1,024-token assumption applies
+when the measurement is unavailable; partial samples can raise that floor.
+Agentic rollouts include a separate allowance for tool context. CUDA workspace and allocator headroom use
 heuristic allowances. Job metrics `resource/cuda_peak_allocated_gib` and
 `resource/cuda_peak_reserved_gib` report PyTorch allocator high-water marks
-from the training process for comparison.
+from the training process for comparison. A successful first attempt on the
+same dataset, options, cluster and owner can inform later estimates. Automatic
+upward calibration requires matching immutable HF revisions, runner digest
+and hardware/runtime signatures. Other observations are advisory. The saved
+estimate records the tool version, inputs used as evidence and phase costs.
 
 ## SFT and DPO tokenizer preview
 

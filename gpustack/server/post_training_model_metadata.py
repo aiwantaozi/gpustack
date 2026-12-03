@@ -1,23 +1,11 @@
 """Read training architecture metadata without loading weights or repository code."""
 
 import asyncio
-import json
 
 import aiohttp
-import httpx
 
-from gpustack.api.exceptions import HTTPException
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
-from gpustack.schemas.filesystem import MAX_TRAINING_CONFIG_BYTES
 from gpustack.schemas.workers import Worker, WorkerStateEnum
-from gpustack.server.post_training_dataset_sources import (
-    _get,
-    _HUGGINGFACE,
-    _HUGGINGFACE_DOWNLOAD_HOSTS,
-    _MODELSCOPE,
-    _MODELSCOPE_DOWNLOAD_HOSTS,
-    _valid_repository,
-)
 from gpustack.utils.post_training import is_training_worker
 
 
@@ -57,34 +45,21 @@ async def _local_config(model_id: str, workers: list[Worker]) -> dict | None:
 
 
 async def load_training_model_config(
-    model_id: str, model_source: str | None, workers: list[Worker]
+    model_id: str,
+    model_source: str | None,
+    workers: list[Worker],
+    *,
+    revision: str | None = None,
 ) -> dict | None:
     """Look up a public Hub config or sample local configs on authorized Workers."""
     if model_source == "local_path" or (
         model_source is None and model_id.startswith("/")
     ):
-        return await _local_config(model_id, workers)
-    if not _valid_repository(model_id):
-        return None
-    if model_source in (None, "huggingface"):
-        url = f"{_HUGGINGFACE}/{model_id}/resolve/main/config.json"
-        hosts = _HUGGINGFACE_DOWNLOAD_HOSTS
-        params = None
-    elif model_source == "modelscope":
-        url = f"{_MODELSCOPE}/api/v1/models/{model_id}/repo"
-        hosts = _MODELSCOPE_DOWNLOAD_HOSTS
-        params = {"Revision": "master", "FilePath": "config.json"}
-    else:
-        return None
+        return await _local_config(model_id, workers) if revision is None else None
     try:
-        async with (
-            asyncio.timeout(4),
-            httpx.AsyncClient(follow_redirects=False, trust_env=False) as client,
-        ):
-            body = await _get(
-                client, url, hosts, params=params, limit=MAX_TRAINING_CONFIG_BYTES
-            )
-        config = json.loads(body)
-    except (HTTPException, TimeoutError, ValueError, RecursionError):
+        from gpustack_training_estimator.hub import load_hub_config
+    except ImportError:
         return None
-    return config if isinstance(config, dict) else None
+    return await load_hub_config(
+        model_id, model_source or "huggingface", revision=revision
+    )

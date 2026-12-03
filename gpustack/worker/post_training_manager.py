@@ -40,6 +40,11 @@ from gpustack.utils.post_training import (
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.worker.container_logs import _read_runtime_logs
 from gpustack.worker.post_training_tokenizer_preview import TrainingTokenizerPreview
+from gpustack.schemas.post_training_calibration import TrainingCalibrationRuntime
+from gpustack.utils.post_training_calibration import (
+    calibration_device_signature,
+    training_image_digest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +250,16 @@ class PostTrainingManager:
 
     def _launch(self, worker, job, name, inputs, output):
         device_index = _training_gpu_index(worker, job)
+        image_digest = training_image_digest(self._image)
+        if job.get("assigned_gpu") and image_digest:
+            device = next(
+                device
+                for device in training_cuda_devices(worker)
+                if device.index == device_index
+            )
+            signature = calibration_device_signature(device, image_digest)
+            if signature:
+                job = {**job, "calibration_device_signature": signature}
         inputs.mkdir(parents=True, mode=0o700)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
         (output / "result.json").unlink(missing_ok=True)
@@ -289,6 +304,7 @@ class PostTrainingManager:
         create_workload(transform_workload_plan(self._config, plan))
 
     def _finish(self, client, worker_id, job, workload, name, output):
+        runtime = None
         state, artifact, error = "failed", None, "Training workload exited"
         exits = workload.exits or []
         failed_exit = next(
@@ -321,6 +337,16 @@ class PostTrainingManager:
                     raise ValueError("The PEFT adapter is incomplete")
                 self._upload_artifact(client, worker_id, job, directory)
                 artifact, state, error = result["artifact"], "succeeded", None
+                if result.get("calibration_runtime"):
+                    try:
+                        runtime = TrainingCalibrationRuntime.model_validate(
+                            result["calibration_runtime"]
+                        )
+                    except ValueError:
+                        logger.warning(
+                            "Ignoring invalid training calibration metadata for job %s",
+                            job["id"],
+                        )
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error = f"Training artifact could not be verified: {exc}"
         # Upload/read the terminal state before removing diagnostic data.
@@ -333,6 +359,7 @@ class PostTrainingManager:
             artifact,
             error,
             logs=_workload_log_tail(name),
+            **({"calibration_runtime": runtime.model_dump()} if runtime else {}),
         )
         delete_workload(name)
 
@@ -367,7 +394,15 @@ class PostTrainingManager:
 
     @staticmethod
     def _report(
-        client, worker_id, job, state, output, artifact=None, error=None, logs=None
+        client,
+        worker_id,
+        job,
+        state,
+        output,
+        artifact=None,
+        error=None,
+        logs=None,
+        calibration_runtime=None,
     ):
         response = client.post(
             "/post-training/worker/report",
@@ -384,6 +419,11 @@ class PostTrainingManager:
                 "artifact": artifact,
                 "error": error,
                 "logs": logs,
+                **(
+                    {"calibration_runtime": calibration_runtime}
+                    if calibration_runtime
+                    else {}
+                ),
             },
         )
         response.raise_for_status()

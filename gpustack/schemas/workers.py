@@ -304,6 +304,7 @@ class WorkerStatus(SystemInfo):
         sa_column=Column(JSON), default=None
     )
     supports_training_gpu_pinning: bool = False
+    training_image_digest: Optional[str] = None
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )

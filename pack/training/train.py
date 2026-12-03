@@ -796,6 +796,16 @@ def train_and_save(job, output, refs, resume, callback):
     trainer.save_model(str(artifact))
     if not (artifact / "adapter_model.safetensors").is_file():
         raise RuntimeError("Trainer did not create a deployable adapter.")
+    runtime = {}
+    if job.get("assigned_gpu") and os.getenv("GPUSTACK_TRAINING_CPU") != "1":
+        # These are the actual revisions resolved by the loader and the training
+        # dtype selected on the verified CUDA device for this successful attempt.
+        runtime["calibration_runtime"] = {
+            "precision": "bf16" if trainer.args.bf16 else "fp32",
+            "signature": job.get("calibration_device_signature"),
+            "model_revision": refs["model_revision"],
+            "teacher_model_revision": refs["teacher_model_revision"],
+        }
     write_result(
         output,
         artifact,
@@ -804,6 +814,7 @@ def train_and_save(job, output, refs, resume, callback):
         model_id=job["model_id"],
         model_revision=refs["model_revision"],
         step=trainer.state.global_step,
+        **runtime,
     )
     return 0
 

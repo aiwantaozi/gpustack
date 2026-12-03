@@ -57,7 +57,13 @@ class TrainingContractTests(unittest.TestCase):
                 cuda.max_memory_reserved.return_value = 6 * gib
                 (Path(artifact) / "adapter_model.safetensors").touch()
 
-            return SimpleNamespace(train=train, save_model=save, state=state)
+            refs["model_revision"] = "a" * 40
+            return SimpleNamespace(
+                train=train,
+                save_model=save,
+                state=state,
+                args=SimpleNamespace(bf16=True),
+            )
 
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -73,7 +79,25 @@ class TrainingContractTests(unittest.TestCase):
             patch("train.signal.signal"),
         ):
             output = Path(directory)
-            run_training({"model_id": "example/model", "attempt": 1}, output)
+            run_training(
+                {
+                    "model_id": "example/model",
+                    "attempt": 1,
+                    "assigned_gpu": _ASSIGNED_GPU,
+                    "calibration_device_signature": "b" * 64,
+                },
+                output,
+            )
+            result = json.loads((output / "result.json").read_text())
+            self.assertEqual(
+                result["calibration_runtime"],
+                {
+                    "precision": "bf16",
+                    "signature": "b" * 64,
+                    "model_revision": "a" * 40,
+                    "teacher_model_revision": None,
+                },
+            )
             rows = [
                 json.loads(line)
                 for line in (output / "metrics.jsonl").read_text().splitlines()

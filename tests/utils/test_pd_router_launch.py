@@ -95,6 +95,25 @@ def test_blank_commands_fall_back_without_reusing_parent_command():
     assert plan.source == 'recipe' and plan.command is None
 
 
+@pytest.mark.parametrize(
+    ('version', 'entrypoint'), [('1', ['router-v1']), ('2', ['router'])]
+)
+def test_custom_router_uses_explicit_backend_entrypoint_without_command(
+    version, entrypoint
+):
+    backend = backend_for()
+    backend.version_configs.root['1'].run_command = None
+    backend.default_run_command = None
+
+    launch = resolve_router_launch(
+        model_for('custom', backend=backend.backend_name, backend_version=version),
+        backend,
+    )
+
+    assert launch.entrypoint == entrypoint
+    assert launch.command is None
+
+
 def test_auto_version_and_explicit_image_use_the_same_backend_defaults():
     backend = backend_for()
     plan = resolve_router_launch(
@@ -409,3 +428,39 @@ def test_router_health_path_follows_the_command_owner(command_source, health_pat
         else health_path
     )
     assert managed_router_health_path(model, 'router', backend) == expected
+
+
+@pytest.mark.parametrize(
+    ('backend', 'image_source', 'adapter', 'protocol', 'role_name', 'expected'),
+    [
+        ('sgl-router', 'role_catalog', None, 'two_hop', 'router', True),
+        ('vLLM Router', 'role_catalog', None, 'two_hop', 'router', True),
+        ('SGLang Model Gateway', 'role_catalog', None, 'two_hop', 'router', True),
+        ('MindIE-Motor', 'role_catalog', 'motor_v1', 'two_hop', 'router', False),
+        ('vLLM Router', 'role_catalog', 'motor_v1', 'two_hop', 'router', False),
+        ('vLLM Router', 'role_catalog', None, 'user_provided', 'router', False),
+        ('vLLM Router', 'engine', None, 'two_hop', 'router', False),
+        ('vLLM Router', 'role', None, 'two_hop', 'router', False),
+        ('vLLM Router', 'backend_version', None, 'two_hop', 'router', False),
+        ('custom-gpu-router', 'role_catalog', None, 'two_hop', 'router', False),
+        ('vLLM Router', 'role_catalog', None, 'two_hop', 'prefill', False),
+    ],
+)
+def test_is_isolated_catalog_router_matches_non_motor_catalog_cpu_routers(
+    backend, image_source, adapter, protocol, role_name, expected
+):
+    from types import SimpleNamespace
+
+    from gpustack.schemas.pd_modes import PDRouterProtocolEnum
+    from gpustack.utils.pd_router_launch import is_isolated_catalog_router
+
+    frozen = SimpleNamespace(
+        _frozen_pd_router=SimpleNamespace(backend=backend, image_source=image_source),
+        _frozen_pd_mode=SimpleNamespace(
+            router=SimpleNamespace(
+                adapter=adapter,
+                protocol=PDRouterProtocolEnum(protocol),
+            )
+        ),
+    )
+    assert is_isolated_catalog_router(frozen, role_name) is expected

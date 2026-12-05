@@ -1,4 +1,7 @@
+from importlib.resources import files
+
 import pytest
+import yaml
 
 from gpustack.schemas.models import BackendEnum, PDModeEnum
 from gpustack.schemas.pd_modes import (
@@ -25,6 +28,9 @@ from gpustack.server.pd_mode_catalog import (
     load_pd_mode_catalog,
     load_pd_modes,
     parse_pd_mode_catalog,
+    pd_catalog_lock,
+    search_pd_recipes,
+    validate_pd_catalog_lock,
 )
 
 # What the shipped catalog declares, restated here only so a test that is about
@@ -68,6 +74,187 @@ def test_catalog_asset_loads():
     assert modes, "bundled pd-modes.yaml should yield at least one mode"
     # Every shipped entry parses into a typed model, not a raw dict.
     assert all(isinstance(mode, PDMode) for mode in modes)
+
+
+def _ascend_vllm_router_recipe(recipes):
+    return next(
+        recipe
+        for recipe in recipes
+        if recipe.topology == "pd" and recipe.router == "vLLM Router"
+    )
+
+
+def _published_catalog_document():
+    asset = files("gpustack.assets").joinpath("pd-modes.yaml")
+    return yaml.safe_load(asset.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("mode", ["vllm-nixl", "vllm-ascend-mooncake"])
+def test_vllm_event_router_stock_versions_are_declared_by_the_recipe(mode):
+    recipe = next(
+        recipe
+        for recipe in load_pd_mode_catalog().recipes[mode]
+        if recipe.topology == 'pd' and recipe.router == 'vLLM Router'
+    )
+    assert recipe.revisions[0].vllm_stock_kv_router_versions is None
+    assert recipe.revisions[1].vllm_stock_kv_router_versions == '>=0.1.18,<0.2.0'
+
+
+@pytest.mark.parametrize("version_range", ["", ">=0.1.18,invalid"])
+def test_vllm_event_router_stock_version_range_is_validated(version_range):
+    document = _published_catalog_document()
+    mode = next(mode for mode in document["modes"] if mode["name"] == "vllm-nixl")
+    mode["recipes"][0]["revisions"][1]["vllm_stock_kv_router_versions"] = version_range
+
+    with pytest.raises(PDModeCatalogError, match="invalid vLLM stock KV Router range"):
+        parse_pd_mode_catalog(document)
+
+
+def test_vllm_stock_router_policy_requires_the_kv_events_recipe():
+    document = _published_catalog_document()
+    mode = next(mode for mode in document["modes"] if mode["name"] == "vllm-nixl")
+    mode["recipes"][0]["revisions"][0][
+        "vllm_stock_kv_router_versions"
+    ] = ">=0.1.18,<0.2.0"
+
+    with pytest.raises(PDModeCatalogError, match="vLLM stock KV Router range requires"):
+        parse_pd_mode_catalog(document)
+
+
+def test_catalog_reports_recipe_with_missing_revisions():
+    document = _document(
+        [{"name": "custom", "recipes": [{"topology": "pd", "router": "Custom"}]}]
+    )
+    with pytest.raises(
+        PDModeCatalogError, match=r"mode 'custom'.*'pd'.*'Custom'.*'revisions' list"
+    ):
+        parse_pd_mode_catalog(document)
+
+
+@pytest.mark.parametrize("version", ["0.29.0", "vLLM 0.29.0"])
+def test_recipe_version_search_requires_a_declared_engine_constraint(version):
+    assert "custom" in {recipe.mode for recipe in search_pd_recipes().items}
+
+    matches = {recipe.mode for recipe in search_pd_recipes(version=version).items}
+    assert "vllm-nixl" in matches
+    assert "custom" not in matches
+
+
+def test_recipe_search_lists_literal_connectors_and_optional_conductor():
+    results = search_pd_recipes(connector="MooncakeConnectorV1", role="kv-conductor")
+    assert [(item.mode, item.router) for item in results.items] == [
+        ("vllm-ascend-mooncake", "MindIE-Motor")
+    ]
+    assert "MooncakeConnectorV1" in results.facets["connector"]
+    assert "standard" not in results.facets["connector"]
+    assert "{{pd_connector}}" not in results.facets["connector"]
+
+
+def test_recipe_search_does_not_expose_shared_mutable_revisions():
+    [recipe] = search_pd_recipes(role="kv-conductor").items
+    recipe.revisions[0].mode_spec.roles.clear()
+
+    [fresh] = search_pd_recipes(role="kv-conductor").items
+    assert "prefill" in fresh.revisions[0].mode_spec.roles
+
+
+@pytest.mark.parametrize(
+    ("duplicate_peer", "message"),
+    [
+        (False, "already declared in the router command"),
+        (True, "declared more than once"),
+    ],
+)
+def test_catalog_reports_json_peer_flag_collision(duplicate_peer, message):
+    catalog = load_pd_mode_catalog()
+    epd = next(
+        recipe for recipe in catalog.recipes["vllm-nixl"] if recipe.topology == "epd"
+    )
+    router = epd.revisions[0].mode_spec.router.model_dump()
+    flag = router["peers"]["json_args"][0]["flag"]
+    if duplicate_peer:
+        router["peers"]["json_args"].append(router["peers"]["json_args"][0])
+    else:
+        router["command"] = []
+        router["connection_args"].append(f"{flag}={{}}")
+
+    with pytest.raises(ValueError, match=f"JSON peer flag '{flag}' is {message}"):
+        PDRouter.model_validate(router)
+
+
+def test_ascend_vllm_router_recipe_has_only_active_revisions_1_and_2():
+    mode_name = PDModeEnum.VLLM_ASCEND_MOONCAKE.value
+    catalog = load_pd_mode_catalog()
+    revisions = _ascend_vllm_router_recipe(catalog.recipes[mode_name]).revisions
+    assert [rev.revision for rev in revisions] == [1, 2]
+    for revision in revisions:
+        assert revision.auto_select
+        assert not revision.required_manifests
+        assert (
+            revision.mode_spec.connector_variants["hybrid"] == "MooncakeHybridConnector"
+        )
+    assert (
+        get_pd_mode(mode_name).connector_variants["hybrid"] == "MooncakeHybridConnector"
+    )
+
+    document = _published_catalog_document()
+    mode = next(item for item in document["modes"] if item["name"] == mode_name)
+    mode["recipes"][0]["revisions"].append(
+        {"revision": 3, "auto_select": False, "use_ascend_v1_hma": True}
+    )
+    with pytest.raises(PDModeCatalogError):
+        parse_pd_mode_catalog(document)
+
+
+@pytest.mark.parametrize(
+    ("required_manifests", "message"),
+    [
+        ({"encoder": "sha256:" + "a" * 64}, "manifest requirement names unknown role"),
+        ({"prefill": "repo:latest"}, "invalid SHA-256 manifest digest"),
+    ],
+)
+def test_recipe_rejects_invalid_manifest_requirements(required_manifests, message):
+    document = _published_catalog_document()
+    mode = next(
+        mode
+        for mode in document["modes"]
+        if mode["name"] == PDModeEnum.VLLM_ASCEND_MOONCAKE.value
+    )
+    mode["recipes"][0]["revisions"][0]["required_manifests"] = required_manifests
+    with pytest.raises(PDModeCatalogError, match=message):
+        parse_pd_mode_catalog(document)
+
+
+@pytest.mark.parametrize("change", ["auto_select", "required_manifests"])
+def test_recipe_lock_binds_opt_in_and_manifest_requirements(change):
+    catalog = parse_pd_mode_catalog(_published_catalog_document())
+    target = _ascend_vllm_router_recipe(
+        catalog.recipes[PDModeEnum.VLLM_ASCEND_MOONCAKE.value]
+    ).revisions[-1]
+    baseline = pd_catalog_lock(catalog)
+    if change == "auto_select":
+        target.auto_select = False
+    else:
+        target.required_manifests["router"] = "sha256:" + "f" * 64
+    with pytest.raises(PDModeCatalogError, match="@2"):
+        validate_pd_catalog_lock(catalog, baseline)
+
+
+@pytest.mark.parametrize("mode", ["vllm-nixl", "vllm-ascend-mooncake"])
+def test_recipe_lock_binds_vllm_stock_kv_router_versions(mode):
+    catalog = parse_pd_mode_catalog(_published_catalog_document())
+    baseline = pd_catalog_lock(catalog)
+    recipe = next(
+        item
+        for item in catalog.recipes[mode]
+        if item.topology == "pd" and item.router == "vLLM Router"
+    )
+    revision = recipe.revisions[1]
+    revision.vllm_stock_kv_router_versions = ">=0.1.18,<0.3.0"
+
+    assert pd_catalog_lock(catalog) != baseline
+    with pytest.raises(PDModeCatalogError, match=f"{mode}/pd/vLLM Router@2"):
+        validate_pd_catalog_lock(catalog, baseline)
 
 
 def test_catalog_names_are_exactly_the_enum():
@@ -376,6 +563,19 @@ def test_port_band_count_is_declared_by_the_connector():
     # NIXL binds one side channel per DP index, independent of HTTP LB.
     for role in ("prefill", "decode"):
         assert nixl.role(role).ports[0].count == "{{data_parallel_size}}"
+
+    nixl_epd = next(
+        recipe
+        for recipe in load_pd_mode_catalog().recipes[PDModeEnum.VLLM_NIXL.value]
+        if recipe.topology == "epd"
+    )
+    for role in ("prefill", "decode"):
+        side_channel = next(
+            port
+            for port in nixl_epd.revisions[0].mode_spec.role(role).ports
+            if port.name == "kv_side_channel"
+        )
+        assert side_channel.count == "{{data_parallel_size}}"
 
 
 def test_shorthand_port_declaration_expands():

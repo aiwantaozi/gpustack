@@ -39,6 +39,7 @@ def create_custom_workload(monkeypatch):
         trace_tls=False,
         deployment_env=None,
         return_container=False,
+        frozen_image_source=None,
     ):
         backend = CustomServer.__new__(CustomServer)
         backend._model_spec = SimpleNamespace(
@@ -56,6 +57,13 @@ def create_custom_workload(monkeypatch):
                 )
             ],
         )
+        if frozen_image_source:
+            backend._model_spec._frozen_pd_mode = get_pd_mode(mode)
+            backend._model_spec._frozen_pd_router = SimpleNamespace(
+                backend=router_backend,
+                backend_version="0.1.17",
+                image_source=frozen_image_source,
+            )
         backend._model = SimpleNamespace(**vars(backend._model_spec))
         backend._model.env = dict(env or {})
         backend._model.image_name = (
@@ -84,7 +92,7 @@ def create_custom_workload(monkeypatch):
         backend._get_configured_mounts = lambda: []
         backend._get_configured_ports = lambda: []
         backend._host_ipc_enabled = lambda: False
-        backend._transform_workload_plan = lambda plan: plan
+        backend._transform_workload_plan = lambda plan, **_: plan
         workloads = []
         monkeypatch.setattr(
             "gpustack.worker.backends.custom.create_workload", workloads.append
@@ -133,6 +141,20 @@ def test_managed_router_wraps_the_original_command(create_custom_workload, comma
     ]
 
 
+@pytest.mark.parametrize("source", ["engine", "role_catalog", "backend_version"])
+def test_bound_router_wraps_only_the_bundled_engine_image(
+    create_custom_workload, source
+):
+    execution = create_custom_workload(
+        frozen_image_source=source,
+        router_image="example/runner@sha256:" + "a" * 64,
+    )
+    if source == "engine":
+        assert execution.args[:2] == ["/bin/sh", "-c"]
+    else:
+        assert execution.command == ["vllm-router"]
+
+
 @pytest.mark.parametrize(
     "options, json_logs",
     [
@@ -143,6 +165,13 @@ def test_managed_router_wraps_the_original_command(create_custom_workload, comma
         ({"role": "prefill"}, False),
         ({"image": "gpustack/runner:cuda13.0-sglang0.5.21"}, True),
         ({"image": "mirror.example/team/sglang:custom"}, True),
+        (
+            {
+                "router_image": "gpustack/runner@sha256:" + "a" * 64,
+                "frozen_image_source": "engine",
+            },
+            True,
+        ),
         ({"router_image": "custom/runner:cuda13.0-sglang0.5.22"}, False),
         ({"model_image": "custom/runner:cuda13.0-sglang0.5.22"}, False),
         ({"router_command": "custom-router"}, False),
@@ -546,6 +575,23 @@ def test_image_override_runs_directly_without_a_shell(
         "limits": list(limits),
         "args": arguments,
     }
+
+
+@pytest.mark.parametrize(
+    ("role", "mode", "privileged"),
+    [
+        ("router", "vllm-nixl", False),
+        ("router", "sglang-mooncake", False),
+        ("router", "custom", False),
+        ("prefill", "custom", True),
+    ],
+)
+def test_router_workloads_run_without_privilege(
+    create_custom_workload, role, mode, privileged
+):
+    execution = create_custom_workload(role=role, mode=mode)
+
+    assert execution.privileged is privileged
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX resource limits")

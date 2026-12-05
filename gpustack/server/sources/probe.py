@@ -32,7 +32,10 @@ from gpustack.schemas.inference_backend_source import (
     InferenceBackendSource,
     normalize_backend_yaml,
 )
-from gpustack.schemas.runner_source import InferenceRunnerSource, normalize_runner_json
+from gpustack.schemas.runner_source import (
+    InferenceRunnerSource,
+    normalize_runner_json,
+)
 from gpustack.server.catalog import get_builtin_model_catalog_file
 from gpustack.server.db import async_session
 from gpustack.server.update_check import is_dev_version

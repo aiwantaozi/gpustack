@@ -1,0 +1,859 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from gpustack.schemas.inference_backend import get_built_in_backend
+from gpustack.schemas.models import PortBand
+from gpustack.server.motor_config import MOTOR_PROGRAM_VERSION, MOTOR_VERSION
+from gpustack.utils.motor_kv_conductor import (
+    MOTOR_ARM64_MANIFEST,
+    MOTOR_IMAGE,
+    MOTOR_MANIFEST_IMAGE,
+)
+
+
+def _router(**changes):
+    identity = {
+        "id": 72,
+        "model_id": 12,
+        "owner_principal_id": 2,
+        "group_id": "pdo",
+        "worker_id": 8,
+        "restart_count": 0,
+        "last_restart_time": None,
+        "spec_digest": "pinned",
+        "pd_revision_id": 91,
+        "port": 40001,
+        "named_ports": {
+            "management": PortBand(base=40002),
+            "prometheus": PortBand(base=40003),
+        },
+    }
+    return SimpleNamespace(**{**identity, **changes})
+
+
+def test_motor_config_uses_platform_ports_and_launch_fences_private_key():
+    from gpustack.server.motor_config import coordinator_config, management_key
+
+    router = _router()
+    config = coordinator_config(router)["motor_coordinator_config"]
+    assert config["api_config"]["coordinator_api_infer_port"] == 40001
+    assert config["api_config"]["coordinator_api_mgmt_port"] == 40002
+    assert config["api_config"]["coordinator_obs_port"] == 40003
+    assert config["scheduler_config"]["prefill_scheduler_type"] == "load_balance"
+    key = management_key("server-test-secret", router)
+    assert len(key) == 64 and key not in str(config)
+    assert key != management_key("server-test-secret", _router(pd_revision_id=92))
+    assert key != management_key("server-test-secret", _router(restart_count=1))
+    with pytest.raises(ValueError, match="distinct"):
+        coordinator_config(_router(port=40003))
+
+
+def test_motor_preserves_unchanged_member_ids_and_never_reuses_retired_ids():
+    from gpustack.server.motor_membership import allocate_ids
+
+    sources = {"p1": {"role": "prefill"}, "d1": {"role": "decode"}}
+    state, desired = allocate_ids(None, sources)
+    saved_ids = {entry["role"]: entry["id"] for entry in desired}
+    updated = {"p2": {"role": "prefill"}, "d1": {"role": "decode"}}
+    next_state, replacement = allocate_ids(state, updated)
+    assert next_state.next_id == state.next_id + 1
+    ids = {entry["role"]: entry["id"] for entry in replacement}
+    assert ids["decode"] == saved_ids["decode"]
+    assert ids["prefill"] > max(saved_ids.values())
+
+
+@pytest.mark.parametrize('port', [None, 0, 65536, 40100])
+def test_motor_membership_rejects_invalid_prefill_event_port(port):
+    from gpustack.server.motor_membership import desired_sources
+
+    router = _router()
+    prefill = _router(
+        id=73,
+        role='prefill',
+        state='running',
+        port=40100,
+        named_ports={'kv_events': PortBand.model_construct(base=port)},
+        distributed_servers=None,
+        gpu_indexes=[0],
+    )
+    model = SimpleNamespace(name='test-model', roles=[], backend_parameters=[])
+    with pytest.raises(ValueError, match='reserved Prefill event port'):
+        desired_sources(model, router, [prefill], {8: '10.1.0.4'}, affinity=True)
+
+
+@pytest.mark.asyncio
+async def test_motor_reconcile_updates_only_its_namespace(monkeypatch):
+    from unittest.mock import Mock
+
+    from gpustack.schemas.motor import MotorMembershipState
+    from gpustack.server import motor_membership
+
+    router = _router(
+        adapter_state={
+            "motor_v1": MotorMembershipState(
+                next_id=8,
+                identities={"prefill": 7},
+                conductor_endpoint="10.1.0.4:40100",
+            ).model_dump(mode="json"),
+            "another_adapter": {"generation": 1},
+        }
+    )
+    session = SimpleNamespace(add=Mock(), commit=AsyncMock(), rollback=AsyncMock())
+    sources = {"prefill": {"role": "prefill"}, "decode": {"role": "decode"}}
+    monkeypatch.setattr(
+        motor_membership, "_control_inputs", AsyncMock(return_value=(router, sources))
+    )
+
+    reservation = await motor_membership.reserve_membership(
+        session, router.model_id, router.id, "test-root"
+    )
+    assert router.adapter_state["motor_v1"]["identities"] == {"prefill": 7, "decode": 8}
+    assert router.adapter_state["another_adapter"] == {"generation": 1}
+
+    router.adapter_state = {
+        **router.adapter_state,
+        "another_adapter": {"generation": 2},
+    }
+    router.restart_count += 1
+    assert not await motor_membership.confirm_membership(session, reservation)
+    assert router.adapter_state["motor_v1"]["confirmed_fingerprint"] is None
+    session.rollback.assert_awaited_once()
+
+    next_reservation = await motor_membership.reserve_membership(
+        session, router.model_id, router.id, "test-root"
+    )
+    assert await motor_membership.confirm_membership(session, next_reservation)
+    assert router.adapter_state["another_adapter"] == {"generation": 2}
+    assert router.adapter_state["motor_v1"]["conductor_endpoint"] == "10.1.0.4:40100"
+    assert router.adapter_state["motor_v1"]["confirmed_fingerprint"] == (
+        next_reservation.desired_fingerprint
+    )
+
+
+@pytest.mark.asyncio
+async def test_motor_records_failed_outcome_and_continues_after_router_database_error(
+    monkeypatch, caplog
+):
+    from unittest.mock import MagicMock
+
+    from sqlalchemy.exc import OperationalError
+
+    from gpustack.schemas.models import ModelInstance
+    from gpustack.server import motor_membership, pd_membership
+    from gpustack.server.motor_config import launch_fence
+
+    eligible = dict(
+        role='router', state='running', deleted_at=None, draining_since=None
+    )
+    router, next_router = _router(**eligible), _router(id=74, **eligible)
+    model = SimpleNamespace(id=router.model_id)
+    session = SimpleNamespace(bind=object(), commit=AsyncMock())
+    failed_control, next_control, client = MagicMock(), MagicMock(), MagicMock()
+    controls = iter([failed_control, next_control])
+    monkeypatch.setattr(
+        motor_membership, 'AsyncSession', lambda **kwargs: next(controls)
+    )
+    monkeypatch.setattr(
+        motor_membership.aiohttp, 'ClientSession', lambda **kwargs: client
+    )
+    reserved = motor_membership.Reservation(
+        model.id,
+        next_router.id,
+        launch_fence(next_router),
+        'next-fingerprint',
+        [{'role': 'prefill'}, {'role': 'decode'}],
+    )
+    reserve = AsyncMock(
+        side_effect=[
+            OperationalError(None, None, RuntimeError('lock failed')),
+            reserved,
+        ]
+    )
+    monkeypatch.setattr(motor_membership, 'reserve_membership', reserve)
+    monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(return_value=next_router))
+    monkeypatch.setattr(
+        motor_membership, 'reconcile_membership', AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(motor_membership, 'control_ready', AsyncMock(return_value=True))
+    confirm = AsyncMock(return_value=True)
+    monkeypatch.setattr(motor_membership, 'confirm_membership', confirm)
+    dial = AsyncMock(return_value=('10.1.0.4', None, None))
+
+    pd_membership.record(model.id, pd_membership.MembershipOutcome(ok=True))
+    try:
+        await motor_membership.reconcile_motor_router(
+            session, model, [router, next_router], dial
+        )
+        assert reserve.await_count == 2
+        failed_control.__aexit__.assert_awaited_once()
+        confirm.assert_awaited_once_with(next_control.__aenter__.return_value, reserved)
+        assert not pd_membership.outcome_for(model.id).ok
+        assert 'OperationalError' in caplog.text
+        assert 'lock failed' not in caplog.text
+    finally:
+        pd_membership.forget(model.id)
+
+
+@pytest.mark.asyncio
+async def test_motor_ctl_requires_readback_before_ready():
+    from gpustack.server.motor_membership import control_ready, reconcile_membership
+
+    members = [
+        {
+            "id": 1,
+            "job_name": "gpustack-p",
+            "model_name": "m",
+            "role": "prefill",
+            "endpoints": {
+                "10.1.0.4": {"0": {"id": 0, "ip": "10.1.0.4", "business_port": "40100"}}
+            },
+        }
+    ]
+    empty = {"count": 0, "instances": []}
+    full = {"count": 1, "instances": members}
+    answers = iter([empty, {"status": "success"}, full, {"ready": True}])
+    requests = []
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self):
+            return next(answers)
+
+    def request(method, url, **kwargs):
+        requests.append((method, url, kwargs))
+        return Response()
+
+    client = SimpleNamespace(request=request)
+    assert await reconcile_membership(client, "http://motor:40002", "test-key", members)
+    assert await control_ready(client, "http://motor:40002")
+    assert requests[1][2]["json"]["event"] == "set"
+    assert requests[0][2]["headers"]["X-Motor-Management-Key"] == "test-key"
+
+
+@pytest.mark.parametrize(
+    ('selection', 'version', 'platform', 'failure'),
+    [
+        ('auto', None, 'linux/arm64', None),
+        ('pin', MOTOR_PROGRAM_VERSION, 'linux/arm64', None),
+        ('legacy', MOTOR_VERSION, 'linux/arm64', None),
+        ('inherit', None, 'linux/arm64', None),
+        ('pin', '3.2.0', 'linux/arm64', 'router_catalog_image_unavailable'),
+        ('auto', None, 'linux/amd64', 'router_catalog_image_unavailable'),
+        ('alias', MOTOR_VERSION, 'linux/arm64', 'motor_artifact_unverified'),
+    ],
+)
+def test_motor_recipe_resolves_the_verified_cpu_image_and_management_ports(
+    selection, version, platform, failure
+):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.schemas.models import ModelCreate
+    from gpustack.server.pd_mode_resolver import resolve_pd_deployment
+    from tests.pd_role_catalog import role_catalog
+
+    builtin_name = 'MindIE-Motor'
+    backend_name = 'alias-custom' if selection == 'alias' else builtin_name
+    motor = next(
+        row for row in get_built_in_backend() if row.backend_name == builtin_name
+    )
+    model = ModelCreate.model_validate(
+        {
+            "name": "example",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "vLLM",
+            "env": {"ASCEND_RT_VISIBLE_DEVICES": "1"},
+            "disaggregation": {
+                "mode": "vllm-ascend-mooncake",
+                "features": ["kv_event_routing"] if selection == "inherit" else [],
+            },
+            "roles": [
+                {"name": "prefill"},
+                {"name": "decode"},
+                {
+                    "name": "router",
+                    "backend": None if selection == "inherit" else backend_name,
+                    "backend_version": version,
+                },
+            ],
+        }
+    )
+    backends = {builtin_name: motor}
+    if selection in ('legacy', 'alias'):
+        backend = (
+            motor
+            if selection == 'legacy'
+            else InferenceBackend(backend_name=backend_name)
+        )
+        backend.version_configs = VersionConfigDict(
+            root={
+                MOTOR_VERSION: {
+                    'image_name': (
+                        MOTOR_MANIFEST_IMAGE
+                        if selection == 'legacy'
+                        else 'example/unverified'
+                    ),
+                    'pd_router': {
+                        'compatible_with': builtin_name,
+                        'upstream_version': MOTOR_PROGRAM_VERSION,
+                    },
+                    'capabilities': ['conductor_query'],
+                }
+            }
+        )
+        backends[backend_name] = backend
+    runner = SimpleNamespace(
+        backend="cann",
+        backend_variant="910b",
+        service_version="0.30.0",
+        docker_image="example/ascend-engine",
+        platform=platform,
+        image_manifest_digest="sha256:" + "0" * 64,
+        dependencies={"mooncake-transfer-engine": "1"},
+        bundles=[],
+    )
+    resolution = resolve_pd_deployment(
+        model,
+        {"ascend"},
+        backends,
+        {"vLLM": [runner]},
+        role_catalog=role_catalog(),
+        router_platforms={platform},
+        conductor_platforms={platform},
+    )
+    if failure:
+        assert resolution.status == "mismatch", resolution.reasons
+        if failure == "motor_artifact_unverified":
+            assert resolution.plan is not None
+            assert resolution.plan.recipe_revision == 1
+        else:
+            assert resolution.plan is None
+        candidates = [c for c in resolution.candidates if c.router == builtin_name]
+        assert {c.recipe_revision for c in candidates} == {1, 2}
+        assert all(
+            any(reason.code == failure for reason in candidate.reasons)
+            for candidate in candidates
+        ), candidates
+        return
+    assert resolution.status == "satisfied", resolution.reasons
+    router = resolution.plan.roles["router"]
+    assert router.image_name == (
+        MOTOR_MANIFEST_IMAGE if selection == 'legacy' else MOTOR_IMAGE
+    )
+    assert router.artifact.manifest_digest == MOTOR_ARM64_MANIFEST
+    assert router.pull_reference == MOTOR_MANIFEST_IMAGE
+    assert router.entrypoint == ["python3", "-m", "motor.coordinator.main"]
+    assert router.bundle.version == MOTOR_PROGRAM_VERSION
+    assert router.backend_version == (version or MOTOR_PROGRAM_VERSION)
+    assert "conductor_query" in router.capabilities
+    assert "ASCEND_RT_VISIBLE_DEVICES" not in router.env
+    assert {port.name for port in router.ports} == {"management", "prometheus"}
+    assert resolution.plan.mode_spec.router.adapter == "motor_v1"
+    assert resolution.plan.mode_spec.router.health_path == "/v1/models"
+
+
+@pytest.mark.asyncio
+async def test_private_motor_launch_requires_worker_and_exact_fence(
+    monkeypatch, config
+):
+    from fastapi import Response
+
+    from gpustack.api.exceptions import ConflictException, ForbiddenException
+    from gpustack.routes import model_instances
+    from gpustack.schemas.models import Model, ModelInstance
+    from gpustack.schemas.principals import PrincipalType
+    from gpustack.server.motor_config import launch_fence, management_key
+
+    instance = _router(
+        state="starting",
+        role="router",
+        deleted_at=None,
+        draining_since=None,
+        cluster_id=5,
+    )
+    user = SimpleNamespace(
+        kind=PrincipalType.SYSTEM, worker=SimpleNamespace(id=8, cluster_id=5)
+    )
+    ctx = SimpleNamespace(user=user)
+    live_model = SimpleNamespace(owner_principal_id=2)
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=live_model))
+    monkeypatch.setattr(
+        model_instances, "bound_member_may_launch", lambda model, item: True
+    )
+    locked = SimpleNamespace(
+        plan=SimpleNamespace(
+            mode_spec=SimpleNamespace(router=SimpleNamespace(adapter="motor_v1")),
+            roles={"router": SimpleNamespace(backend_parameters=[])},
+            features=[],
+        )
+    )
+    monkeypatch.setattr(
+        model_instances, "get_pd_execution_config", AsyncMock(return_value=locked)
+    )
+    query = {
+        "session": None,
+        "ctx": ctx,
+        "id": instance.id,
+        "response": Response(),
+        "group_id": instance.group_id,
+        "pd_revision_id": instance.pd_revision_id,
+        "restart_count": 0,
+        "spec_digest": instance.spec_digest,
+    }
+    with pytest.raises(ConflictException):
+        await model_instances.get_motor_router_launch_config(
+            **{**query, "restart_count": 1}
+        )
+    user.worker.id = 9
+    with pytest.raises(ForbiddenException):
+        await model_instances.get_motor_router_launch_config(**query)
+    user.worker.id = 8
+
+    material = await model_instances.get_motor_router_launch_config(**query)
+    assert query["response"].headers["cache-control"] == "no-store"
+    assert material["launch_identity"] == launch_fence(instance)
+    assert material["management_key"] == management_key(config.jwt_secret_key, instance)
+    assert material["management_key"] not in str(material["coordinator_config"])
+
+
+def test_motor_counts_claimed_devices_when_gpu_indexes_are_not_reported():
+    from gpustack.server.motor_membership import desired_sources
+
+    router = _router()
+    prefill = _router(
+        id=73,
+        role='prefill',
+        state='running',
+        port=40100,
+        named_ports={},
+        distributed_servers=None,
+        gpu_indexes=[],
+        computed_resource_claim=SimpleNamespace(vram={0: 1, 1: 1}),
+    )
+    model = SimpleNamespace(name='test-model', roles=[], backend_parameters=[])
+    (source,) = desired_sources(
+        model, router, [prefill], {8: '10.1.0.4'}, affinity=False
+    ).values()
+    assert source['parallel_config'] == {'tp_size': 2, 'dp_size': 1}
+
+
+@pytest.mark.asyncio
+async def test_motor_router_without_an_address_waits_without_committing_the_caller(
+    monkeypatch, caplog
+):
+    from unittest.mock import MagicMock
+
+    from gpustack.schemas.models import ModelInstance
+    from gpustack.server import motor_membership, pd_membership
+    from gpustack.server.motor_config import launch_fence
+
+    router = _router(
+        role='router', state='running', deleted_at=None, draining_since=None
+    )
+    model = SimpleNamespace(id=router.model_id)
+    session = SimpleNamespace(bind=object(), commit=AsyncMock())
+    monkeypatch.setattr(motor_membership, 'AsyncSession', lambda **kwargs: MagicMock())
+    reserved = motor_membership.Reservation(
+        model.id, router.id, launch_fence(router), 'fingerprint', []
+    )
+    monkeypatch.setattr(
+        motor_membership, 'reserve_membership', AsyncMock(return_value=reserved)
+    )
+    monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(return_value=router))
+    reconcile = AsyncMock(return_value=True)
+    monkeypatch.setattr(motor_membership, 'reconcile_membership', reconcile)
+    try:
+        await motor_membership.reconcile_motor_router(
+            session, model, [router], AsyncMock(return_value=(None, None, None))
+        )
+        session.commit.assert_not_awaited()
+        reconcile.assert_not_awaited()
+        assert not pd_membership.outcome_for(model.id).ok
+        assert 'TypeError' not in caplog.text
+    finally:
+        pd_membership.forget(model.id)
+
+
+@pytest.mark.parametrize(
+    ('backend_version', 'manifest_digest', 'expected_status'),
+    [
+        (None, None, 'needs_confirmation'),
+        ('0.32.0', None, 'needs_confirmation'),
+        (None, 'sha256:' + '0' * 64, 'satisfied'),
+        ('0.32.0', 'sha256:' + '0' * 64, 'satisfied'),
+    ],
+)
+def test_motor_kv_events_arm64_runner_without_manifest_digest_is_not_mismatch(
+    backend_version, manifest_digest, expected_status
+):
+    from gpustack.schemas.models import ModelCreate
+    from gpustack.server.pd_mode_resolver import (
+        resolution_can_commit,
+        resolve_pd_deployment,
+    )
+    from tests.pd_role_catalog import role_catalog
+
+    model = ModelCreate.model_validate(
+        {
+            'name': 'example',
+            'source': 'local_path',
+            'local_path': '/model',
+            'backend': 'vLLM',
+            'backend_version': backend_version,
+            'disaggregation': {
+                'mode': 'vllm-ascend-mooncake',
+                'features': ['kv_event_routing'],
+            },
+            'roles': [
+                {'name': 'prefill'},
+                {'name': 'decode'},
+                {'name': 'router', 'backend': 'MindIE-Motor'},
+            ],
+        }
+    )
+    runner = SimpleNamespace(
+        backend='cann',
+        backend_variant='910b',
+        service_version='0.32.0',
+        docker_image='gpustack/runner:cann8.3-910b-vllm0.32.0',
+        platform='linux/arm64',
+        image_manifest_digest=manifest_digest,
+        dependencies={
+            'mooncake-transfer-engine': '1',
+            'vllm-ascend': '0.32.0',
+        },
+        bundles=[],
+    )
+    resolution = resolve_pd_deployment(
+        model,
+        {'ascend'},
+        {},
+        {'vLLM': [runner]},
+        role_catalog=role_catalog(),
+        router_platforms={'linux/arm64'},
+        conductor_platforms={'linux/arm64'},
+    )
+    assert resolution.status == expected_status, resolution.reasons
+    assert resolution.plan is not None
+    assert resolution_can_commit(resolution)
+    assert resolution.plan.recipe_revision == 2
+    assert not any(
+        reason.code == 'motor_events_engine_unverified'
+        for reason in resolution.reasons
+    )
+    if manifest_digest is None:
+        assert {reason.code for reason in resolution.reasons} == {
+            'image_identity_unconfirmed'
+        }
+        assert {reason.role for reason in resolution.reasons} == {
+            'prefill',
+            'decode',
+        }
+    else:
+        assert resolution.reasons == []
+
+
+def test_motor_kv_events_reports_accurate_engine_unverified_reasons():
+    from gpustack.schemas.models import ModelCreate
+    from gpustack.schemas.pd_mode_resolution import PDImageArtifact, PDResolvedRole
+    from gpustack.server.pd_mode_catalog import load_pd_mode_catalog
+    from gpustack.server.pd_mode_resolver import (
+        resolution_can_commit,
+        resolve_pd_deployment,
+    )
+    from gpustack.server.pd_recipe_features import resolve_motor_conductor
+    from gpustack.validation.pd.effective import PDRoleConflict
+    from tests.pd_role_catalog import role_catalog
+
+    # 1. Wrong platform on official runner (linux/amd64)
+    amd64_model = ModelCreate.model_validate(
+        {
+            'name': 'example',
+            'source': 'local_path',
+            'local_path': '/model',
+            'backend': 'vLLM',
+            'backend_version': '0.32.0',
+            'disaggregation': {
+                'mode': 'vllm-ascend-mooncake',
+                'recipe_revision': 2,
+                'features': ['kv_event_routing'],
+            },
+            'roles': [
+                {'name': 'prefill'},
+                {'name': 'decode'},
+                {'name': 'router', 'backend': 'MindIE-Motor'},
+            ],
+        }
+    )
+    amd64_runner = SimpleNamespace(
+        backend='cann',
+        backend_variant='910b',
+        service_version='0.32.0',
+        docker_image='example/ascend-engine',
+        platform='linux/amd64',
+        image_manifest_digest='sha256:' + '0' * 64,
+        dependencies={'mooncake-transfer-engine': '1', 'vllm-ascend': '0.32.0'},
+        bundles=[],
+    )
+    amd64_res = resolve_pd_deployment(
+        amd64_model,
+        {'ascend'},
+        {},
+        {'vLLM': [amd64_runner]},
+        role_catalog=role_catalog(),
+        router_platforms={'linux/arm64'},
+        conductor_platforms={'linux/arm64'},
+    )
+    assert amd64_res.status == 'mismatch'
+    assert amd64_res.plan is not None
+    assert resolution_can_commit(amd64_res)
+    platform_reasons = [
+        r for r in amd64_res.reasons if r.code == 'motor_events_engine_unverified'
+    ]
+    assert {r.role for r in platform_reasons} == {'prefill', 'decode'}
+    assert all(
+        r.message == (
+            'Motor KV Events requires an ARM64 vLLM-Ascend Runner '
+            '(current platform: linux/amd64).'
+        )
+        for r in platform_reasons
+    )
+
+    # 2. Custom image (image_source != 'runner') stays non-blocking with accurate
+    # message.
+    # 2a. Custom image with no runner match (artifact.platform is None) and explicit
+    # router image.
+    custom_model = ModelCreate.model_validate(
+        {
+            'name': 'example',
+            'source': 'local_path',
+            'local_path': '/model',
+            'backend': 'vLLM',
+            'disaggregation': {
+                'mode': 'vllm-ascend-mooncake',
+                'recipe_revision': 2,
+                'features': ['kv_event_routing'],
+            },
+            'roles': [
+                {'name': 'prefill', 'image_name': 'example/custom-vllm-ascend:0.32.0'},
+                {'name': 'decode', 'image_name': 'example/custom-vllm-ascend:0.32.0'},
+                {
+                    'name': 'router',
+                    'backend': 'MindIE-Motor',
+                    'image_name': MOTOR_IMAGE,
+                },
+            ],
+        }
+    )
+    custom_res = resolve_pd_deployment(
+        custom_model,
+        {'ascend'},
+        {},
+        {},
+        role_catalog=role_catalog(),
+        router_platforms={'linux/arm64'},
+        conductor_platforms={'linux/arm64'},
+    )
+    assert custom_res.status == 'mismatch'
+    assert custom_res.plan is not None
+    assert resolution_can_commit(custom_res)
+    custom_reasons = [
+        r for r in custom_res.reasons if r.code == 'motor_events_engine_unverified'
+    ]
+    assert {r.role for r in custom_reasons} == {'prefill', 'decode'}
+    assert all(
+        r.message == (
+            'Motor KV Events is only verified with official vLLM-Ascend '
+            'Runner images. Please review the configuration.'
+        )
+        for r in custom_reasons
+    )
+
+    # 2b. Role-pinned image_name matching an ARM64 runner (image_source == 'role')
+    pinned_image_model = ModelCreate.model_validate(
+        {
+            'name': 'example',
+            'source': 'local_path',
+            'local_path': '/model',
+            'backend': 'vLLM',
+            'disaggregation': {
+                'mode': 'vllm-ascend-mooncake',
+                'recipe_revision': 2,
+                'features': ['kv_event_routing'],
+            },
+            'roles': [
+                {'name': 'prefill', 'image_name': 'example/ascend-engine'},
+                {'name': 'decode', 'image_name': 'example/ascend-engine'},
+                {'name': 'router', 'backend': 'MindIE-Motor'},
+            ],
+        }
+    )
+    arm64_runner = SimpleNamespace(
+        backend='cann',
+        backend_variant='910b',
+        service_version='0.32.0',
+        docker_image='example/ascend-engine',
+        platform='linux/arm64',
+        image_manifest_digest='sha256:' + '0' * 64,
+        dependencies={'mooncake-transfer-engine': '1', 'vllm-ascend': '0.32.0'},
+        bundles=[],
+    )
+    pinned_res = resolve_pd_deployment(
+        pinned_image_model,
+        {'ascend'},
+        {},
+        {'vLLM': [arm64_runner]},
+        role_catalog=role_catalog(),
+        router_platforms={'linux/arm64'},
+        conductor_platforms={'linux/arm64'},
+    )
+    assert pinned_res.status == 'mismatch'
+    assert pinned_res.plan is not None
+    assert resolution_can_commit(pinned_res)
+    pinned_reasons = [
+        r for r in pinned_res.reasons if r.code == 'motor_events_engine_unverified'
+    ]
+    assert {r.role for r in pinned_reasons} == {'prefill', 'decode'}
+    assert all(
+        r.message == (
+            'Motor KV Events is only verified with official vLLM-Ascend '
+            'Runner images. Please review the configuration.'
+        )
+        for r in pinned_reasons
+    )
+
+    # 3. Direct resolve_motor_conductor checks for version below >=0.30.0,
+    # unparseable version, and missing artifact.
+    catalog = load_pd_mode_catalog()
+    [motor_recipe] = [
+        recipe
+        for recipe in catalog.recipes['vllm-ascend-mooncake']
+        if recipe.router == 'MindIE-Motor'
+    ]
+    revision_v2 = next(r for r in motor_recipe.revisions if r.revision == 2)
+    motor_role_catalog = (
+        role_catalog()
+        .with_motor_coverage(motor_recipe.motor_images)
+        .with_motor_coverage(revision_v2.motor_images)
+    )
+    compatible_engines = [
+        ('vllm-ascend', '0.32.0', 'a2'),
+        ('vllm-ascend', '0.32.0', 'a2'),
+    ]
+    router_role = PDResolvedRole(
+        backend='MindIE-Motor',
+        backend_version=MOTOR_PROGRAM_VERSION,
+        image_name=MOTOR_IMAGE,
+        image_source='role_catalog',
+        command_source='recipe',
+        artifact=PDImageArtifact(
+            image_name=MOTOR_IMAGE,
+            platform='linux/arm64',
+            manifest_digest=MOTOR_ARM64_MANIFEST,
+        ),
+    )
+
+    def _runner_role(version: str | None, *, has_artifact: bool = True):
+        return PDResolvedRole(
+            backend='vLLM',
+            backend_version=version,
+            image_name='example/ascend-engine' if has_artifact else None,
+            image_source='runner' if has_artifact else None,
+            command_source='recipe',
+            artifact=(
+                PDImageArtifact(
+                    image_name='example/ascend-engine',
+                    platform='linux/arm64',
+                    manifest_digest=None,
+                )
+                if has_artifact
+                else None
+            ),
+        )
+
+    # 3a. Version below >=0.30.0
+    below_issues = []
+    resolve_motor_conductor(
+        revision_v2,
+        ['kv_event_routing'],
+        {
+            'prefill': _runner_role('0.29.0'),
+            'decode': _runner_role('0.29.0'),
+            'router': router_role,
+        },
+        amd64_model,
+        None,
+        role_catalog=motor_role_catalog,
+        platforms={'linux/arm64'},
+        engines=compatible_engines,
+        issues=below_issues,
+    )
+    assert [r.code for r in below_issues] == [
+        'motor_events_engine_unverified',
+        'motor_events_engine_unverified',
+    ]
+    assert all(
+        r.message
+        == 'Motor KV Events requires vLLM-Ascend >=0.30.0 (current version: 0.29.0).'
+        for r in below_issues
+    )
+
+    # 3b. Unparseable/unknown version
+    unknown_issues = []
+    resolve_motor_conductor(
+        revision_v2,
+        ['kv_event_routing'],
+        {
+            'prefill': _runner_role('custom-nightly'),
+            'decode': _runner_role(None),
+            'router': router_role,
+        },
+        amd64_model,
+        None,
+        role_catalog=motor_role_catalog,
+        platforms={'linux/arm64'},
+        engines=compatible_engines,
+        issues=unknown_issues,
+    )
+    assert [r.code for r in unknown_issues] == [
+        'motor_events_engine_unverified',
+        'motor_events_engine_unverified',
+    ]
+    assert all(
+        r.message
+        == 'Unable to confirm vLLM-Ascend version satisfies >=0.30.0 for Motor KV Events.'
+        for r in unknown_issues
+    )
+
+    # 3c. Missing artifact raises PDRoleConflict
+    with pytest.raises(PDRoleConflict) as exc_info:
+        resolve_motor_conductor(
+            revision_v2,
+            ['kv_event_routing'],
+            {
+                'prefill': _runner_role('0.32.0', has_artifact=False),
+                'decode': _runner_role('0.32.0'),
+                'router': router_role,
+            },
+            amd64_model,
+            None,
+            role_catalog=motor_role_catalog,
+            platforms={'linux/arm64'},
+            engines=compatible_engines,
+            issues=[],
+        )
+    assert exc_info.value.reason.code == 'motor_events_engine_unverified'
+    assert (
+        exc_info.value.reason.message
+        == 'Motor KV Events requires an ARM64 vLLM-Ascend >=0.30.0 Runner.'
+    )
+    assert exc_info.value.reason.role == 'prefill'

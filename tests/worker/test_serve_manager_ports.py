@@ -1652,6 +1652,28 @@ def test_managed_sglang_exhaustion_does_not_publish_partial_allocation():
     assert mi.port is None and not mi.ports and not mi.named_ports
 
 
+@pytest.mark.parametrize('managed', [True, False])
+def test_pooled_accelerator_claim_allocates_ports_before_device_read_back(managed):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    parameters = ['--data-parallel-external-lb', '--dp=2'] if managed else []
+    model = _pd_model(
+        mode=PDModeEnum.VLLM_ASCEND_MOONCAKE,
+        backend=BackendEnum.VLLM,
+        backend_parameters=parameters,
+    )
+    mi = _instance()
+    mi.computed_resource_claim = ComputedResourceClaim(vram={0: 1024, 1: 1024})
+    if managed:
+        mi.distributed_servers = DistributedServers(workloads=[])
+
+    _manager()._select_ports(mi, model, BackendEnum.VLLM, set(), PORT_RANGE)
+
+    assert mi.named_ports['kv_port'].count == 2
+    if managed:
+        assert mi.named_ports['_vllm_external_api'].count == 2
+
+
 @pytest.mark.parametrize('registered', [True, False])
 def test_sglang_starting_and_unknown_components_keep_all_reserved_ports(registered):
     from gpustack.schemas.models import ModelInstanceWorkload

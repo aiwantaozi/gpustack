@@ -269,6 +269,44 @@ async def test_pd_admission_preserves_platform_checks_when_evaluation_is_skipped
 
 
 @pytest.mark.asyncio
+async def test_custom_pd_admission_accepts_the_selected_backend_entrypoint(monkeypatch):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.server.pd_mode_resolver import resolve_pd_deployment
+    from gpustack.utils import pd_router_launch
+    from gpustack.validation.pd import validate_pd_config
+
+    backend = InferenceBackend(
+        backend_name="custom-router",
+        version_configs=VersionConfigDict(
+            root={"1": {"image_name": "example/router:1", "entrypoint": "/bin/router"}}
+        ),
+    )
+    monkeypatch.setattr(
+        pd_router_launch, "router_backend_definition", AsyncMock(return_value=backend)
+    )
+    model = ModelCreate(
+        name="pd",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        backend="vLLM",
+        image_name="example/engine:1",
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"},
+        roles=[
+            RoleSpec(name="prefill"),
+            RoleSpec(name="decode"),
+            RoleSpec(name="router", backend=backend.backend_name, backend_version="1"),
+        ],
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.CUSTOM),
+    )
+    result = resolve_pd_deployment(
+        model, {"nvidia"}, {backend.backend_name: backend}, {}
+    )
+    assert result.plan is not None, result.reasons
+    assert result.plan.roles["router"].entrypoint == ["/bin/router"]
+    await validate_pd_config(None, model, plan_verified=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reset_backend", [False, True])
 async def test_runtime_backend_reset_uses_default_instead_of_stored_backend(
     monkeypatch, reset_backend
@@ -523,3 +561,62 @@ async def test_custom_images_validate_the_recipe_without_assuming_an_engine(
             await runtime.validate_pd_mode_runtime(None, model, cluster_id=1)
         assert 'Requires nvidia' in exc.value.message
     resolve.assert_called_once_with(None, vendors, vendor=vendor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "disaggregation,role_settings",
+    [
+        ({"topology": "epd"}, {}),
+        ({"recipe_revision": 1}, {}),
+        ({"features": ["kv_event_routing"]}, {}),
+        ({}, {"default_suppressions": {"backend_parameters": ["--flag"]}}),
+        ({}, {"default_suppressions": {"env": ["OPTIONAL_ENV"]}}),
+        (
+            {},
+            {
+                "name": "router",
+                "backend": "vLLM Router",
+                "image_name": "vllm/vllm-router:v0.1.17",
+            },
+        ),
+    ],
+)
+async def test_versioned_only_options_require_bound_execution(
+    disaggregation, role_settings
+):
+    from gpustack.validation.pd import validate_pd_config
+
+    model = ModelCreate(
+        name="pd",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/example",
+        backend=BackendEnum.VLLM,
+        roles=[
+            RoleSpec(**{"name": "prefill", **role_settings}),
+            RoleSpec(name="decode"),
+        ],
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL, **disaggregation),
+    )
+    with pytest.raises(BadRequestException) as error:
+        await validate_pd_config(None, model)
+    assert "requires a versioned execution plan" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_read_only_validation_does_not_require_a_plan_commit():
+    from gpustack.validation.pd import validate_pd_config
+
+    model = ModelCreate(
+        name="pd",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/example",
+        backend=BackendEnum.VLLM,
+        roles=[RoleSpec(name=name) for name in ("prefill", "decode", "router")],
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "true"},
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL, recipe_revision=1),
+    )
+    await validate_pd_config(None, model, for_evaluation=True)
+    with pytest.raises(BadRequestException) as error:
+        await validate_pd_config(None, model)
+    assert "requires a versioned execution plan" in error.value.message

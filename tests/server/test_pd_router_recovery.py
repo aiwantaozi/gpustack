@@ -248,7 +248,7 @@ def recovery(monkeypatch, config):
 
     @asynccontextmanager
     async def session():
-        yield MagicMock()
+        yield MagicMock(commit=AsyncMock())
 
     clock = SimpleNamespace(monotonic=lambda: state.now)
     monkeypatch.setattr(pd_membership, "time", clock)
@@ -265,7 +265,7 @@ def recovery(monkeypatch, config):
         controllers, "_router_dial", AsyncMock(return_value=("10.0.0.1", None, None))
     )
     monkeypatch.setattr(
-        Model, "one_by_id", AsyncMock(side_effect=lambda *args: state.model)
+        Model, "one_by_id", AsyncMock(side_effect=lambda *args, **kwargs: state.model)
     )
     state.sync_replicas = AsyncMock(side_effect=lambda *args: state.drain_due)
     monkeypatch.setattr(controllers, "sync_replicas", state.sync_replicas)
@@ -446,6 +446,96 @@ def test_successful_membership_resets_failure_backoff(recovery):
     assert pd_membership.reconcile_after(recovery.model) == 5.0
 
 
+def test_servable_registry_with_stale_entries_retries_before_periodic_check(recovery):
+    model_id = recovery.model.id
+    pd_membership.note_settled(model_id, "membership")
+    pd_membership.record(
+        model_id,
+        pd_membership.MembershipOutcome(
+            ok=True, reason="stale member still registered"
+        ),
+    )
+    assert not pd_membership.settled(model_id, "membership")
+    assert controllers.upstream_registration_ready(recovery.model)
+    assert pd_membership.reconcile_after(recovery.model) == 5.0
+
+
+@pytest.mark.asyncio
+async def test_bound_static_recipe_does_not_schedule_dynamic_membership_timer(
+    monkeypatch, recovery
+):
+    from gpustack.schemas.models import PDRevisionState
+    from gpustack.server.pd_mode_catalog import load_pd_mode_catalog
+
+    model = recovery.model
+    model.pd_revision_state = PDRevisionState(running_revision_id=7)
+    for member in recovery.instances:
+        member.group_id = "active"
+        member.pd_revision_id = 7
+    recipe = next(
+        recipe
+        for recipe in load_pd_mode_catalog().recipes["vllm-nixl"]
+        if recipe.topology == "epd"
+    )
+    effective = model.model_copy(deep=True)
+    effective.disaggregation.topology = "epd"
+    effective._frozen_pd_mode = recipe.revisions[0].mode_spec
+    load = AsyncMock(return_value=effective)
+    monkeypatch.setattr(controllers, "load_pd_execution_model", load)
+    monkeypatch.setattr(
+        controllers, "router_backend_definition", AsyncMock(return_value=None)
+    )
+
+    assert pd_membership.reconcile_after(model) == 5.0
+    assert await controllers._router_membership_due(None, model) is None
+    load.assert_awaited_once_with(None, model, 7)
+
+
+@pytest.mark.asyncio
+async def test_static_sglang_epd_retries_transient_encoder_registration(
+    monkeypatch, recovery
+):
+    from gpustack.server import sglang_epd
+    from gpustack.server.pd_mode_catalog import load_pd_mode_catalog
+
+    model = recovery.model
+    model.disaggregation = DisaggregationSpec(mode="sglang-nixl", topology="epd")
+    recipe = next(
+        recipe
+        for recipe in load_pd_mode_catalog().recipes["sglang-nixl"]
+        if recipe.topology == "epd"
+    )
+    model._frozen_pd_mode = recipe.revisions[0].mode_spec
+    model.roles[-1].run_command = "router --prefills {{prefill_urls | join(',')}}"
+    reconcile = AsyncMock(return_value="Encoder registry temporarily unavailable")
+    monkeypatch.setattr(sglang_epd, "reconcile_sglang_encoders", reconcile)
+    static_reasons = []
+
+    async def static_membership(session, model, instances, backend, encoder_reason):
+        # The startup peers still match; only the Encoder wait holds the group.
+        static_reasons.append(encoder_reason)
+        pd_membership.record(
+            model.id,
+            controllers._with_encoder_wait(
+                pd_membership.MembershipOutcome(ok=True), encoder_reason
+            ),
+        )
+
+    monkeypatch.setattr(
+        controllers, "_record_static_router_membership", static_membership
+    )
+    await controllers._reconcile_router_membership(None, model, recovery.instances)
+    assert static_reasons == ["Encoder registry temporarily unavailable"]
+    assert pd_membership.outcome_for(model.id).ok is False
+    assert pd_membership.reconcile_after(model) == 5.0
+
+    reconcile.return_value = None
+    for member in recovery.instances:
+        member.state = ModelInstanceStateEnum.STARTING
+    await controllers._reconcile_router_membership(None, model, recovery.instances)
+    assert pd_membership.reconcile_after(model) is None
+
+
 @pytest.mark.asyncio
 async def test_persistent_membership_failure_does_not_self_trigger_a_loop(
     recovery, monkeypatch
@@ -503,3 +593,53 @@ async def test_persistent_membership_failure_does_not_self_trigger_a_loop(
 
     assert pd_membership.consecutive_failures(state.model.id) == 7
     assert update.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_router_restart_resets_only_the_recreated_routers_streak(monkeypatch):
+    model_id = 4302
+    model = SimpleNamespace(id=model_id, name="pd", pd_revision_state=None)
+
+    def router(router_id):
+        return SimpleNamespace(
+            id=router_id,
+            name=f"router-{router_id}",
+            role="router",
+            state=ModelInstanceStateEnum.RUNNING,
+            draining_since=None,
+            group_id=None,
+            pd_revision_id=None,
+        )
+
+    first, second = router(1), router(2)
+    deleted = []
+
+    async def delete(instance):
+        deleted.append(instance.id)
+
+    monkeypatch.setattr(
+        controllers,
+        "ModelInstanceService",
+        lambda session: SimpleNamespace(delete=delete),
+    )
+    limit = pd_membership.RESTART_AFTER_UNREADABLE_PASSES
+    pd_membership.forget(model_id)
+    try:
+        pd_membership.record(
+            model_id,
+            pd_membership.MembershipOutcome(
+                ok=False, unreadable=True, unreadable_router_ids=[1]
+            ),
+        )
+        for _ in range(limit - 1):
+            pd_membership.record(
+                model_id,
+                pd_membership.MembershipOutcome(
+                    ok=False, unreadable=True, unreadable_router_ids=[1, 2]
+                ),
+            )
+        await controllers._restart_unreachable_routers(None, model, [first, second])
+        assert deleted == [1]
+        assert pd_membership._unreadable[model_id] == {2: limit - 1}
+    finally:
+        pd_membership.forget(model_id)

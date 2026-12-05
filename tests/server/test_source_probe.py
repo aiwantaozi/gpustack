@@ -12,10 +12,16 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.catalog_source import CatalogSource, normalize_catalog_yaml
 from gpustack.schemas.inference_backend_source import InferenceBackendSource
-from gpustack.schemas.runner_source import InferenceRunnerSource
+from gpustack.schemas.role_images import active_role_images
+from gpustack.schemas.runner_source import (
+    InferenceRunnerSource,
+    RunnerOverrideEntry,
+    reconcile_runner_overrides,
+    role_images_from_runner_json,
+)
 from gpustack.server.sources import probe
 from gpustack.server.sources import routes as sources_routes
-from gpustack.schemas.source import SourceTypeEnum
+from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.sources.core import OFFICIAL_SOURCE_NAME, sha256_of
 from gpustack.server.sources.probe import OFFICIAL_DEFAULT_HOURS, refresh_sources
 
@@ -83,6 +89,26 @@ def _runners(*versions) -> str:
             for version in versions
         ]
     )
+
+
+def _role_runner(version: str) -> dict:
+    return {
+        "backend": "cpu",
+        "service": "vllm-router",
+        "service_version": version,
+        "platform": "linux/amd64",
+        "docker_image": f"vllm/vllm-router:v{version}",
+        "image_manifest_digest": "sha256:" + "a" * 64,
+        "role_image": {
+            "programs": [
+                {
+                    "name": "vLLM Router",
+                    "version": version,
+                    "entrypoint": ["vllm-router"],
+                }
+            ],
+        },
+    }
 
 
 class FakeMirror:
@@ -233,6 +259,7 @@ async def session():
                 CatalogSource.__table__,
                 InferenceBackendSource.__table__,
                 InferenceRunnerSource.__table__,
+                RunnerOverrideEntry.__table__,
             ],
         )
     async with AsyncSession(engine, expire_on_commit=False) as open_session:
@@ -246,6 +273,74 @@ async def _official(session, source_cls):
 
 def _kind(name):
     return next(kind for kind in probe.OFFICIAL_KINDS if kind.name == name)
+
+
+@pytest.mark.asyncio
+async def test_runner_document_refreshes_engine_and_role_catalog_together(
+    session, mirror
+):
+    await refresh_sources(session, now=_T0)
+    mirror.file_requests.clear()
+    rows = json.loads(mirror.files[_RUNNER_FILE])
+    mirror.files[_RUNNER_FILE] = json.dumps([*rows, _role_runner("0.1.17")])
+
+    result = await refresh_sources(session, now=_T0 + 13 * _HOUR)
+    assert result.changed["built-in-backend"] is True
+    assert mirror.file_requests == [_RUNNER_FILE]
+    stored = await _official(session, InferenceRunnerSource)
+    assert json.loads(stored.content)[0]["service_version"] == "0.12.0"
+    await reconcile_runner_overrides(
+        session, [SourceContent(stored.name, stored.source_type, stored.content)]
+    )
+    catalog = await active_role_images(session)
+    version = catalog.version_configs("vLLM Router")["0.1.17"]
+    assert version.role_images[0].platform == "linux/amd64"
+    assert version.role_images[0].image == "vllm/vllm-router:v0.1.17"
+
+    mirror.file_requests.clear()
+    result = await refresh_sources(session, now=_T0 + 26 * _HOUR)
+    assert result.changed["built-in-backend"] is False
+    assert mirror.file_requests == []
+
+
+@pytest.mark.asyncio
+async def test_unreadable_runner_role_row_does_not_hold_back_engine_updates(
+    session, mirror
+):
+    mirror.files[_RUNNER_FILE] = json.dumps(
+        [*json.loads(_runners("0.12.0")), _role_runner("0.1.17")]
+    )
+    await refresh_sources(session, now=_T0)
+    stored = await _official(session, InferenceRunnerSource)
+
+    rows = [*json.loads(_runners("0.13.0")), _role_runner("0.1.17")]
+    valid_new = _role_runner("0.1.18")
+    malformed = dict(valid_new, image_manifest_digest="a" * 64)
+    mirror.files[_RUNNER_FILE] = json.dumps([*rows, malformed])
+    result = await refresh_sources(session, now=_T0 + 13 * _HOUR)
+    assert result.errors == {}
+    assert json.loads(stored.content)[0]["service_version"] == "0.13.0"
+    assert {
+        image.release for image in role_images_from_runner_json(stored.content).images
+    } == {"0.1.17"}
+    previous = stored.content
+
+    mirror.files[_RUNNER_FILE] = "[]"
+    result = await refresh_sources(session, now=_T0 + 26 * _HOUR)
+    assert "empty catalog" in result.errors["built-in-backend"]
+    assert stored.content == previous
+
+    mirror.files[_RUNNER_FILE] = json.dumps([*rows, valid_new])
+    result = await refresh_sources(session, now=_T0 + 39 * _HOUR)
+    assert result.errors == {}
+    assert result.changed["built-in-backend"] is True
+    assert json.loads(stored.content)[0]["service_version"] == "0.13.0"
+    assert {
+        image.release for image in role_images_from_runner_json(stored.content).images
+    } == {
+        "0.1.17",
+        "0.1.18",
+    }
 
 
 @pytest.mark.asyncio

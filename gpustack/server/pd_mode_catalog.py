@@ -1,10 +1,21 @@
+import hashlib
+import json
 import logging
+import re
+from collections import Counter
+from functools import lru_cache
 from importlib.resources import files
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
 from gpustack.schemas.models import PDModeEnum
+from gpustack.schemas.pd_mode_resolution import (
+    PDDeploymentPlan,
+    PDRecipeList,
+    PDRecipeListItem,
+    PDRelatedVerification,
+)
 from gpustack.schemas.pd_modes import (
     PDComposedCache,
     PDKVLease,
@@ -12,14 +23,31 @@ from gpustack.schemas.pd_modes import (
     PDModeCatalog,
     PDNetDevicePlaneEnum,
     PDPairingToggle,
+    PDRecipe,
+    PDRecipeRevision,
     PDTransferMetrics,
     PDRouterProtocolEnum,
     iter_placeholders,
 )
+from gpustack.server.pd_recipe_features import (
+    PD_FEATURE_CAPABILITIES,
+    apply_pd_recipe_features,
+)
+from gpustack.utils.version import version_in_range
+from gpustack.utils.command import find_last_parameter
 
 logger = logging.getLogger(__name__)
 
 _ASSET_NAME = "pd-modes.yaml"
+_LOCK_NAME = 'pd-modes.lock.json'
+_VERIFICATION_ASSET = 'pd-verified.json'
+_MODE_SCOPE_FIELDS = {
+    'transport',
+    'backends',
+    'gpu_filters',
+    'cache_services',
+    'in_process_cache_versions',
+}
 
 _catalog: Optional[PDModeCatalog] = None
 
@@ -34,6 +62,36 @@ class PDModeCatalogError(Exception):
     serving aggregated. So this raises, and the start-up caller lets it fail
     the process.
     """
+
+
+@lru_cache(maxsize=1)
+def _released_verifications() -> List[dict]:
+    path = files("gpustack.assets").joinpath(_VERIFICATION_ASSET)
+    return json.loads(path.read_text(encoding="utf-8"))["records"]
+
+
+def related_pd_verifications(plan: PDDeploymentPlan) -> List[PDRelatedVerification]:
+    """Return observations for this recipe and enabled features without inferring coverage."""
+    results = []
+    for record in _released_verifications():
+        recipe = record["recipe"]
+        scope = record["scope"]
+        if (recipe["mode"], recipe["topology"], recipe["router"]) != (
+            plan.mode,
+            plan.topology,
+            plan.router,
+        ) or set(scope["features"]) != set(plan.features):
+            continue
+        results.append(
+            PDRelatedVerification(
+                recipe_revision=recipe.get("revision"),
+                platform=record["platform"],
+                model=scope["model"],
+                results=scope["results"],
+                outcome=record.get("outcome", "passed"),
+            )
+        )
+    return results
 
 
 def load_pd_mode_catalog(reload: bool = False) -> PDModeCatalog:
@@ -54,7 +112,14 @@ def load_pd_mode_catalog(reload: bool = False) -> PDModeCatalog:
     except yaml.YAMLError as e:
         raise PDModeCatalogError(f"{_ASSET_NAME} is not valid YAML: {e}") from e
 
-    _catalog = parse_pd_mode_catalog(raw)
+    catalog = parse_pd_mode_catalog(raw)
+    lock_file = files('gpustack.assets').joinpath(_LOCK_NAME)
+    try:
+        lock = json.loads(lock_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        raise PDModeCatalogError(f'{_LOCK_NAME} is unreadable: {e}') from e
+    validate_pd_catalog_lock(catalog, lock)
+    _catalog = catalog
     logger.debug(f"Loaded {len(_catalog.modes)} PD modes from {_ASSET_NAME}")
     return _catalog
 
@@ -76,11 +141,13 @@ def parse_pd_mode_catalog(raw: Any) -> PDModeCatalog:
     pairing_toggles = _parse_pairing_toggles(raw.get("pairing_toggles"))
     transfer_metrics = _parse_transfer_metrics(raw.get("kv_transfer_metrics"), leases)
     modes: List[PDMode] = []
+    recipes: Dict[str, List[PDRecipe]] = {}
     for entry in raw.get("modes") or []:
         if not isinstance(entry, dict):
             raise PDModeCatalogError(f"mode entries must be mappings, got {entry!r}")
         entry = dict(entry)
         name = entry.get("name")
+        recipe_data = entry.pop('recipes', [])
         reference = entry.get("kv_lease")
         if isinstance(reference, str):
             lease = leases.get(reference)
@@ -95,7 +162,9 @@ def parse_pd_mode_catalog(raw: Any) -> PDModeCatalog:
             # names the transport twice and the two can never disagree.
             entry["transfer_metrics"] = transfer_metrics.get(reference)
         try:
-            modes.append(PDMode(**entry))
+            mode = PDMode(**entry)
+            modes.append(mode)
+            recipes[mode.name] = _parse_recipes(recipe_data, mode)
         except Exception as e:
             raise PDModeCatalogError(f"mode '{name}' is invalid: {e}") from e
 
@@ -113,7 +182,414 @@ def parse_pd_mode_catalog(raw: Any) -> PDModeCatalog:
         pairing_toggles=pairing_toggles,
         kv_transfer_metrics=transfer_metrics,
         modes=modes,
+        recipes=recipes,
     )
+
+
+def _parse_recipes(raw: List[dict], mode: PDMode) -> List[PDRecipe]:
+    recipes = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError(f"recipe entries must be mappings, got {entry!r}")
+        revisions = entry.get('revisions')
+        if not isinstance(revisions, list) or not revisions:
+            raise ValueError(
+                f"recipe {entry.get('topology')!r} / {entry.get('router')!r} "
+                "requires a non-empty 'revisions' list"
+            )
+        recipes.append(
+            PDRecipe.model_validate(
+                {
+                    **entry,
+                    'revisions': [
+                        _parse_recipe_revision(mode, entry, revision)
+                        for revision in revisions
+                    ],
+                }
+            )
+        )
+
+    keys = {(recipe.topology, recipe.router) for recipe in recipes}
+    defaults = [recipe.topology for recipe in recipes if recipe.default]
+    if len(keys) != len(recipes) or len(defaults) != len(set(defaults)):
+        raise ValueError('duplicate recipe identity or default Router')
+    for recipe in recipes:
+        _validate_recipe(recipe, mode)
+    return recipes
+
+
+def _parse_recipe_revision(mode: PDMode, entry: dict, revision: dict) -> dict:
+    data = dict(revision)
+    if data.get('vllm_stock_kv_router_versions') is not None and not data.get(
+        'use_vllm_events_v2'
+    ):
+        raise ValueError('vLLM stock KV Router range requires use_vllm_events_v2')
+    router_override = data.pop('sglang_router', None)
+    if data.pop('use_sglang_epd', False):
+        if (entry.get('router') == 'sgl-router') != (router_override is not None):
+            raise ValueError('SGLang E/P/D requires a matching Router declaration')
+        spec = _sglang_epd_spec(mode, entry, data)
+        data['mode_spec'] = _sglang_router_spec(spec, entry, router_override)
+        return data
+    motor = data.pop('use_motor_v1', False)
+    vllm_events = data.pop('use_vllm_events_v2', False)
+    if vllm_events:
+        if (
+            entry.get('router') != 'vLLM Router'
+            or mode.name not in ('vllm-nixl', 'vllm-ascend-mooncake')
+            or data['revision'] != 2
+            or ('mode_spec' in data) != (entry.get('topology') == 'epd')
+            or 'use_published_v1' in data
+            or router_override is not None
+            or motor
+        ):
+            raise ValueError('vLLM Events require an independent recipe revision 2')
+        data.setdefault('mode_spec', mode)
+    published_v1 = data.pop('use_published_v1', False)
+    if published_v1 and ('mode_spec' in data or data['revision'] != 1):
+        raise ValueError('use_published_v1 is reserved for the initial revision')
+    if motor:
+        from gpustack.server.motor_config import motor_mode_spec
+
+        if (
+            'mode_spec' in data
+            or router_override is not None
+            or entry.get('router') != 'MindIE-Motor'
+        ):
+            raise ValueError('Motor requires its own Router recipe')
+        data['mode_spec'] = motor_mode_spec(mode)
+    elif published_v1:
+        data['mode_spec'] = _sglang_router_spec(mode, entry, router_override)
+    elif router_override is not None:
+        if 'mode_spec' in data:
+            raise ValueError('sglang_router cannot override an explicit mode_spec')
+        data['mode_spec'] = _sglang_router_spec(mode, entry, router_override)
+    return data
+
+
+def _sglang_epd_spec(mode: PDMode, recipe: dict, revision: dict) -> PDMode:
+    from gpustack.schemas.pd_modes import PDModeRole, PDPortSpec
+
+    if (
+        mode.name not in ('sglang-mooncake', 'sglang-nixl')
+        or recipe.get('topology') != 'epd'
+        or recipe.get('router') not in ('SGLang Model Gateway', 'sgl-router')
+        or revision['revision'] != 1
+        or 'mode_spec' in revision
+        or 'use_published_v1' in revision
+    ):
+        raise ValueError('SGLang Encoder discovery requires an SGLang E/P/D revision 1')
+    spec = mode.model_copy(deep=True)
+    transfer = ['--encoder-transfer-backend', 'zmq_to_scheduler']
+    spec.roles['encoder'] = PDModeRole(args=['--encoder-only', *transfer])
+    prefill = spec.roles['prefill']
+    prefill.ports.append(
+        PDPortSpec(name='encoder_bootstrap', count=1, inject_to='args')
+    )
+    prefill.args.extend(
+        [
+            '--language-only',
+            '--encoder-bootstrap-port',
+            '{{ports.encoder_bootstrap}}',
+            *transfer,
+        ]
+    )
+    return PDMode.model_validate(spec.model_dump())
+
+
+def _sglang_router_spec(mode: PDMode, recipe: dict, router: Optional[dict]) -> PDMode:
+    if router is None:
+        return mode
+    if recipe.get('router') != 'sgl-router' or mode.name not in (
+        'sglang-mooncake',
+        'sglang-nixl',
+    ):
+        raise ValueError('sglang_router only applies to a native SGLang Router recipe')
+    return PDMode.model_validate({**mode.model_dump(), 'router': router})
+
+
+def _validate_recipe(recipe: PDRecipe, mode: PDMode) -> None:
+    if recipe.router not in {
+        'vLLM Router',
+        'SGLang Model Gateway',
+        'sgl-router',
+        'MindIE-Motor',
+        'Custom',
+    }:
+        raise ValueError(f'unknown Router {recipe.router!r}')
+    numbers = [revision.revision for revision in recipe.revisions]
+    if numbers != list(range(1, len(numbers) + 1)):
+        raise ValueError('recipe revisions must start at 1 and increase consecutively')
+    engines = {'prefill', 'decode'} | (
+        {'encoder'} if recipe.topology == 'epd' else set()
+    )
+    roles = engines | {'router'}
+    for revision in recipe.revisions:
+        spec = revision.mode_spec
+        for field in ('name', 'backends', 'gpu_filters', 'transport'):
+            if getattr(spec, field) != getattr(mode, field):
+                raise ValueError(f'recipe revision cannot change mode {field}')
+        if spec.router is None or (mode.backends and set(spec.roles) != engines):
+            raise ValueError('recipe roles must match the topology')
+        for role, version_range in revision.requires.items():
+            if role not in roles:
+                raise ValueError(f'version requirement names unknown role {role!r}')
+            if any(
+                version_in_range('0', constraint) is None
+                for constraint in version_range.split(',')
+            ):
+                raise ValueError(
+                    f'invalid version range {version_range!r} for role {role!r}'
+                )
+        _validate_recipe_manifests(revision, roles)
+        _validate_recipe_features(revision)
+
+
+def _validate_recipe_manifests(revision: PDRecipeRevision, roles: Set[str]) -> None:
+    for role, digest in revision.required_manifests.items():
+        if role not in roles:
+            raise ValueError(f'manifest requirement names unknown role {role!r}')
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+            raise ValueError(
+                f'invalid SHA-256 manifest digest {digest!r} for role {role!r}'
+            )
+
+
+def _validate_recipe_features(revision) -> None:
+    roles = set(revision.mode_spec.roles) | {'router'}
+    for name, feature in revision.features.items():
+        for role, requirement in feature.requires.roles.items():
+            if role not in roles:
+                raise ValueError(f'feature {name!r} names undeclared role {role!r}')
+            unknown = set(requirement.capabilities) - PD_FEATURE_CAPABILITIES
+            if unknown:
+                raise ValueError(
+                    f'feature {name!r} uses unknown capabilities {sorted(unknown)}'
+                )
+        apply_pd_recipe_features(revision, [name])
+
+
+def _configuration_digest(value: dict) -> str:
+    serialized = json.dumps(value, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(serialized.encode()).hexdigest()
+
+
+def _locked_mode_spec(mode: PDMode) -> dict:
+    spec = mode.model_dump(
+        mode='json', exclude={'display_name', 'description', 'preferred'}
+    )
+    router = spec.get('router')
+    if router is not None and router.get('adapter') is None:
+        router.pop('adapter', None)
+    peers = (router or {}).get('peers')
+    if peers is not None and not peers.get('json_args'):
+        # An empty extension contributes no launch arguments to the locked recipe.
+        peers.pop('json_args', None)
+    return spec
+
+
+def pd_catalog_lock(catalog: PDModeCatalog) -> dict:
+    """Generate digests of the applicability and launch configuration."""
+    modes = {
+        mode.name: _configuration_digest(
+            mode.model_dump(mode='json', include=_MODE_SCOPE_FIELDS)
+        )
+        for mode in catalog.modes
+    }
+    revisions = {
+        f'{mode}/{recipe.topology}/{recipe.router}@{revision.revision}': _configuration_digest(
+            {
+                'requires': revision.requires,
+                **({'auto_select': False} if not revision.auto_select else {}),
+                **(
+                    {'required_manifests': revision.required_manifests}
+                    if revision.required_manifests
+                    else {}
+                ),
+                **(
+                    {'features': revision.model_dump(mode='json')['features']}
+                    if revision.features
+                    else {}
+                ),
+                **(
+                    {'motor_images': revision.model_dump(mode='json')['motor_images']}
+                    if revision.motor_images
+                    else {}
+                ),
+                **(
+                    {
+                        'vllm_stock_kv_router_versions': (
+                            revision.vllm_stock_kv_router_versions
+                        )
+                    }
+                    if revision.vllm_stock_kv_router_versions
+                    else {}
+                ),
+                'spec': _locked_mode_spec(revision.mode_spec),
+            }
+        )
+        for mode, recipes in catalog.recipes.items()
+        for recipe in recipes
+        for revision in recipe.revisions
+    }
+    motor_images = {
+        '/'.join(
+            (mode, recipe.topology, recipe.router, *image.coordinates)
+        ): _configuration_digest(image.model_dump(mode='json'))
+        for mode, recipes in catalog.recipes.items()
+        for recipe in recipes
+        for image in recipe.motor_images
+    }
+    return {
+        'schema_version': 2,
+        'mode_scope_digests': modes,
+        'revision_digests': revisions,
+        **({'motor_image_digests': motor_images} if motor_images else {}),
+    }
+
+
+def validate_pd_catalog_lock(catalog: PDModeCatalog, baseline: dict) -> None:
+    """Require each released identity to retain its locked configuration."""
+    if not isinstance(baseline, dict) or baseline.get('schema_version') != 2:
+        raise PDModeCatalogError('PD catalog lock must use schema version 2')
+    current = pd_catalog_lock(catalog)
+    for kind in ('mode_scope_digests', 'revision_digests', 'motor_image_digests'):
+        if kind == 'motor_image_digests' and kind not in baseline:
+            continue
+        locked = baseline.get(kind)
+        if not isinstance(locked, dict) or not locked:
+            raise PDModeCatalogError(f'PD catalog lock requires {kind}')
+        for identity, digest in locked.items():
+            if current.get(kind, {}).get(identity) != digest:
+                raise PDModeCatalogError(
+                    f'Published PD configuration {identity!r} was changed or removed'
+                )
+
+
+def _revision_facets(revision):
+    mode = revision.mode_spec
+    connectors = set(mode.connector_variants.values())
+    for engine_role in mode.roles.values():
+        connector = engine_role.connector.get('kv_connector') or find_last_parameter(
+            engine_role.args, ['disaggregation-transfer-backend']
+        )
+        if connector and not any(iter_placeholders(connector)):
+            connectors.add(connector)
+    roles = [*mode.roles, 'router']
+    if (
+        mode.router
+        and mode.router.adapter == 'motor_v1'
+        and 'kv_event_routing' in revision.features
+    ):
+        roles.append('kv-conductor')
+    return {
+        'status': [revision.status],
+        'role': roles,
+        'connector': sorted(connectors),
+        'feature': list(revision.features),
+    }
+
+
+def _hits(facets, filters):
+    return all(
+        value.casefold() in {item.casefold() for item in facets[key]}
+        for key, value in filters.items()
+        if key in facets
+    )
+
+
+def _matches_engine_version(revision: PDRecipeRevision, value: Optional[str]) -> bool:
+    if not value:
+        return True
+    name, separator, version = value.rpartition(' ')
+    mode = revision.mode_spec
+    if separator and name.casefold() not in {
+        backend.casefold() for backend in mode.backends
+    }:
+        return False
+    conditions = [
+        condition
+        for role in ('prefill', 'decode')
+        if (condition := revision.requires.get(role) or mode.backend_versions)
+    ]
+    return bool(conditions) and all(
+        version_in_range(version, condition) is True for condition in conditions
+    )
+
+
+def search_pd_recipes(**filters: Optional[str]) -> PDRecipeList:
+    """Search recipe identities and match revision filters on the same revision."""
+    catalog = load_pd_mode_catalog()
+    requested = {
+        key: value.strip() for key, value in filters.items() if value and value.strip()
+    }
+    items = []
+    counts = {
+        key: Counter()
+        for key in (
+            'hardware',
+            'engine',
+            'transport',
+            'topology',
+            'router',
+            'status',
+            'role',
+            'connector',
+            'feature',
+        )
+    }
+    for mode in catalog.modes:
+        for recipe in catalog.recipes[mode.name]:
+            facets = {
+                'hardware': (
+                    list(mode.gpu_filters.vendor or []) if mode.gpu_filters else []
+                ),
+                'engine': mode.backends,
+                'transport': [mode.transport] if mode.transport else [],
+                'topology': [recipe.topology],
+                'router': [recipe.router],
+            }
+            searchable = ' '.join(
+                [mode.name, mode.display_name or '', recipe.router]
+            ).casefold()
+            if (
+                not _hits(facets, requested)
+                or requested.get('q', '').casefold() not in searchable
+            ):
+                continue
+            matched = []
+            revision_values = {
+                key: set() for key in ('status', 'role', 'connector', 'feature')
+            }
+            for revision in recipe.revisions:
+                revision_facets = _revision_facets(revision)
+                if _hits(revision_facets, requested) and _matches_engine_version(
+                    revision, requested.get('version')
+                ):
+                    matched.append(revision.revision)
+                    for key, values in revision_facets.items():
+                        revision_values[key].update(values)
+            if not matched:
+                continue
+            items.append(
+                PDRecipeListItem(
+                    mode=mode.name,
+                    display_name=mode.display_name,
+                    hardware=facets['hardware'],
+                    engine=mode.backends,
+                    transport=mode.transport,
+                    topology=recipe.topology,
+                    router=recipe.router,
+                    default=recipe.default,
+                    revisions=[
+                        revision.model_copy(deep=True) for revision in recipe.revisions
+                    ],
+                    matched_revisions=matched,
+                )
+            )
+            for key, values in {**facets, **revision_values}.items():
+                counts[key].update(values)
+    return PDRecipeList(items=items, facets=counts)
 
 
 def _parse_pairing_toggles(raw: Any) -> List[PDPairingToggle]:
@@ -542,6 +1018,17 @@ def get_pd_mode(name: str) -> Optional[PDMode]:
     return load_pd_mode_catalog().mode(name)
 
 
+def pd_mode_for_model(model) -> Optional[PDMode]:
+    """Read the launch recipe for a bound deployment or a legacy mode."""
+    frozen = getattr(model, "_frozen_pd_mode", None)
+    if frozen is not None:
+        return frozen
+    disaggregation = getattr(model, "disaggregation", None)
+    return (
+        get_pd_mode(disaggregation.mode.value) if disaggregation is not None else None
+    )
+
+
 def get_kv_leases() -> Dict[str, PDKVLease]:
     """Every connector's lease window, including connectors no shipped mode
     uses (MoRIIO) — which is the point of the whole-registry accessor, since a
@@ -573,3 +1060,21 @@ def get_composed_cache(backend: str) -> Optional[PDComposedCache]:
     the PD connector, or None when it declares nothing — which is the answer
     for an engine that never composes the two."""
     return load_pd_mode_catalog().composed_cache.get(backend)
+
+
+def vllm_stock_kv_router_versions(mode_name: Optional[str] = None) -> List[str]:
+    """Return declared stock vLLM KV Router version specifiers from the catalog."""
+    catalog = load_pd_mode_catalog()
+    modes = [mode_name] if mode_name is not None else list(catalog.recipes)
+    specifiers: List[str] = []
+    for name in modes:
+        for recipe in catalog.recipes.get(name, []):
+            if recipe.router != 'vLLM Router':
+                continue
+            for revision in recipe.revisions:
+                if (
+                    revision.vllm_stock_kv_router_versions
+                    and revision.vllm_stock_kv_router_versions not in specifiers
+                ):
+                    specifiers.append(revision.vllm_stock_kv_router_versions)
+    return specifiers

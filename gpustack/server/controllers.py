@@ -4,6 +4,7 @@ import logging
 import random
 import string
 import asyncio
+from collections import defaultdict
 from datetime import datetime, timezone
 from importlib.resources import files
 from functools import partial
@@ -25,6 +26,7 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlalchemy import func
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -48,9 +50,15 @@ from gpustack.policies.scorers.status_scorer import StatusScorer
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
     get_built_in_backend,
+    is_built_in_pd_router,
+    VersionConfigDict,
 )
 from gpustack.schemas.links import ModelRoutePrincipalLink
-from gpustack.schemas.model_files import ModelFile, ModelFileStateEnum
+from gpustack.schemas.model_files import (
+    ModelFile,
+    ModelFileStateEnum,
+    tokenizer_only_source_index,
+)
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
@@ -88,6 +96,7 @@ from gpustack.schemas.models import (
     SourceEnum,
     get_backend,
     get_backend_family,
+    find_role,
     is_decision_model,
     member_worker_ids,
     role_effective_model,
@@ -147,12 +156,14 @@ from gpustack.server.cache_provider_catalog import (
 )
 from gpustack.validation.pd.pairing import undecidable_factors
 from gpustack.utils.envs import should_skip_model_evaluation
+from gpustack.utils.pd_router_command import router_peer_url_host
 from gpustack.utils.pd_router_launch import router_backend_definition
 from gpustack.utils.hub import is_mmproj_file
 from gpustack.server import pd_membership
 from gpustack.server.pd_membership import outcome_for as membership_outcome_for
 from gpustack.server.cache_services import resolve_instance_cache_config_safe
 from gpustack.schemas.workers import (
+    PD_SGLANG_TOKENIZER_ONLY,
     Worker,
     WorkerStateEnum,
     WorkerStatus,
@@ -210,6 +221,16 @@ from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack import envs
 from gpustack.server.db import async_session
+from gpustack.server.model_revisions import pd_revision_status
+from gpustack.server.pd_runtime import (
+    bound_member_may_launch,
+    bound_members_stale,
+    execution_revision_id,
+    legacy_pd_member_requires_preview,
+    legacy_pd_recovery_requires_preview,
+    load_pd_execution_model,
+    pd_state_after_reconcile,
+)
 from gpustack.server.services import (
     CacheServiceInstanceService,
     ModelFileService,
@@ -591,6 +612,13 @@ class ModelController:
                     else None
                 )
                 drain_due = await sync_replicas(session, model)
+                # `sync_replicas` holds the Model row `FOR UPDATE` until the
+                # transaction ends, and the status pass below dials routers
+                # over the network. Ending the transaction here keeps every
+                # deployment edit, restart and Worker report for this model
+                # from queueing behind that I/O; the status pass re-reads
+                # the row under the lock before it writes.
+                await session.commit()
                 # A rejected stop release must not spin the per-model queue.
                 drain_deadline = (
                     asyncio.get_running_loop().time() + max(1.0, drain_due)
@@ -608,13 +636,8 @@ class ModelController:
                 # update this may publish converges after one round.
                 if attached is not None:
                     await sync_model_status(session, attached)
-                router_backend = (
-                    await router_backend_definition(session, model, cached=True)
-                    if attached is not None
-                    else None
-                )
                 membership_due = (
-                    pd_membership.reconcile_after(model, router_backend)
+                    await _router_membership_due(session, model)
                     if attached is not None
                     else None
                 )
@@ -690,8 +713,15 @@ class ModelController:
             ):
                 continue
             allow_restart = True
-            if instance.group_id and instance.state == ModelInstanceStateEnum.ERROR:
-                allow_restart = not await model_members_stale(session, model, instances)
+            if getattr(instance, "pd_revision_id", None) is not None:
+                allow_restart = bound_member_may_launch(model, instance)
+            elif legacy_pd_member_requires_preview(model, instance):
+                allow_restart = False
+            elif instance.group_id and instance.state == ModelInstanceStateEnum.ERROR:
+                legacy = [
+                    i for i in instances if getattr(i, "pd_revision_id", None) is None
+                ]
+                allow_restart = not await model_members_stale(session, model, legacy)
             due = await service.reconcile_managed_instance(
                 instance.id,
                 instance.restart_count or 0,
@@ -1013,11 +1043,13 @@ class ModelInstanceController:
                         session, model
                     )
 
-                await model.refresh(session)
-                replicas_updated = await sync_model_status(session, model)
-                await _notify_model_instance_endpoints(session, model, event)
-                if any_lora_route_deleted and not replicas_updated:
+                if any_lora_route_deleted:
+                    # Committed on its own: the status pass may dial routers
+                    # and ends its read transaction before doing so.
                     await session.commit()
+                await model.refresh(session)
+                await sync_model_status(session, model)
+                await _notify_model_instance_endpoints(session, model, event)
                 if any_lora_route_deleted:
                     await revoke_model_access_cache(session=session)
         except Exception as e:
@@ -1934,7 +1966,7 @@ class CacheServiceController:
 def _replica_sync_intent(model: Model) -> dict:
     return model.model_dump(
         include=(set(ModelBase.model_fields) - {'ready_replicas'})
-        | {'deleted_at', 'restarting_since'}
+        | {'deleted_at', 'restarting_since', 'pd_revision_state'}
     )
 
 
@@ -1995,32 +2027,40 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
         if has_model_instance_stop_barrier(instance)
         and instance.draining_since is not None
     ]
+    if model.restarting_since is not None and (
+        managed_draining
+        # An older save may have marked ordinary members for drain.
+        or (
+            model.pd_revision_state is not None
+            and instances
+            and all(instance.draining_since is not None for instance in instances)
+        )
+    ):
+        if any(
+            instance.draining_since is None
+            or (
+                get_model_instance_workloads(instance) is not None
+                and not instance.distributed_servers.stop_requested
+                and not model_instance_workloads_stopped(instance)
+            )
+            for instance in instances
+        ):
+            await ModelService(session).stop_instances(model, instances)
+            if not await _lock_replica_sync_intent(session, model, intent):
+                return 0
+        if all(
+            model_instance_workloads_stopped(instance)
+            for instance in instances
+            if has_model_instance_stop_barrier(instance)
+        ):
+            deleted = await _release_and_delete(
+                session, instances, require_all_stopped=True
+            )
+            return 0 if len(deleted) == len(instances) else 5
+        # Worker reports normally wake the controller. Periodically read
+        # the barrier again so a missed event cannot strand a restart.
+        return 5
     if managed_draining:
-        if model.restarting_since is not None:
-            if any(
-                instance.draining_since is None
-                or (
-                    get_model_instance_workloads(instance) is not None
-                    and not instance.distributed_servers.stop_requested
-                    and not model_instance_workloads_stopped(instance)
-                )
-                for instance in instances
-            ):
-                await ModelService(session).stop_instances(model, instances)
-                if not await _lock_replica_sync_intent(session, model, intent):
-                    return 0
-            if all(
-                model_instance_workloads_stopped(instance)
-                for instance in instances
-                if has_model_instance_stop_barrier(instance)
-            ):
-                deleted = await _release_and_delete(
-                    session, instances, require_all_stopped=True
-                )
-                return 0 if len(deleted) == len(instances) else 5
-            # Worker reports normally wake the controller. Periodically read
-            # the barrier again so a missed event cannot strand a restart.
-            return 5
         if any(
             instance.group_id for instance in managed_draining
         ) and await model_members_stale(session, model, instances):
@@ -2424,6 +2464,10 @@ async def model_members_stale(
         True if a stamped member differs from the current configuration, False
         if all stamped members match, or None if no member has a stamp.
     """
+    stale = await bound_members_stale(session, model, instances)
+    if stale is not None:
+        return stale
+
     digested = [i for i in instances if i.spec_digest]
     if not digested:
         return None
@@ -2467,6 +2511,9 @@ def _generation_group_id(model: Model, digest: str) -> str:
     the router matches its peers on, and two models that happen to share a
     spec must not be able to resolve each other's members.
     """
+    revision_state = model.pd_revision_state
+    if revision_state is not None and revision_state.execution_id:
+        return f"{model.id}-{revision_state.execution_id}"
     return f"{model.id}-{digest.split(':')[-1][:16]}"
 
 
@@ -2477,8 +2524,12 @@ def _gpu_roles(model: Model) -> List[RoleSpec]:
     This is the set that forms atomically and the set Kueue's
     `pod-group-total-count` counts: a 4P4D is 8, not 9.
     """
+    from gpustack.schemas.models import role_takes_no_accelerator
+
     return [
-        role for role in (model.roles or []) if role.name != RoleNameEnum.ROUTER.value
+        role
+        for role in (model.roles or [])
+        if not role_takes_no_accelerator(model, role.name)
     ]
 
 
@@ -2514,7 +2565,9 @@ def _dependencies_ready(
     running = {
         member.role
         for member in members
-        if member.state == ModelInstanceStateEnum.RUNNING and member.role
+        if member.state == ModelInstanceStateEnum.RUNNING
+        and member.role
+        and member.draining_since is None
     }
     return all(name in running for name in required)
 
@@ -2527,6 +2580,7 @@ async def _build_instance_create(
     digest: str,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    pd_revision_id: Optional[int] = None,
 ) -> ModelInstanceCreate:
     """One member row of `role` in the generation `group_id`.
 
@@ -2578,6 +2632,7 @@ async def _build_instance_create(
         role=role.name,
         group_id=group_id,
         spec_digest=digest,
+        pd_revision_id=pd_revision_id,
         distributed_servers=(
             DistributedServers(workloads=[])
             if model.disaggregation is not None
@@ -2633,7 +2688,9 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
     from gpustack.server.pd_router_membership import (
         expected_router_peers,
         membership_policy,
+        recorded_router_peers,
         router_refresh_ready,
+        tracks_startup_encoder,
     )
 
     if spec_moved:
@@ -2644,15 +2701,17 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
     routers = pd_membership.router_instances(generation)
     if not routers:
         return
+    include_encoder = tracks_startup_encoder(model, backend)
     snapshot = await expected_router_peers(
-        session, model, generation, routers[0].group_id
+        session, model, generation, routers[0].group_id, include_encoder=include_encoder
     )
-    changed = [
-        router
-        for router in routers
-        if router.router_peer_snapshot != snapshot
-        and router_refresh_ready(model, snapshot, router.router_peer_snapshot)
-    ]
+    changed = []
+    for router in routers:
+        previous = recorded_router_peers(router, include_encoder=include_encoder)
+        if previous != snapshot and router_refresh_ready(
+            model, snapshot, previous, include_encoder=include_encoder
+        ):
+            changed.append(router)
     if changed:
         logger.info(
             f"Rebuilding {len(changed)} router(s) of model {model.name} "
@@ -2668,10 +2727,13 @@ async def _form_model_group(
     digest: str,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    pd_revision_id: Optional[int] = None,
+    roles: Optional[List[RoleSpec]] = None,
 ) -> None:
     """Create the initial GPU roles together while the caller holds the parent lock."""
     pending = []
-    for role in _gpu_roles(model):
+    binding = {"pd_revision_id": pd_revision_id} if pd_revision_id is not None else {}
+    for role in _gpu_roles(model) if roles is None else roles:
         for _ in range(role.replicas):
             pending.append(
                 await _build_instance_create(
@@ -2681,6 +2743,7 @@ async def _form_model_group(
                     group_id,
                     digest,
                     backend_families=backend_families,
+                    **binding,
                 )
             )
     if not pending:
@@ -2696,6 +2759,22 @@ async def _form_model_group(
         f"Formed group {group_id} for model {model.name} "
         f"with {len(pending)} members"
     )
+
+
+def _forming_group_roles(
+    model: Model, generation: Sequence[ModelInstance]
+) -> Optional[List[RoleSpec]]:
+    companion = next(
+        (role for role in model.roles if role.name == "kv-conductor"), None
+    )
+    if not generation:
+        return [companion] if companion is not None else _gpu_roles(model)
+    if companion is None or any(member.role != companion.name for member in generation):
+        return None
+    gpu_roles = _gpu_roles(model)
+    if all(_dependencies_ready(model, role, generation) for role in gpu_roles):
+        return gpu_roles
+    return None
 
 
 async def _sync_replicas_per_role(
@@ -2720,7 +2799,6 @@ async def _sync_replicas_per_role(
         await _release_and_delete(session, instances)
         return None
 
-    backend_families = await load_model_backend_families(session, model)
     digest = await model_spec_digest(session, model)
 
     # Turning disaggregation ON leaves the previous single-role deployment's
@@ -2774,27 +2852,31 @@ async def _sync_replicas_per_role(
         generation = []
         generation_digest = digest
 
-    if not generation:
-        # First formation is atomic and contains ONLY the GPU roles. Two
-        # reasons, and they point the same way: Kueue's pod-group admission
-        # counts members against a declared total, so a group whose rows
-        # appear in batches is repeatedly judged incomplete; and the
-        # router cannot be in this transaction at all, since it has no peers
-        # to render yet (see `_role_dependencies`).
+    revision_id = execution_revision_id(model, generation)
+    binding = {"pd_revision_id": revision_id} if revision_id is not None else {}
+    runtime_model = await load_pd_execution_model(session, model, revision_id)
+    backend_families = await load_model_backend_families(
+        session, runtime_model, getattr(model, "owner_principal_id", None)
+    )
+
+    legacy_unbound = revision_id is None and legacy_pd_recovery_requires_preview(model)
+    forming = (
+        None if legacy_unbound else _forming_group_roles(runtime_model, generation)
+    )
+    if forming is not None:
         await _form_model_group(
             session,
-            model,
+            runtime_model,
             group_id,
             generation_digest,
             backend_families=backend_families,
+            roles=forming,
+            **binding,
         )
         if not await _lock_replica_sync_intent(session, model, intent):
             return 0
         generation = await ModelInstance.all_by_field(session, "model_id", model.id)
         generation = [i for i in generation if i.group_id == group_id]
-        # Deliberately no early return: the router still has to be considered
-        # below, and it becomes creatable the moment its dependencies report
-        # ready — which may already be true on a later pass.
 
     # Before the per-role arithmetic, not after: a member whose window has
     # passed is gone as far as the ratio is concerned, and leaving it in the
@@ -2828,52 +2910,67 @@ async def _sync_replicas_per_role(
     # predate the edit is a cross-generation pairing like any other.
     # Use the same version write-back exemption as the model's stale marker:
     # recording the build the members already run does not change their spec.
-    spec_moved = bool(await model_members_stale(session, model, generation))
+    spec_moved = revision_id is None and bool(
+        await model_members_stale(session, model, generation)
+    )
+    # The saved counts belong to the pending generation. Keep the old members
+    # in rotation until an explicit stop or restart applies the new plan.
+    preserve_legacy_members = (
+        legacy_unbound
+        and bool(generation)
+        and await pd_revision_status(session, model) is not None
+    )
 
-    for role in model.roles:
+    for role in runtime_model.roles:
         if not await _lock_replica_sync_intent(session, model, intent):
             return 0
         have = [i for i in generation if i.role == role.name]
         if len(have) < role.replicas:
-            if spec_moved:
+            if spec_moved or legacy_unbound:
                 logger.info(
-                    f"Not replacing {role.replicas - len(have)} missing "
-                    f"{role.name} member(s) of model {model.name}: the spec has "
-                    f"changed since group {group_id} was formed, and a new "
-                    f"member would run the edited spec beside peers that do "
-                    f"not. Stop the deployment, wait for all instances to be "
-                    f"removed, then start it to rebuild the whole group."
+                    "Waiting for a reviewed or applied plan before replacing %s "
+                    "%s member(s) of model %s in group %s.",
+                    role.replicas - len(have),
+                    role.name,
+                    model.name,
+                    group_id,
                 )
                 continue
-            if not _dependencies_ready(model, role, generation):
+            if not _dependencies_ready(runtime_model, role, generation):
                 continue
             pending = [
                 await _build_instance_create(
                     session,
-                    model,
+                    runtime_model,
                     role,
                     group_id,
                     generation_digest,
                     backend_families=backend_families,
+                    **binding,
                 )
                 for _ in range(role.replicas - len(have))
             ]
             from gpustack.server.pd_router_membership import seed_router_peer_snapshots
 
             await seed_router_peer_snapshots(
-                session, model, generation, group_id, pending
+                session, runtime_model, generation, group_id, pending
             )
             await ModelInstanceService(session).batch_create(pending)
             logger.debug(
                 f"Created {len(pending)} {role.name} instance(s) for "
                 f"model {model.name} in group {group_id}"
             )
-        elif len(have) > role.replicas:
-            await _scale_down_role(session, model, role, have, generation)
+        elif len(have) > role.replicas and not preserve_legacy_members:
+            draining = {"expected_intent": intent} if revision_id is not None else {}
+            await _scale_down_role(
+                session, runtime_model, role, have, generation, **draining
+            )
 
     if not await _lock_replica_sync_intent(session, model, intent):
         return 0
-    await _refresh_static_routers(session, model, generation, spec_moved)
+    await _refresh_static_routers(
+        session, runtime_model, generation, spec_moved or legacy_unbound
+    )
     return _next_drain_due(generation)
 
 
@@ -2920,6 +3017,8 @@ async def _scale_down_role(
     role: RoleSpec,
     have: List[ModelInstance],
     generation: Sequence[ModelInstance],
+    *,
+    expected_intent: Optional[dict] = None,
 ):
     """Take this role's surplus members out of rotation.
 
@@ -2961,7 +3060,9 @@ async def _scale_down_role(
         return
 
     now = datetime.now(timezone.utc)
-    intent = _replica_sync_intent(model)
+    intent = (
+        expected_intent if expected_intent is not None else _replica_sync_intent(model)
+    )
     for candidate in candidates[:excess]:
         if not await _lock_replica_sync_intent(session, model, intent):
             return
@@ -3320,7 +3421,15 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
         # Not scheduled yet
         return
 
+    worker_id = instance.worker_id
     restart_count = instance.restart_count or 0
+    worker = None
+    if instance.role == "router" and instance.pd_revision_id is not None:
+        # Match scheduling's Worker-before-instance lock order. Two new Router
+        # instances on this Worker can reuse one scoped file without racing.
+        worker = await Worker.one_by_id(
+            session, worker_id, for_update=True, refresh=True
+        )
     instance = await ModelInstance.one_by_id(
         session,
         instance.id,
@@ -3334,28 +3443,42 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
     if (
         instance is None
         or instance.deleted_at is not None
+        or instance.worker_id != worker_id
         or (instance.restart_count or 0) != restart_count
         or instance.state != ModelInstanceStateEnum.INITIALIZING
     ):
         return
 
+    if instance.role == "kv-conductor" and instance.pd_revision_id is not None:
+        instance.state = ModelInstanceStateEnum.STARTING
+        await ModelInstanceService(session).update(instance)
+        return
+
     model = await Model.one_by_id(session, instance.model_id)
+    tokenizer_only = await _prepare_router_model_files(session, instance, model, worker)
+    if tokenizer_only is None:
+        return
 
     # Early-return: skip expensive get_or_create queries when all files are ready
-    if _instance_model_files_complete(instance, model):
+    if not tokenizer_only and _instance_model_files_complete(instance, model):
         all_files = list(instance.model_files) + list(instance.draft_model_files)
         await sync_instance_files_state(session, instance, all_files)
         return
 
     retry_model_files = []
-    model_files = await get_or_create_model_files_for_instance(session, instance)
+    if tokenizer_only:
+        model_files = await get_or_create_model_files_for_instance(
+            session, instance, tokenizer_only=True
+        )
+    else:
+        model_files = await get_or_create_model_files_for_instance(session, instance)
     draft_model_files = []
-    if instance.draft_model_source:
+    if not tokenizer_only and instance.draft_model_source:
         draft_model_files = await get_or_create_model_files_for_instance(
             session, instance, is_draft_model=True
         )
     lora_model_files: List[ModelFile] = []
-    if model:
+    if not tokenizer_only and model:
         lora_model_files = await get_or_create_lora_model_files_for_instance(
             session, instance, model
         )
@@ -3393,16 +3516,94 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
     )
 
 
+async def _prepare_router_model_files(
+    session: AsyncSession,
+    instance: ModelInstance,
+    model: Optional[Model],
+    worker: Optional[Worker],
+) -> Optional[bool]:
+    """Select tokenizer-only acquisition, or return None after direct startup."""
+    if not model or instance.role != "router" or instance.pd_revision_id is None:
+        return False
+    from gpustack.utils.pd_router_launch import standalone_router_model_files
+
+    execution_model = await load_pd_execution_model(
+        session, model, instance.pd_revision_id
+    )
+    # Every catalog CPU Router, not only sgl-router: none of them loads
+    # weights, so each reads at most the tokenizer its launch names.
+    needs = standalone_router_model_files(execution_model, instance.role)
+    if needs == 'none':
+        await _start_router_without_model_files(session, instance)
+        return None
+    tokenizer_only = needs == 'tokenizer' and PD_SGLANG_TOKENIZER_ONLY in (
+        getattr(getattr(worker, "status", None), "pd_execution_features", None) or []
+    )
+    if tokenizer_only and instance.source == SourceEnum.LOCAL_PATH:
+        await _start_router_without_model_files(
+            session, instance, resolved_path=instance.local_path
+        )
+        return None
+    if tokenizer_only:
+        index = tokenizer_only_source_index(instance, instance.worker_id)
+        _retain_router_model_files(
+            instance,
+            [file for file in instance.model_files if file.source_index == index],
+        )
+    elif any(file.tokenizer_only for file in instance.model_files):
+        # A mixed-version fleet may schedule the Router on an older Worker.
+        _retain_router_model_files(
+            instance,
+            [file for file in instance.model_files if not file.tokenizer_only],
+        )
+    return tokenizer_only
+
+
+def _retain_router_model_files(instance: ModelInstance, files: List[ModelFile]) -> None:
+    instance.model_files = files
+    instance.draft_model_files = []
+    instance.draft_model_resolved_path = None
+    instance.draft_model_download_progress = None
+    instance.mounted_loras = []
+    if not instance.resolved_path or not any(
+        instance.resolved_path in (file.resolved_paths or []) for file in files
+    ):
+        instance.resolved_path = None
+        instance.download_progress = None
+
+
+async def _start_router_without_model_files(
+    session: AsyncSession,
+    instance: ModelInstance,
+    resolved_path: Optional[str] = None,
+) -> None:
+    _retain_router_model_files(instance, [])
+    instance.resolved_path = resolved_path
+    instance.state = ModelInstanceStateEnum.STARTING
+    instance.state_message = ""
+    await ModelInstanceService(session).update(instance)
+
+
 async def get_or_create_model_files_for_instance(
-    session: AsyncSession, instance: ModelInstance, is_draft_model: bool = False
+    session: AsyncSession,
+    instance: ModelInstance,
+    is_draft_model: bool = False,
+    *,
+    tokenizer_only: bool = False,
 ) -> List[ModelFile]:
     """
     Get or create model files for the given model instance.
     If is_draft_model is True, get or create model files for the draft model.
     """
 
-    model_files = await get_model_files_for_instance(session, instance, is_draft_model)
-    worker_ids = _get_worker_ids_for_file_download(instance)
+    model_files = await get_model_files_for_instance(
+        session, instance, is_draft_model, tokenizer_only=tokenizer_only
+    )
+    worker_ids = (
+        [instance.worker_id]
+        if tokenizer_only
+        else _get_worker_ids_for_file_download(instance)
+    )
 
     # Return early if all model files are already created for the workers
     if len(model_files) == len(worker_ids):
@@ -3431,7 +3632,11 @@ async def get_or_create_model_files_for_instance(
             local_path=model_source.local_path,
             state=ModelFileStateEnum.DOWNLOADING,
             worker_id=worker_id,
-            source_index=model_source.model_source_index,
+            source_index=(
+                tokenizer_only_source_index(model_source, worker_id)
+                if tokenizer_only
+                else model_source.model_source_index
+            ),
             cluster_id=cluster_id,
             owner_principal_id=owner_principal_id,
         )
@@ -3441,11 +3646,17 @@ async def get_or_create_model_files_for_instance(
         )
 
     # After creating the model files, fetch them again to return the complete list.
-    return await get_model_files_for_instance(session, instance, is_draft_model)
+    return await get_model_files_for_instance(
+        session, instance, is_draft_model, tokenizer_only=tokenizer_only
+    )
 
 
 async def get_model_files_for_instance(
-    session: AsyncSession, instance: ModelInstance, is_draft_model: bool = False
+    session: AsyncSession,
+    instance: ModelInstance,
+    is_draft_model: bool = False,
+    *,
+    tokenizer_only: bool = False,
 ) -> List[ModelFile]:
     """
     Get the model files for the given model instance.
@@ -3456,6 +3667,22 @@ async def get_model_files_for_instance(
     model_source: ModelSource = instance
     if is_draft_model:
         model_source = instance.draft_model_source
+
+    if tokenizer_only:
+        worker_id = instance.worker_id
+        # Use a current read after serializing on the Worker row, even if the
+        # caller previously read an older MySQL snapshot.
+        model_files = await ModelFile.all_by_field(
+            session,
+            "source_index",
+            tokenizer_only_source_index(model_source, worker_id),
+            for_update=True,
+        )
+        return [
+            model_file
+            for model_file in model_files
+            if model_file.worker_id == worker_id
+        ]
 
     model_files = await ModelFileService(session).get_by_source_index(
         model_source.model_source_index
@@ -4084,7 +4311,7 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
         role_backend_field,
         get_engine_version,
     )
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd_mode_catalog import pd_mode_for_model
     from gpustack.utils.version import version_in_range
 
     def _is_self_described_build(pinned_version: str) -> bool:
@@ -4125,8 +4352,7 @@ def _engine_version_below_recipe_floor(model: Model) -> bool:
     if disaggregation is None:
         return False
 
-    mode_name = disaggregation.mode.value
-    mode = get_pd_mode(mode_name)
+    mode = pd_mode_for_model(model)
     if mode is None or not mode.backend_versions:
         # `custom` declares no range because it injects nothing, and a recipe
         # that has not stated a floor has not claimed one. Both are "no answer",
@@ -4509,29 +4735,41 @@ async def _router_dial(
     return worker.get_dial_address() or fallback, None, None
 
 
-async def _record_static_router_membership(session, model, instances):
+async def _record_static_router_membership(
+    session, model, instances, backend=None, encoder_reason=None
+):
     """Keep stale startup metadata out of the deployment's RUNNING state."""
     from gpustack.server.pd_router_membership import (
         expected_router_peers,
         MEMBERSHIP_REFRESH_REASON,
+        recorded_router_peers,
         router_refresh_ready,
         router_worker_ips,
+        tracks_startup_encoder,
     )
 
     routers = pd_membership.router_instances(instances)
     reason = "waiting for router startup after membership update"
     ok = bool(routers)
     worker_ips = await router_worker_ips(session, model.cluster_id) if routers else {}
+    include_encoder = tracks_startup_encoder(model, backend)
     for router in routers:
         snapshot = await expected_router_peers(
-            session, model, instances, router.group_id, worker_ip_by_id=worker_ips
+            session,
+            model,
+            instances,
+            router.group_id,
+            worker_ip_by_id=worker_ips,
+            include_encoder=include_encoder,
         )
-        if router.router_peer_snapshot != snapshot:
-            previous = router.router_peer_snapshot
+        previous = recorded_router_peers(router, include_encoder=include_encoder)
+        if previous != snapshot:
             if (
                 previous is not None
                 and all(peer in snapshot for peer in previous)
-                and not router_refresh_ready(model, snapshot, previous)
+                and not router_refresh_ready(
+                    model, snapshot, previous, include_encoder=include_encoder
+                )
             ):
                 # The existing peers still serve while pure scale-out waits.
                 continue
@@ -4545,7 +4783,34 @@ async def _record_static_router_membership(session, model, instances):
             break
     pd_membership.record(
         model.id,
-        pd_membership.MembershipOutcome(ok=ok, reason=None if ok else reason),
+        _with_encoder_wait(
+            pd_membership.MembershipOutcome(ok=ok, reason=None if ok else reason),
+            encoder_reason,
+        ),
+    )
+
+
+def _with_encoder_wait(
+    outcome: "pd_membership.MembershipOutcome", encoder_reason: Optional[str]
+) -> "pd_membership.MembershipOutcome":
+    """Hold the group back while SGLang Encoders are still being registered.
+
+    The P/D outcome is kept underneath rather than replaced: its stale-member
+    reason and, above all, its `unreadable` streak are what the router
+    restart path reads, and an Encoder wait says nothing about whether the
+    router itself answers.
+    """
+    if not encoder_reason:
+        return outcome
+    return pd_membership.MembershipOutcome(
+        ok=False,
+        reason="; ".join(
+            reason for reason in (encoder_reason, outcome.reason) if reason
+        ),
+        registered=outcome.registered,
+        unreadable=outcome.unreadable,
+        unreadable_router_ids=outcome.unreadable_router_ids,
+        retry_encoder_registration=True,
     )
 
 
@@ -4561,35 +4826,99 @@ async def _reconcile_router_membership(
     Router transport failures are recorded and retried on the next pass.
     Database lookup errors propagate so the caller can roll back its transaction.
     """
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd_mode_catalog import pd_mode_for_model
 
     if model.disaggregation is None:
         pd_membership.forget(model.id)
         return
 
     from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
-    from gpustack.server.pd_router_membership import (
-        membership_policy,
-        router_worker_ips,
-    )
+    from gpustack.server.pd_router_membership import membership_policy
+
+    mode = pd_mode_for_model(model)
+    # An Encoder still waiting for registration keeps the group out of
+    # RUNNING, but does not stop the P/D side from being reconciled: a stale
+    # Prefill or Decode must still leave the router, and the router's own
+    # read-back is what the restart streak is measured on.
+    encoder_reason = None
+    if (
+        model.disaggregation.topology == "epd"
+        and mode
+        and mode.name in ("sglang-mooncake", "sglang-nixl")
+    ):
+        from gpustack.server.sglang_epd import reconcile_sglang_encoders
+
+        encoder_reason = await reconcile_sglang_encoders(
+            session, model, instances, _router_dial
+        )
+    if mode and mode.router and mode.router.adapter == "motor_v1":
+        from gpustack.server.motor_membership import reconcile_motor_router
+
+        await reconcile_motor_router(session, model, instances, _router_dial)
+        return
 
     backend = await router_backend_definition(session, model, cached=True)
     policy = membership_policy(model, backend)
     if policy == PDRouterMembershipUpdateEnum.RESTART:
-        await _record_static_router_membership(session, model, instances)
+        await _record_static_router_membership(
+            session, model, instances, backend, encoder_reason=encoder_reason
+        )
         return
     if policy == PDRouterMembershipUpdateEnum.MANUAL:
-        pd_membership.forget(model.id)
+        if encoder_reason:
+            pd_membership.record(
+                model.id,
+                _with_encoder_wait(
+                    pd_membership.MembershipOutcome(ok=True), encoder_reason
+                ),
+            )
+        else:
+            pd_membership.forget(model.id)
         return
 
+    await _reconcile_dynamic_router_membership(
+        session, model, instances, mode, encoder_reason=encoder_reason
+    )
+
+
+async def _router_membership_due(
+    session: AsyncSession, model: Model
+) -> Optional[float]:
+    if (
+        model.replicas == 0
+        or model.disaggregation is None
+        or model.deleted_at is not None
+    ):
+        return None
+    if model.pd_revision_state is not None:
+        instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+        members = [instance for instance in instances if instance.group_id]
+        model = await load_pd_execution_model(
+            session, model, execution_revision_id(model, members)
+        )
+    backend = await router_backend_definition(session, model, cached=True)
+    return pd_membership.reconcile_after(model, backend)
+
+
+async def _reconcile_dynamic_router_membership(
+    session: AsyncSession,
+    model: Model,
+    instances: List[ModelInstance],
+    mode,
+    encoder_reason: Optional[str] = None,
+) -> None:
+    from gpustack.server.pd_router_membership import router_worker_ips
+
     mode_name = model.disaggregation.mode.value
-    mode = get_pd_mode(mode_name)
     routers = pd_membership.router_instances(instances)
     if not routers:
         pd_membership.record(
             model.id,
-            pd_membership.MembershipOutcome(
-                ok=False, reason="no router is running yet"
+            _with_encoder_wait(
+                pd_membership.MembershipOutcome(
+                    ok=False, reason="no router is running yet"
+                ),
+                encoder_reason,
             ),
         )
         return
@@ -4612,20 +4941,36 @@ async def _reconcile_router_membership(
         for item in instances
     )
     worker_ips = await router_worker_ips(session, model.cluster_id) if managed else None
-    fingerprint = pd_membership.membership_fingerprint(
-        mode_name,
-        pd_membership.desired_members(model, instances, worker_ips),
-        routers,
-        instances=instances,
-        worker_ip_by_id=worker_ips,
+    members_by_group = defaultdict(list)
+    routers_by_group = defaultdict(list)
+    for instance in instances:
+        members_by_group[getattr(instance, "group_id", None)].append(instance)
+    for router in routers:
+        routers_by_group[getattr(router, "group_id", None)].append(router)
+
+    fingerprint = "\n".join(
+        sorted(
+            pd_membership.membership_fingerprint(
+                mode_name,
+                pd_membership.desired_members(
+                    model, members_by_group[group], worker_ips
+                ),
+                group_routers,
+                instances=members_by_group[group],
+                worker_ip_by_id=worker_ips,
+            )
+            for group, group_routers in routers_by_group.items()
+        )
     )
-    if pd_membership.settled(model.id, fingerprint):
+    # An Encoder wait has to be recorded even when the P/D side is settled.
+    if not encoder_reason and pd_membership.settled(model.id, fingerprint):
         return
 
     # Every router, and the worst outcome wins: one router with an empty
     # registry serves 503s while another serves fine, and a group is only
     # servable when the thing in front of it is.
     worst = None
+    unreadable_router_ids = []
     for router_instance in routers:
         # Per router, because both the proxy and the address belong to the
         # WORKER the router runs on: a `tunnel` worker only ever dials out, so
@@ -4635,7 +4980,9 @@ async def _reconcile_router_membership(
         # worker itself, where the address it has to use is the one the worker
         # publishes for outside access rather than the one it sees itself at.
         host, proxy, proxy_token = await _router_dial(session, router_instance)
-        address = f"{host}:{router_instance.port}"
+        address = (
+            f"{router_peer_url_host(host)}:{router_instance.port}" if host else None
+        )
         model_identity = (model.id, getattr(model, "updated_at", None))
         router_identity = (
             router_instance.id,
@@ -4645,12 +4992,12 @@ async def _reconcile_router_membership(
             getattr(router_instance, "group_id", None),
         )
         try:
-            if managed:
+            if session is not None:
                 await session.commit()
             outcome = await pd_membership.reconcile(
                 model,
                 mode,
-                instances,
+                members_by_group[router_identity[-1]],
                 address,
                 proxy=proxy,
                 proxy_token=proxy_token,
@@ -4680,12 +5027,22 @@ async def _reconcile_router_membership(
             outcome = pd_membership.MembershipOutcome(
                 ok=False, reason=f"membership reconcile raised: {e}"
             )
-        if worst is None or (worst.ok and not outcome.ok):
+        if outcome.unreadable:
+            unreadable_router_ids.append(router_instance.id)
+        if worst is None or (outcome.ok, not outcome.unreadable, not outcome.reason) < (
+            worst.ok,
+            not worst.unreadable,
+            not worst.reason,
+        ):
             worst = outcome
     if worst is not None:
-        if worst.ok:
+        worst.unreadable_router_ids = unreadable_router_ids
+        if worst.ok and not worst.reason:
             pd_membership.note_settled(model.id, fingerprint)
-        pd_membership.record(model.id, _explain_unreadable(model, worst))
+        pd_membership.record(
+            model.id,
+            _with_encoder_wait(_explain_unreadable(model, worst), encoder_reason),
+        )
 
 
 async def _persist_router_peer_snapshot(
@@ -4730,7 +5087,10 @@ async def _persist_router_peer_snapshot(
             await session.commit()
             return False
         worker_ips = await router_worker_ips(session, model.cluster_id)
-        if pd_membership.desired_member_snapshot(members, worker_ips) != snapshot:
+        group_members = [
+            member for member in members if member.group_id == current.group_id
+        ]
+        if pd_membership.desired_member_snapshot(group_members, worker_ips) != snapshot:
             await session.commit()
             return False
         if current.router_peer_snapshot != snapshot:
@@ -4792,6 +5152,7 @@ def _explain_unreadable(
     return pd_membership.MembershipOutcome(
         ok=False,
         unreadable=True,
+        unreadable_router_ids=outcome.unreadable_router_ids,
         reason=reason,
         registered=outcome.registered,
     )
@@ -4808,13 +5169,24 @@ async def _restart_unreachable_routers(
     path exists for, a member whose port changed under a router that still
     holds its previous address.
     """
-    from gpustack.schemas.models import ModelInstanceStateEnum
-
-    for instance in instances:
-        if instance.role != RoleNameEnum.ROUTER.value:
-            continue
-        if instance.state != ModelInstanceStateEnum.RUNNING:
-            continue
+    eligible = [
+        instance
+        for instance in instances
+        if instance.role == RoleNameEnum.ROUTER.value
+        and instance.state == ModelInstanceStateEnum.RUNNING
+        and instance.draining_since is None
+        and pd_membership.should_restart_router(model.id, instance.id)
+        and not legacy_pd_member_requires_preview(model, instance)
+        and (
+            instance.pd_revision_id is None or bound_member_may_launch(model, instance)
+        )
+    ]
+    if not eligible:
+        return
+    # Only the recreated routers start a fresh streak; another router still
+    # counting toward its own threshold keeps its count.
+    pd_membership.note_restart_ordered(model.id, [instance.id for instance in eligible])
+    for instance in eligible:
         logger.warning(
             "Router %s of model %s has been unreachable for %d passes; "
             "deleting it so a fresh one is created with the group's current "
@@ -4845,7 +5217,21 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     if model.deleted_at is not None:
         return False
 
+    # Any PD deployment dials its routers below, so its row can change under
+    # this pass; the intent is rechecked under the row lock before writing.
+    intent = (
+        _replica_sync_intent(model)
+        if model.disaggregation is not None
+        or model.pd_revision_state is not None
+        or model.restarting_since is not None
+        else None
+    )
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+
+    members = [i for i in instances if getattr(i, "group_id", None)]
+    runtime_model = await load_pd_execution_model(
+        session, model, execution_revision_id(model, members)
+    )
 
     # `ready_replicas` keeps its exact pre-PD meaning: a plain count of
     # RUNNING instances, router included. `exporter.py` publishes it as
@@ -4888,7 +5274,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
                 cache_reason = instance.cache_config.reason
 
     role_status: Optional[Dict[str, RoleStatus]] = None
-    if model.roles:
+    if runtime_model.roles:
         # `desired` can only come from `roles[].replicas`: an instance that was
         # never created has no state, so the ratio is not derivable from the
         # scan alone (F7 3.2). `ready` is counted per role out of the same
@@ -4904,7 +5290,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
                 ready=ready_by_role.get(role.name, 0),
                 draining=draining_by_role.get(role.name, 0),
             )
-            for role in model.roles
+            for role in runtime_model.roles
         }
 
     # Reconcile BEFORE deriving the state. A router process that is up is
@@ -4916,7 +5302,14 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     #
     # The catalog chooses API read-back or comparison with startup peers.
     # Static membership changes stay PARTIAL until a replacement router starts.
-    await _reconcile_router_membership(session, model, instances)
+    #
+    # Router reconciliation is network I/O, and Motor control runs on its own
+    # sessions that lock this Model row. So no transaction stays open across
+    # it: everything above only read, and callers commit their own writes
+    # before handing over the session.
+    if runtime_model.disaggregation is not None:
+        await session.commit()
+    await _reconcile_router_membership(session, runtime_model, instances)
 
     # The one failure a restart can fix, and only after it has persisted.
     #
@@ -4937,12 +5330,15 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     # never settled into a state anyone could inspect. With it off the group
     # stays where it failed and says why; `POST /{id}/restart` is the manual
     # way out.
-    if model.restart_on_error and pd_membership.should_restart_router(model.id):
-        pd_membership.note_restart_ordered(model.id)
+    if runtime_model.restart_on_error and pd_membership.should_restart_router(model.id):
+        if intent is not None and not await _lock_replica_sync_intent(
+            session, model, intent
+        ):
+            return False
         await _restart_unreachable_routers(session, model, instances)
 
     state, state_message = derive_model_state(
-        model,
+        runtime_model,
         ready_replicas=ready_replicas,
         instance_count=len(instances),
         role_status=role_status,
@@ -4950,7 +5346,14 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     )
 
     membership = membership_outcome_for(model.id)
-    if state == ModelStateEnum.PARTIAL and membership and not membership.ok:
+    router_role = find_role(runtime_model, RoleNameEnum.ROUTER)
+    if (
+        state == ModelStateEnum.PARTIAL
+        and membership
+        and not membership.ok
+        and router_role is not None
+        and _dependencies_ready(runtime_model, router_role, instances)
+    ):
         state_message = (
             "; ".join(
                 message for message in (state_message, membership.reason) if message
@@ -4994,6 +5397,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     if not pending_stop and (model.replicas == 0 or state == ModelStateEnum.RUNNING):
         restarting_since = None
 
+    pd_state = pd_state_after_reconcile(model, instances, state)
     if (
         model.ready_replicas != ready_replicas
         or model.state != state
@@ -5002,7 +5406,14 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         or model.stale != stale
         or model.degradations != degradations
         or model.restarting_since != restarting_since
+        or model.pd_revision_state != pd_state
     ):
+        # Router reconciliation can await network I/O. Recheck deployment
+        # intent under the parent lock before updating lifecycle fields.
+        if intent is not None and not await _lock_replica_sync_intent(
+            session, model, intent
+        ):
+            return False
         model.ready_replicas = ready_replicas
         model.state = state
         model.state_message = state_message
@@ -5010,6 +5421,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         model.stale = stale
         model.degradations = degradations
         model.restarting_since = restarting_since
+        model.pd_revision_state = pd_state
         await ModelService(session).update(model)
         updated = True
     else:
@@ -5953,7 +6365,7 @@ class WorkerController:
 
 class InferenceBackendController:
     """
-    Leader-only controller that seeds the built-in inference engines and the
+    Leader-only controller that seeds the built-in inference engines, Routers and the
     BUILTIN community-backend source, then materializes the Platform-NULL
     community backends from all enabled InferenceBackendSource rows.
 
@@ -5977,8 +6389,52 @@ class InferenceBackendController:
             ):
                 await self._reconcile()
 
+    async def _delete_retired_built_in_backends(self, session: AsyncSession):
+        retired_rows = await InferenceBackend.all_by_fields(
+            session,
+            fields={"is_built_in": True},
+            extra_conditions=[
+                func.lower(InferenceBackend.backend_name) == "kv conductor"
+            ],
+        )
+        for retired in retired_rows:
+            await retired.delete(session)
+            logger.info(
+                f"Deleted retired built-in backend {retired.backend_name} "
+                f"(id={retired.id}, owner_principal_id={retired.owner_principal_id})"
+            )
+
+    async def _clean_legacy_builtin_router_versions(
+        self, session: AsyncSession, backend: InferenceBackend
+    ):
+        versions = (
+            dict(backend.version_configs.root)
+            if backend.version_configs and backend.version_configs.root
+            else {}
+        )
+        cleaned_versions = {
+            version: config
+            for version, config in versions.items()
+            if version.endswith("-custom") or config.custom_framework
+        }
+        removed_versions = set(versions) - set(cleaned_versions)
+        if not removed_versions:
+            return
+        update_data = {
+            "version_configs": VersionConfigDict(root=cleaned_versions),
+        }
+        if backend.default_version in removed_versions:
+            update_data["default_version"] = None
+        await backend.update(session, update_data)
+        logger.info(
+            f"Cleaned legacy seeded versions {sorted(removed_versions)} "
+            f"from built-in router {backend.backend_name}"
+        )
+
     async def _init_built_in_backends(self, session: AsyncSession):
         """Initialize built-in backends in the database."""
+        await self._delete_retired_built_in_backends(session)
+
         for built_in_backend in get_built_in_backend():
             if built_in_backend.backend_name == BackendEnum.CUSTOM.value:
                 continue
@@ -6002,6 +6458,43 @@ class InferenceBackendController:
                 logger.info(
                     f"Init built-in backend {built_in_backend.backend_name} in database"
                 )
+            elif (
+                is_built_in_pd_router(backend.backend_name)
+                and backend.backend_source == BackendSourceEnum.COMMUNITY
+            ):
+                # Promote the former community sgl-router card without changing
+                # its id. That card's packaged version carried an executable
+                # name, but no Runner artifact. Real versions now come from the
+                # Runner, and separately authored image versions are retained.
+                versions = dict(backend.version_configs.root)
+                previous = versions.get('0.1.0')
+                if (
+                    backend.backend_name == 'sgl-router'
+                    and previous
+                    and previous.entrypoint == 'sgl-router'
+                    and not previous.image_name
+                    and previous.pd_router
+                    and previous.pd_router.compatible_with == 'sgl-router'
+                ):
+                    versions.pop('0.1.0')
+                await backend.update(
+                    session,
+                    {
+                        "is_built_in": True,
+                        "backend_source": BackendSourceEnum.BUILT_IN,
+                        "enabled": True,
+                        "description": built_in_backend.description,
+                        "version_configs": VersionConfigDict(root=versions),
+                        "default_version": None,
+                        "source_name": None,
+                        "source_type": None,
+                    },
+                )
+            elif (
+                is_built_in_pd_router(backend.backend_name)
+                and backend.backend_source == BackendSourceEnum.BUILT_IN
+            ):
+                await self._clean_legacy_builtin_router_versions(session, backend)
             elif backend.backend_source is None:
                 # Update existing backend without backend_source
                 backend.backend_source = BackendSourceEnum.BUILT_IN
@@ -6125,7 +6618,16 @@ class ModelFileController:
 
             for instance in file.instances + file.draft_instances:
                 async with async_session() as session:
-                    await sync_instance_files_state(session, instance, [file])
+                    if (
+                        instance.role == "router"
+                        and instance.pd_revision_id is not None
+                        and instance.state == ModelInstanceStateEnum.INITIALIZING
+                    ):
+                        # Reconcile the current acquisition profile before an
+                        # event from an older linked file can advance this attempt.
+                        await ensure_instance_model_file(session, instance)
+                    else:
+                        await sync_instance_files_state(session, instance, [file])
         except Exception as e:
             logger.error(f"Failed to reconcile model file {file.id}: {e}")
 
@@ -6393,7 +6895,7 @@ def _is_draft_model_file(file: ModelFile, instance: ModelInstance) -> bool:
     """
     Check if the model file is the draft model file for the given model instance.
     """
-    if not instance.draft_model_source:
+    if file.tokenizer_only or not instance.draft_model_source:
         return False
 
     if file.model_source_index == instance.draft_model_source.model_source_index:
@@ -6502,13 +7004,15 @@ async def _promote_to_starting_if_complete(
         instance.resolved_path = _first_resolved_path(
             instance.model_files, exclude_lora=True
         )
-    if instance.draft_model_source and not instance.draft_model_resolved_path:
-        instance.draft_model_resolved_path = _first_resolved_path(
-            instance.draft_model_files
-        )
-    mounted, lora_skipped = await _build_mounted_loras_payload(session, instance)
-    if mounted is not None:
-        instance.mounted_loras = mounted
+    lora_skipped = []
+    if not any(file.tokenizer_only for file in instance.model_files or []):
+        if instance.draft_model_source and not instance.draft_model_resolved_path:
+            instance.draft_model_resolved_path = _first_resolved_path(
+                instance.draft_model_files
+            )
+        mounted, lora_skipped = await _build_mounted_loras_payload(session, instance)
+        if mounted is not None:
+            instance.mounted_loras = mounted
     instance.state = ModelInstanceStateEnum.STARTING
     instance.state_message = "; ".join(lora_skipped) if lora_skipped else ""
     return True
@@ -6774,6 +7278,14 @@ def _download_completed(instance: Optional[ModelInstance]) -> bool:
 
     if not instance.model_files and not instance.draft_model_source:
         return False
+
+    if any(file.tokenizer_only for file in instance.model_files or []):
+        return all(
+            file.tokenizer_only
+            and file.state == ModelFileStateEnum.READY
+            and file.resolved_paths
+            for file in instance.model_files
+        )
 
     for model_file in instance.model_files or []:
         if model_file.state != ModelFileStateEnum.READY:

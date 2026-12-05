@@ -1,10 +1,19 @@
 import shlex
 from datetime import datetime
 from enum import Enum
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple, Union
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
-from pydantic import BaseModel, Field, RootModel, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    ValidationInfo,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import (
     JSON,
     Column,
@@ -19,10 +28,50 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
 from gpustack.mixins import BaseModelMixin
+from gpustack.schemas.pd_modes import PDPortSpec
+from gpustack.schemas.role_images import RoleImageTarget
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.utils.template import deployment_variables, render
 from .common import pydantic_column_type, PaginatedList
 from .models import BackendEnum, BackendSourceEnum, Model
+
+KV_CONDUCTOR_TUNING = {
+    '--maintenance-interval-secs': '30',
+    '--pending-ttl-secs': '60',
+    '--content-ttl-secs': '300',
+    '--offload-ttl-secs': '600',
+}
+
+SGLANG_ROUTER_FAMILY = 'SGLang Router'
+SGLANG_ROUTER_PROGRAMS = ('sgl-router', 'SGLang Model Gateway')
+
+_BUILT_IN_PD_ROUTERS = {
+    'vLLM Router': 'Official standalone vLLM Router for compatible P/D and E/P/D recipes.',
+    'sgl-router': 'Native SGLang Router from a compatible SGLang Runner.',
+    'SGLang Model Gateway': 'SGLang Model Gateway from a compatible SGLang Runner.',
+    'MindIE-Motor': 'Managed ARM64 CPU Coordinator for Ascend Mooncake P/D deployments.',
+}
+_BUILT_IN_PD_ROUTER_NAMES = frozenset(name.casefold() for name in _BUILT_IN_PD_ROUTERS)
+
+
+def is_built_in_pd_router(backend_name: Optional[str]) -> bool:
+    return is_sglang_router_family(backend_name) or bool(
+        backend_name and backend_name.casefold() in _BUILT_IN_PD_ROUTER_NAMES
+    )
+
+
+def is_pd_router_backend(backend_name: Optional[str], version_configs=None) -> bool:
+    if is_built_in_pd_router(backend_name):
+        return True
+    versions = getattr(version_configs, 'root', version_configs) or []
+    configs = list(versions.values()) if isinstance(versions, dict) else versions
+    return any(getattr(config, 'pd_router', None) is not None for config in configs)
+
+
+def is_sglang_router_family(backend_name: Optional[str]) -> bool:
+    return bool(
+        backend_name and backend_name.casefold() == SGLANG_ROUTER_FAMILY.casefold()
+    )
 
 
 class ParameterFormatEnum(str, Enum):
@@ -40,6 +89,60 @@ class ContainerEnvConfig(BaseModel):
     shm_size_gib: float = 10.0
 
 
+class CommonParameterHint(BaseModel):
+    flag: str = Field(pattern=r'^-{1,2}[\w-]+$')
+    options: Optional[List[str]] = None
+    value_type: Optional[Literal['string', 'int', 'float', 'bool']] = None
+    min: Optional[float] = None
+    max: Optional[float] = None
+    description: Optional[str] = None
+
+
+CommonParameter = Union[str, CommonParameterHint]
+
+
+class RouterBackendConfig(BaseModel):
+    compatible_with: Optional[
+        Literal['vLLM Router', 'SGLang Model Gateway', 'sgl-router', 'MindIE-Motor']
+    ] = None
+    upstream_version: Optional[str] = None
+
+    @model_validator(mode='after')
+    def require_upstream_version(self) -> 'RouterBackendConfig':
+        if self.compatible_with and not self.upstream_version:
+            raise ValueError('upstream_version is required when compatible_with is set')
+        return self
+
+
+class BackendBundle(BaseModel):
+    version: str
+    entrypoint: Optional[str] = None
+    invocation: Optional[str] = None
+
+
+class MotorKVConductorConfig(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    version: Optional[str] = None
+    image_name: Optional[str] = None
+    entrypoint: Optional[str] = None
+    run_command: Optional[str] = None
+    default_backend_param: Optional[List[str]] = None
+    env: Optional[Dict[str, str]] = None
+
+
+def _allows_kv_conductor(
+    backend_name: Optional[str], config: 'VersionConfig'
+) -> bool:
+    return bool(
+        (backend_name and backend_name.casefold() == 'mindie-motor')
+        or (
+            config.pd_router is not None
+            and config.pd_router.compatible_with == 'MindIE-Motor'
+        )
+    )
+
+
 class VersionConfig(BaseModel):
     """
     Configuration for a specific version of an inference backend.
@@ -54,16 +157,32 @@ class VersionConfig(BaseModel):
     """
 
     image_name: Optional[str] = Field(None)
+    role_images: Optional[List[RoleImageTarget]] = None
     run_command: Optional[str] = Field(None)
     entrypoint: Optional[str] = Field(None)
     built_in_frameworks: Optional[List[str]] = Field(None)
     custom_framework: Optional[str] = Field(None)
     env: Optional[Dict[str, str]] = Field(None)
+    ports: Optional[List[PDPortSpec]] = None
+    capabilities: Optional[List[str]] = None
+    bundles: Optional[Dict[str, Union[str, BackendBundle]]] = None
+    pd_router: Optional[RouterBackendConfig] = None
+    kv_conductor: Optional[MotorKVConductorConfig] = None
+    default_backend_param: Optional[List[str]] = None
+    common_parameters: Optional[List[CommonParameter]] = None
+    health_check_path: Optional[str] = None
     # Per-version source origin: which managed source produced this version
     # (FILE-yaml / URL / BUILTIN). None for user-added versions and packaged
     # runner-catalog versions the UI renders without a badge.
     source_name: Optional[str] = Field(None)
     source_type: Optional[SourceTypeEnum] = Field(None)
+
+    @model_validator(mode='after')
+    def check_ports(self) -> 'VersionConfig':
+        names = [port.name for port in self.ports or []]
+        if len(names) != len(set(names)):
+            raise ValueError('version port names must be unique')
+        return self
 
 
 class VersionConfigDict(RootModel[Dict[str, VersionConfig]]):
@@ -150,8 +269,8 @@ class InferenceBackendBase(SQLModel):
         sa_column=Column(JSON), default=None
     )
     parameter_format: Optional[ParameterFormatEnum] = SQLField(default=None)
-    common_parameters: Optional[List[str]] = SQLField(
-        sa_column=Column(JSON), default=None
+    common_parameters: Optional[List[CommonParameter]] = SQLField(
+        sa_column=Column(pydantic_column_type(List[CommonParameter])()), default=None
     )
 
     @field_validator("backend_family")
@@ -173,13 +292,16 @@ class InferenceBackendBase(SQLModel):
         and available version configs.
 
         Logic:
-        - If requested/default version exists in version_configs, return it.
+        - If a version is requested, return it only when it exists.
+        - If the default version exists in version_configs, return it.
         - If using a non-built-in backend and version_configs exist, return the latest version
           (by compare_versions, falling back to lexicographical sort).
         - Otherwise, return None.
         """
         version_configs_dict = self.version_configs.root
-        target_version = version or self.default_version
+        if version is not None:
+            return version if version in version_configs_dict else None
+        target_version = self.default_version
 
         # 1) Requested/default version exists
         if target_version in version_configs_dict:
@@ -187,21 +309,25 @@ class InferenceBackendBase(SQLModel):
 
         # 2) For non-built-in backends, auto-select the latest available version
         if version_configs_dict and not self.is_built_in:
-            try:
-                version_list = list(version_configs_dict.keys())
-                latest_version = version_list[0]
-                for ver in version_list[1:]:
-                    if compare_versions(ver, latest_version) > 0:
-                        latest_version = ver
-                return latest_version
-            except Exception:
-                sorted_versions = sorted(version_configs_dict.keys())
-                return sorted_versions[-1] if sorted_versions else None
+            return self._latest_configured_version()
 
         # 3) No suitable version found
         return None
 
-    def get_version_config(self, version: Optional[str] = None) -> (VersionConfig, str):
+    def _latest_configured_version(self) -> str:
+        versions = iter(self.version_configs.root)
+        latest = next(versions)
+        try:
+            for version in versions:
+                if compare_versions(version, latest) > 0:
+                    latest = version
+        except Exception:
+            return max(self.version_configs.root)
+        return latest
+
+    def get_version_config(
+        self, version: Optional[str] = None
+    ) -> Tuple[VersionConfig, str]:
         """
         Get configuration for a specific version.
 
@@ -221,10 +347,29 @@ class InferenceBackendBase(SQLModel):
             )
         return self.version_configs.root[target_version], target_version
 
+    def _get_runtime_version_config(
+        self, version: Optional[str]
+    ) -> Tuple[VersionConfig, str]:
+        """Resolve live engine configuration for deployments without a bound plan."""
+        try:
+            return self.get_version_config(version or None)
+        except KeyError:
+            configs = self.version_configs.root
+            # Legacy custom and community engines keep launching when a catalog
+            # refresh removes a version. PD role artifacts keep explicit pins.
+            if (
+                not version
+                or not configs
+                or self.is_built_in
+                or is_built_in_pd_router(self.backend_name)
+                or any(config.pd_router for config in configs.values())
+            ):
+                raise
+            resolved = self._latest_configured_version()
+            return configs[resolved], resolved
+
     def get_run_command(self, version: Optional[str] = None) -> str:
-        if not version:
-            version = self.default_version
-        version_config, _ = self.get_version_config(version)
+        version_config, _ = self._get_runtime_version_config(version)
         return version_config.run_command or self.default_run_command
 
     def get_backend_env(self, version: Optional[str] = None):
@@ -237,7 +382,7 @@ class InferenceBackendBase(SQLModel):
                 env_dict[k] = v
         if version:
             try:
-                version_config, _ = self.get_version_config(version)
+                version_config, _ = self._get_runtime_version_config(version)
                 if version_config.env:
                     for k, v in version_config.env.items():
                         env_dict[k] = v
@@ -295,7 +440,7 @@ class InferenceBackendBase(SQLModel):
             return None
         try:
             # Resolve concrete version and fetch its configuration
-            version_config, _ = self.get_version_config(version)
+            version_config, _ = self._get_runtime_version_config(version)
         except KeyError:
             # Version not found or cannot be resolved
             return None
@@ -320,7 +465,7 @@ class InferenceBackendBase(SQLModel):
             return "", ""
         try:
             # Resolve concrete version and fetch its configuration
-            version_config, version = self.get_version_config(version)
+            version_config, version = self._get_runtime_version_config(version)
         except KeyError:
             # Version not found or cannot be resolved
             return "", ""
@@ -355,13 +500,16 @@ class InferenceBackend(InferenceBackendBase, BaseModelMixin, table=True):
         await delete_cache_by_key(evaluation_defaults_revision)
 
 
-class VersionListItem(BaseModel):
-    run_command: Optional[str] = Field(None)
+class VersionListItem(VersionConfig):
     version: str = Field(...)
     is_deprecated: bool = Field(default=False)
-    env: Optional[Dict[str, str]] = Field(None)
-    source_name: Optional[str] = Field(None)
-    source_type: Optional[SourceTypeEnum] = Field(None)
+
+
+class SGLangRouterProgram(BaseModel):
+    backend_name: str
+    versions: List[VersionListItem]
+    id: Optional[int] = None
+    owner_principal_id: Optional[int] = None
 
 
 class InferenceBackendListItem(BaseModel):
@@ -384,9 +532,19 @@ class InferenceBackendListItem(BaseModel):
     backend_source: Optional[BackendSourceEnum] = Field(None)
     default_env: Optional[Dict[str, str]] = Field(None)
     parameter_format: Optional[ParameterFormatEnum] = Field(None)
-    common_parameters: Optional[List[str]] = Field(None)
+    common_parameters: Optional[List[CommonParameter]] = Field(None)
     source_name: Optional[str] = Field(None)
     source_type: Optional[SourceTypeEnum] = Field(None)
+    router_programs: Optional[List[SGLangRouterProgram]] = None
+
+    @computed_field
+    @property
+    def backend_kind(self) -> Literal['engine', 'router']:
+        return (
+            'router'
+            if is_pd_router_backend(self.backend_name, self.versions)
+            else 'engine'
+        )
 
 
 class InferenceBackendResponse(BaseModel):
@@ -397,10 +555,23 @@ class InferenceBackendResponse(BaseModel):
 
 # CRUD API Models
 class InferenceBackendCreate(InferenceBackendBase):
-    pass
+    @model_validator(mode='after')
+    def validate_version_configs(self) -> 'InferenceBackendCreate':
+        versions = self.version_configs.root
+        if any(config.role_images is not None for config in versions.values()):
+            raise ValueError('Role image metadata is managed by the built-in catalog')
+        for version, config in versions.items():
+            if config.kv_conductor is not None and not _allows_kv_conductor(
+                self.backend_name, config
+            ):
+                raise ValueError(
+                    f"version_configs.{version}.kv_conductor is only supported for "
+                    "MindIE-Motor or PD routers compatible with MindIE-Motor"
+                )
+        return self
 
 
-class InferenceBackendUpdate(InferenceBackendBase):
+class InferenceBackendUpdate(InferenceBackendCreate):
     pass
 
 
@@ -410,6 +581,16 @@ class InferenceBackendPublic(InferenceBackendBase):
     updated_at: Optional[datetime]
     built_in_version_configs: Optional[Dict[str, VersionConfig]] = {}
     framework_index_map: Optional[Dict[str, List[str]]] = {}
+    router_programs: Optional[List[SGLangRouterProgram]] = None
+
+    @computed_field
+    @property
+    def backend_kind(self) -> Literal['engine', 'router']:
+        configs = {
+            **(self.built_in_version_configs or {}),
+            **(self.version_configs.root if self.version_configs else {}),
+        }
+        return 'router' if is_pd_router_backend(self.backend_name, configs) else 'engine'
 
 
 InferenceBackendsPublic = PaginatedList[InferenceBackendPublic]
@@ -425,6 +606,31 @@ def get_built_in_backend() -> List[InferenceBackend]:
         ),
         InferenceBackend(backend_name=BackendEnum.VOX_BOX.value, is_built_in=True),
         InferenceBackend(backend_name=BackendEnum.CUSTOM.value, is_built_in=True),
+        *[
+            InferenceBackend(
+                backend_name=name,
+                is_built_in=True,
+                description=description,
+                default_backend_param=None,
+                common_parameters=(
+                    [
+                        CommonParameterHint(
+                            flag='--log-level',
+                            options=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+                        ),
+                        CommonParameterHint(
+                            flag='--kv-affinity-hit-rate-threshold',
+                            value_type='float',
+                            min=0,
+                            max=1,
+                        ),
+                    ]
+                    if name == 'MindIE-Motor'
+                    else None
+                ),
+            )
+            for name, description in _BUILT_IN_PD_ROUTERS.items()
+        ],
     ]
 
 
@@ -436,6 +642,7 @@ def built_in_backend_names_by_service() -> Dict[str, str]:
         backend.backend_name.lower(): backend.backend_name
         for backend in get_built_in_backend()
         if backend.backend_name != BackendEnum.CUSTOM.value
+        and not is_built_in_pd_router(backend.backend_name)
     }
 
 
@@ -469,7 +676,10 @@ async def deployed_backend_versions(
 
 def is_built_in_backend(backend_name: Optional[str]) -> bool:
     """
-    Check if a backend is a built-in backend.
+    Check if a backend is a built-in model engine or the legacy Custom stub.
+
+    Router families use recipe resolution and are never dispatched as model
+    engines by the Worker.
 
     Args:
         backend_name: The name of the backend to check
@@ -480,11 +690,9 @@ def is_built_in_backend(backend_name: Optional[str]) -> bool:
     if not backend_name:
         return False
 
-    built_in_backends = get_built_in_backend()
-    built_in_backend_names = {
-        backend.backend_name.lower() for backend in built_in_backends
+    return backend_name.casefold() in {
+        backend.value.casefold() for backend in BackendEnum
     }
-    return backend_name.lower() in built_in_backend_names
 
 
 def is_custom_backend(backend_name: Optional[str]) -> bool:

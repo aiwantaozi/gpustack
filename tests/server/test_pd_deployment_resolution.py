@@ -550,9 +550,11 @@ def test_preview_token_is_bound_to_scope_facts_and_input(config, monkeypatch):
     monkeypatch.setattr(resolver.time, 'time', lambda: 1000)
     model = deployment()
     model.env = {'USER_CREDENTIAL': 'secret-value'}
-    plan = resolver.resolve_pd_deployment(model, {'nvidia'}, {}, {}).plan
-    plan = PDDeploymentPlan.model_validate(plan.model_dump(mode='json'))
-    scope = dict(owner_principal_id=1, cluster_id=2, model_id=3)
+    resolved = resolver.resolve_pd_deployment(model, {'nvidia'}, {}, {})
+    plan = PDDeploymentPlan.model_validate(resolved.plan.model_dump(mode='json'))
+    scope = dict(
+        owner_principal_id=1, cluster_id=2, model_id=3, resolution=resolved
+    )
     token = resolver.prepare_pd_preview_token(model, plan, **scope)
     assert 'secret-value' not in token
     assert resolver.verify_pd_preview_token(token, model, plan, **scope)
@@ -2391,3 +2393,67 @@ def test_available_features_reflects_actual_catalog_and_router_support():
     )
     assert ascend_res.plan is not None
     assert ascend_res.available_features == ["kv_event_routing"]
+
+
+def test_preview_token_requires_explicit_resolution_without_global_fallback(
+    config, monkeypatch
+):
+    from gpustack.server import pd_mode_resolver as resolver
+
+    assert not hasattr(resolver, "_PLAN_RESOLUTIONS")
+    monkeypatch.setattr(resolver.time, "time", lambda: 1000)
+    model = deployment()
+    resolved = resolver.resolve_pd_deployment(model, {"nvidia"}, {}, {})
+    plan = resolved.plan
+
+    with pytest.raises(TypeError):
+        resolver.prepare_pd_preview_token(
+            model, plan, owner_principal_id=1, cluster_id=2
+        )
+    with pytest.raises(ValueError, match="resolution is required"):
+        resolver.prepare_pd_preview_token(
+            model, plan, owner_principal_id=1, cluster_id=2, resolution=None
+        )
+    token = resolver.prepare_pd_preview_token(
+        model, plan, owner_principal_id=1, cluster_id=2, resolution=resolved
+    )
+    with pytest.raises(ValueError, match="resolution is required"):
+        resolver.verify_pd_preview_token(
+            token, model, plan, owner_principal_id=1, cluster_id=2, resolution=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_load_pd_deployment_resolution_handles_invalid_conductor_selector(
+    monkeypatch,
+):
+    from gpustack.schemas.models import RoleSpec
+    from gpustack.server import pd_mode_resolver as resolver
+
+    draft = deployment()
+    draft.roles.append(RoleSpec(name="kv-conductor", replicas=1))
+    monkeypatch.setattr(resolver.Worker, "all_by_fields", AsyncMock(return_value=[]))
+    monkeypatch.setattr(resolver, "_visible_pd_backends", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        resolver.RunnerOverrideEntry, "all_by_fields", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        resolver, "active_role_images", AsyncMock(return_value=SimpleNamespace(images=[]))
+    )
+
+    real_workers_for_role = resolver._workers_for_role
+
+    def fail_on_conductor(model_spec, role, workers):
+        if role.name == "kv-conductor":
+            raise ValueError("Invalid GPU selector on kv-conductor")
+        return real_workers_for_role(model_spec, role, workers)
+
+    monkeypatch.setattr(resolver, "_workers_for_role", fail_on_conductor)
+
+    result = await resolver.load_pd_deployment_resolution(
+        None, draft, owner_principal_id=1, cluster_id=2
+    )
+    assert result.plan is None
+    assert result.status == "mismatch"
+    assert result.reasons[0].code == "invalid_gpu_selector"
+    assert "kv-conductor" in result.reasons[0].message

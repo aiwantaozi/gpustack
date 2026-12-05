@@ -285,7 +285,11 @@ def public_pd_plan(data: Optional[Dict[str, Any]]) -> Optional[PDPlanSummary]:
 
 
 async def pd_revision_status(
-    session: AsyncSession, model: Model, *, include_legacy: bool = False
+    session: AsyncSession,
+    model: Model,
+    *,
+    include_legacy: bool = False,
+    for_update: bool = False,
 ) -> Optional[PDRevisionStatus]:
     """Use only history metadata in the deployment's own model scope."""
     state = model.pd_revision_state
@@ -312,6 +316,8 @@ async def pd_revision_status(
     )
     if require_saved_plan:
         statement = statement.where(ModelRevision.plan.is_not(None))
+    if for_update:
+        statement = statement.with_for_update()
     revisions = dict((await session.exec(statement)).all())
     if require_saved_plan and not revisions:
         return None

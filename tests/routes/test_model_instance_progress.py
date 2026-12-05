@@ -765,15 +765,21 @@ async def test_bound_registration_reads_launch_revision_with_pending_edits(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("binding", ["migrated", "bound", "superseded"])
-async def test_pd_instance_replacement_obeys_the_current_execution_binding(
-    report_api, monkeypatch, binding
+@pytest.mark.parametrize("binding", ["migrated", "bound", "superseded", "orphan_group"])
+@pytest.mark.parametrize("principal", [PrincipalType.USER, PrincipalType.SYSTEM])
+async def test_pd_instance_delete_allows_bound_old_gen_and_legacy_unbound_members(
+    report_api, monkeypatch, binding, principal
 ):
     api = report_api
+    api.ctx.user.kind = principal
+    if principal == PrincipalType.USER:
+        api.ctx.is_platform_admin = True
+        api.ctx.scoped_cluster_id = None
     model = _legacy_pd_api_model(api, monkeypatch, migrated=binding == "migrated")
     api.instance.state = ModelInstanceStateEnum.RUNNING
     if binding != "migrated":
         api.instance.pd_revision_id = 11
+        api.instance.group_id = "1-prior" if binding == "orphan_group" else "1-v1"
         model.pd_revision_state = PDRevisionState(
             running_revision_id=11,
             target_revision_id=12 if binding == "superseded" else None,
@@ -788,8 +794,8 @@ async def test_pd_instance_replacement_obeys_the_current_execution_binding(
     ) as client:
         response = await client.delete("/model-instances/7")
 
-    assert response.status_code == (200 if binding == "bound" else 409), response.text
-    assert api.service.delete.await_count == int(binding == "bound")
+    assert response.status_code == 200, response.text
+    api.service.delete.assert_awaited_once_with(api.instance)
     stale.assert_not_awaited()
 
 

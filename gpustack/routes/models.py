@@ -3014,7 +3014,7 @@ async def _persist_deployments(
                 plan_options["plan"] = await confirm_pd_plan(
                     session,
                     item.pd_draft,
-                    await pd_commit_context(session, item.existing),
+                    await pd_commit_context(session, item.existing, for_update=True),
                     owner_principal_id=target_org_id,
                     cluster_id=item.pd_draft.cluster_id,
                     model_id=item.existing.id if item.existing else None,
@@ -3106,6 +3106,14 @@ async def update_model(
     session: SessionDep, ctx: TenantContextDep, id: int, model_in: ModelUpdate
 ):
     pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
+    if (
+        model_in.pd_plan_commit is not None
+        and getattr(getattr(ctx, "user", None), "kind", None) != PrincipalType.SYSTEM
+        and hasattr(session, "rollback")
+    ):
+        # End any implicit read transaction opened by the pre-lock probe so
+        # MySQL REPEATABLE READ begins a fresh MVCC snapshot at lock_model.
+        await session.rollback()
     model = await lock_model(session, ctx, id)
     options = {"pd_probe": pd_probe} if pd_probe is not None else {}
     return await save_model_update(session, ctx, model, model_in, **options)
@@ -3121,6 +3129,7 @@ async def save_model_update(
     restart: bool = False,
     pd_probe: Optional[PDModelProbe] = None,
     preserve_baseline_recipe_revision: bool = True,
+    pd_resolve_deployment: Optional[ModelSpecBase] = None,
 ) -> Model:
     """Apply a validated edit and its history atomically; the parent is locked."""
     try:
@@ -3137,6 +3146,11 @@ async def save_model_update(
             **(
                 {"preserve_baseline_recipe_revision": False}
                 if not preserve_baseline_recipe_revision
+                else {}
+            ),
+            **(
+                {"pd_resolve_deployment": pd_resolve_deployment}
+                if pd_resolve_deployment is not None
                 else {}
             ),
         }
@@ -3357,6 +3371,7 @@ async def _confirm_pd_model_update(
     *,
     pd_probe: Optional[PDModelProbe] = None,
     preserve_baseline_recipe_revision: bool = True,
+    pd_resolve_deployment: Optional[ModelSpecBase] = None,
 ) -> Optional[PDDeploymentPlan]:
     if model_in.pd_plan_commit is None:
         if (
@@ -3391,14 +3406,6 @@ async def _confirm_pd_model_update(
         raise ConflictException(
             message="Stop the PD deployment before changing its cluster."
         )
-    confirm_options = {
-        **({"probe": pd_probe} if pd_probe is not None else {}),
-        **(
-            {"preserve_baseline_recipe_revision": False}
-            if not preserve_baseline_recipe_revision
-            else {}
-        ),
-    }
     effective = effective_model_spec(model_in, model)
     if effective.distributed_inference_across_workers is None:
         from gpustack.utils.inference_backend import resolve_backend_family_name
@@ -3412,10 +3419,37 @@ async def _confirm_pd_model_update(
             )
         )
         _default_distributed_inference(model_in, effective, family, model)
+    resolve_deployment = None
+    if pd_resolve_deployment is not None:
+        resolve_deployment = effective_model_spec(pd_resolve_deployment, model)
+        if (
+            resolve_deployment.distributed_inference_across_workers is None
+            and effective.distributed_inference_across_workers is not None
+        ):
+            resolve_deployment = resolve_deployment.model_copy(
+                update={
+                    "distributed_inference_across_workers": (
+                        effective.distributed_inference_across_workers
+                    )
+                }
+            )
+    confirm_options = {
+        **({"probe": pd_probe} if pd_probe is not None else {}),
+        **(
+            {"preserve_baseline_recipe_revision": False}
+            if not preserve_baseline_recipe_revision
+            else {}
+        ),
+        **(
+            {"resolve_deployment": resolve_deployment}
+            if resolve_deployment is not None
+            else {}
+        ),
+    }
     return await confirm_pd_plan(
         session,
         effective,
-        await pd_commit_context(session, model),
+        await pd_commit_context(session, model, for_update=True),
         owner_principal_id=model.owner_principal_id,
         cluster_id=cluster_id,
         model_id=model.id,

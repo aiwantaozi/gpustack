@@ -91,6 +91,8 @@ async def preserved_baseline_recipe_revision(
     session: Optional[AsyncSession],
     deployment: ModelSpecBase,
     model_id: Optional[int],
+    *,
+    for_update: bool = False,
 ) -> Optional[int]:
     """Return the saved plan's recipe_revision when recipe-matching inputs are unchanged."""
     disagg = deployment.disaggregation
@@ -102,7 +104,7 @@ async def preserved_baseline_recipe_revision(
         or disagg.recipe_revision is not None
     ):
         return None
-    latest = await latest_revision(session, model_id, for_update=False)
+    latest = await latest_revision(session, model_id, for_update=for_update)
     if latest is None or not latest.plan or not latest.spec:
         return None
     try:
@@ -128,9 +130,13 @@ async def deployment_with_preserved_recipe_revision(
     session: Optional[AsyncSession],
     deployment: ModelSpecBase,
     model_id: Optional[int],
+    *,
+    for_update: bool = False,
 ) -> ModelSpecBase:
     """Return a resolution copy pinned to the baseline recipe_revision if applicable."""
-    baseline = await preserved_baseline_recipe_revision(session, deployment, model_id)
+    baseline = await preserved_baseline_recipe_revision(
+        session, deployment, model_id, for_update=for_update
+    )
     if baseline is None:
         return deployment
     return deployment.model_copy(
@@ -143,11 +149,13 @@ async def deployment_with_preserved_recipe_revision(
 
 
 async def pd_commit_context(
-    session: AsyncSession, model: Optional[Model]
+    session: AsyncSession, model: Optional[Model], *, for_update: bool = False
 ) -> PDCommitContext:
     if model is None:
         return PDCommitContext()
-    status = await pd_revision_status(session, model, include_legacy=True)
+    status = await pd_revision_status(
+        session, model, include_legacy=True, for_update=for_update
+    )
     return PDCommitContext(
         expected_saved_revision=status.saved_revision,
         expected_running_revision=status.running_revision,
@@ -165,6 +173,7 @@ async def confirm_pd_plan(
     model_id: Optional[int] = None,
     probe: Optional[PDModelProbe] = None,
     preserve_baseline_recipe_revision: bool = True,
+    resolve_deployment: Optional[ModelSpecBase] = None,
 ) -> PDDeploymentPlan:
     """Recompute the authorized plan under the same transaction as the write."""
     commit = deployment.pd_plan_commit
@@ -175,11 +184,14 @@ async def confirm_pd_plan(
         raise ConflictException(
             message="The deployment revision changed. Refresh the PD preview."
         )
-    resolve_deployment = (
-        await deployment_with_preserved_recipe_revision(session, deployment, model_id)
-        if preserve_baseline_recipe_revision
-        else deployment
-    )
+    if resolve_deployment is None:
+        resolve_deployment = (
+            await deployment_with_preserved_recipe_revision(
+                session, deployment, model_id, for_update=True
+            )
+            if preserve_baseline_recipe_revision
+            else deployment
+        )
     resolve_options = {"probe": probe} if probe is not None else {}
     resolution = await load_pd_deployment_resolution(
         session,

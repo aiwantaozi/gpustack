@@ -230,6 +230,11 @@ def test_cpu_kubernetes_pod_keeps_the_shared_memory_limit(shm):
     assert volume.name == 'cpu-shm'
     assert volume.empty_dir.medium == 'Memory'
     assert volume.empty_dir.size_limit == shm
+    assert pod.spec.security_context.run_as_user == 1000
+    assert pod.spec.security_context.run_as_group == 1000
+    assert pod.spec.security_context.fs_group == 1000
+    assert pod.spec.security_context.fs_group_change_policy == 'OnRootMismatch'
+    assert pod.spec.security_context.run_as_non_root is True
 
 
 def test_motor_process_readiness_uses_the_management_port(monkeypatch):
@@ -369,3 +374,134 @@ def test_motor_kubernetes_failure_removes_only_launch_resources(monkeypatch, sta
         ] == ([(workload.name, f'{kind}-new')] if kind in created else [])
     if stage != 'config_map':
         assert secret_operation.call_args.args == (api.delete_namespaced_secret,)
+
+
+@pytest.mark.parametrize('deployer_kind', ['motor', 'cpu'])
+def test_docker_deployer_removes_existing_same_name_containers_before_create(
+    monkeypatch, deployer_kind
+):
+    import docker.errors
+    from gpustack_runtime.deployer import Container, WorkloadPlan
+    from gpustack_runtime.deployer.docker import DockerDeployer
+
+    from gpustack.worker.motor_deployer import CPUDockerDeployer
+
+    events = []
+    stale_run = Mock()
+    stale_run.remove.side_effect = lambda **kwargs: events.append(
+        ('remove', 'motor-1-run-0', kwargs)
+    )
+    stale_pause = Mock()
+    stale_pause.remove.side_effect = lambda **kwargs: events.append(
+        ('remove', 'motor-1-pause', kwargs)
+    )
+    existing = {
+        'motor-1-run-0': stale_run,
+        'motor-1-pause': stale_pause,
+    }
+
+    def get_container(name):
+        if name not in existing:
+            raise docker.errors.NotFound(name)
+        return existing[name]
+
+    client = Mock()
+    client.containers.get.side_effect = get_container
+    monkeypatch.setattr(
+        DockerDeployer,
+        '_create',
+        lambda self, workload: events.append(('super_create', workload.name)),
+    )
+
+    if deployer_kind == 'motor':
+        deployer = MotorDockerDeployer.__new__(MotorDockerDeployer)
+        deployer._motor_key = SecretStr('fixture-management-key')
+        deployer._motor_config = {}
+        deployer._motor_env = {}
+        deployer._tokenizer_files = {}
+    else:
+        deployer = CPUDockerDeployer.__new__(CPUDockerDeployer)
+        deployer._cpu_env = {}
+        deployer._cpu_tokenizer_directory = None
+    deployer._client = client
+
+    workload = WorkloadPlan(
+        name='motor-1',
+        containers=[Container(name='default', image='motor:test')],
+    )
+    deployer._create(workload)
+
+    assert events == [
+        ('remove', 'motor-1-run-0', {'force': True}),
+        ('remove', 'motor-1-pause', {'force': True}),
+        ('super_create', 'motor-1'),
+    ]
+
+
+def test_motor_launch_failure_logs_sanitized_root_error_and_raises_safe_message(
+    affinity_motor, tmp_path, caplog
+):
+    import logging
+
+    server, material, _, deployer = affinity_motor
+    directory = tmp_path / 'model'
+    directory.mkdir()
+    for name in ('tokenizer.json', 'tokenizer_config.json'):
+        (directory / name).write_bytes(b'{}')
+
+    secret_val = material.management_key.get_secret_value()
+
+    def failing_create(**_kwargs):
+        try:
+            raise ConnectionError(
+                'dial tcp 10.0.0.2:40003 refused with Authorization: Bearer top-secret-jwt'
+            )
+        except ConnectionError as exc:
+            raise RuntimeError(
+                f'container start failed for {secret_val} '
+                'management_key=leaked-inline-key image=motor:test'
+            ) from exc
+
+    deployer.create.side_effect = failing_create
+
+    with caplog.at_level(logging.DEBUG, logger='gpustack.worker.backends.motor'):
+        with pytest.raises(
+            RuntimeError,
+            match=r'Motor Coordinator launch failed\. Check the CPU image and runtime\.',
+        ) as raised:
+            server.start()
+
+    assert raised.value.__cause__ is None
+    assert secret_val not in str(raised.value)
+    assert 'leaked-inline-key' not in str(raised.value)
+    assert 'top-secret-jwt' not in str(raised.value)
+    state_message = server._update_model_instance.call_args.kwargs['state_message']
+    assert state_message == str(raised.value)
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    debugs = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+    ]
+    assert warnings
+    warning_text = '\n'.join(warnings)
+    assert 'RuntimeError' in warning_text
+    assert 'ConnectionError' in warning_text
+    assert 'dial tcp 10.0.0.2:40003 refused' in warning_text
+    assert 'image=motor:test' in warning_text
+    assert '[REDACTED]' in warning_text
+    assert secret_val not in warning_text
+    assert 'leaked-inline-key' not in warning_text
+    assert 'top-secret-jwt' not in warning_text
+
+    assert debugs
+    debug_text = '\n'.join(debugs)
+    assert 'Traceback' in debug_text
+    assert secret_val not in debug_text
+    assert 'leaked-inline-key' not in debug_text
+    assert 'top-secret-jwt' not in debug_text

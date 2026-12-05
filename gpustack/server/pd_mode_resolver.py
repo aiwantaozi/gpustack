@@ -29,7 +29,6 @@ import hmac
 import json
 import logging
 import time
-import weakref
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set
 
 from gpustack_runner.runner import Runner
@@ -164,58 +163,17 @@ def _digest(document: dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-_PLAN_RESOLUTIONS: Dict[int, tuple] = {}
-
-
-def _bind_plan_resolution(resolution: PDDeploymentResolution) -> None:
-    plan = resolution.plan
-    if plan is None:
-        return
-    plan_id = id(plan)
+def _resolution_signature_fields(
+    resolution: Optional[PDDeploymentResolution],
+) -> tuple[str, List[str]]:
+    if resolution is None:
+        raise ValueError("resolution is required to sign or verify a PD preview token")
     status = str(
         resolution.status.value
         if hasattr(resolution.status, 'value')
         else resolution.status
     )
-    reason_codes = sorted(reason.code for reason in resolution.reasons)
-    entry = (
-        weakref.ref(plan),
-        weakref.ref(resolution),
-        status,
-        reason_codes,
-    )
-    _PLAN_RESOLUTIONS[plan_id] = entry
-
-    def _cleanup(key=plan_id, expected=entry):
-        if _PLAN_RESOLUTIONS.get(key) is expected:
-            _PLAN_RESOLUTIONS.pop(key, None)
-
-    weakref.finalize(plan, _cleanup)
-
-
-def _resolution_signature_fields(
-    plan: PDDeploymentPlan,
-    resolution: Optional[PDDeploymentResolution] = None,
-) -> tuple[str, List[str]]:
-    if resolution is not None:
-        status = str(
-            resolution.status.value
-            if hasattr(resolution.status, 'value')
-            else resolution.status
-        )
-        return status, sorted(reason.code for reason in resolution.reasons)
-    entry = _PLAN_RESOLUTIONS.get(id(plan))
-    if entry is not None:
-        plan_ref, res_ref, status, reason_codes = entry
-        if plan_ref() is plan:
-            live = res_ref()
-            if live is not None:
-                live_status = str(
-                    live.status.value if hasattr(live.status, 'value') else live.status
-                )
-                return live_status, sorted(reason.code for reason in live.reasons)
-            return status, reason_codes
-    return 'satisfied', []
+    return status, sorted(reason.code for reason in resolution.reasons)
 
 
 def _preview_signature(
@@ -227,9 +185,9 @@ def _preview_signature(
     cluster_id: Optional[int],
     model_id: Optional[int],
     context: Optional[PDCommitContext],
-    resolution: Optional[PDDeploymentResolution] = None,
+    resolution: PDDeploymentResolution,
 ) -> str:
-    status, reason_codes = _resolution_signature_fields(plan, resolution)
+    status, reason_codes = _resolution_signature_fields(resolution)
     scope = {
         'expires': expires,
         'owner_principal_id': owner_principal_id,
@@ -257,7 +215,7 @@ def prepare_pd_preview_token(
     cluster_id: Optional[int],
     model_id: Optional[int] = None,
     context: Optional[PDCommitContext] = None,
-    resolution: Optional[PDDeploymentResolution] = None,
+    resolution: PDDeploymentResolution,
 ) -> str:
     """Sign the selected plan and input without including their values in the token."""
     expires = int(time.time()) + _TOKEN_TTL_SECONDS
@@ -283,7 +241,7 @@ def verify_pd_preview_token(
     cluster_id: Optional[int],
     model_id: Optional[int] = None,
     context: Optional[PDCommitContext] = None,
-    resolution: Optional[PDDeploymentResolution] = None,
+    resolution: PDDeploymentResolution,
 ) -> bool:
     """Verify the credential against current authorized inputs and resolution."""
     expiry, _, signature = token.partition('.')
@@ -676,7 +634,6 @@ def _has_explicit_pull_reference(role: PDResolvedRole) -> bool:
 
 def resolution_can_commit(resolution: PDDeploymentResolution) -> bool:
     """Permit any resolution that produced a runnable deployment plan."""
-    _bind_plan_resolution(resolution)
     return resolution.plan is not None
 
 
@@ -1144,7 +1101,6 @@ def resolve_pd_deployment(  # noqa: C901
         ),
         available_features=available_features,
     )
-    _bind_plan_resolution(result)
     return result
 
 
@@ -1753,11 +1709,14 @@ async def load_pd_deployment_resolution(
             )
         elif not skip_remote_probes:
             deployment = await _resolve_epd_model_facts(deployment, workers)
-    conductor_workers = (
-        _workers_for_role(deployment, conductor_role, workers)
-        if conductor_role
-        else workers
-    )
+    try:
+        conductor_workers = (
+            _workers_for_role(deployment, conductor_role, workers)
+            if conductor_role
+            else workers
+        )
+    except ValueError as exc:
+        return _failed_resolution('invalid_gpu_selector', str(exc))
     router_workers = _execution_compatible_workers(
         router_workers, PD_EXECUTION_SCHEMA_VERSION
     )
@@ -1800,7 +1759,6 @@ async def load_pd_deployment_resolution(
             result.plan, deployment, model_config=layout_config
         )
     _check_execution_workers(deployment, result, workers)
-    _bind_plan_resolution(result)
     return result
 
 

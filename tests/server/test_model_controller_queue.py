@@ -3601,3 +3601,86 @@ async def test_recovery_serializes_with_inflight_file_preparation(
     )
     assert current.resolved_path is None
     assert current.model_files == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_state", ["modified", "deleted", "unchanged"])
+async def test_lock_replica_sync_intent_rolls_back_on_mismatch(
+    monkeypatch, concurrent_state
+):
+    from gpustack.server import controllers
+
+    model = Model(
+        id=1,
+        name="m",
+        replicas=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        owner_principal_id=1,
+        cluster_id=1,
+    )
+    expected = controllers._replica_sync_intent(model)
+    if concurrent_state == "modified":
+        current = model.model_copy(update={"replicas": 0})
+    elif concurrent_state == "deleted":
+        current = None
+    else:
+        current = model.model_copy()
+
+    load = AsyncMock(return_value=current)
+    monkeypatch.setattr(Model, "one_by_id", load)
+    session = SimpleNamespace(rollback=AsyncMock())
+
+    matched = await controllers._lock_replica_sync_intent(session, model, expected)
+
+    load.assert_awaited_once_with(session, model.id, for_update=True, refresh=True)
+    if concurrent_state == "unchanged":
+        assert matched is True
+        session.rollback.assert_not_awaited()
+    else:
+        assert matched is False
+        session.rollback.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_sync_model_status_rolls_back_lock_when_intent_changes(monkeypatch):
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.server import controllers
+
+    model = Model(
+        id=1,
+        name="pd-model",
+        replicas=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        owner_principal_id=1,
+        cluster_id=1,
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="decode", replicas=1),
+            RoleSpec(name="router", replicas=1, cpu_only=True),
+        ],
+    )
+    changed = model.model_copy(update={"replicas": 0})
+    session = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+    update = AsyncMock()
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        controllers, "load_pd_execution_model", AsyncMock(return_value=model)
+    )
+    monkeypatch.setattr(controllers, "_reconcile_router_membership", AsyncMock())
+    monkeypatch.setattr(
+        controllers, "_degradation_reasons", AsyncMock(return_value=([], None))
+    )
+    monkeypatch.setattr(
+        controllers, "model_members_stale", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=changed))
+    monkeypatch.setattr(controllers.ModelService, "update", update)
+
+    updated = await controllers.sync_model_status(session, model)
+
+    assert updated is False
+    session.rollback.assert_awaited_once_with()
+    update.assert_not_awaited()

@@ -335,12 +335,14 @@ async def _control_inputs(session, model_id: int, router_id: int):
     )
 
     model = await Model.one_by_id(session, model_id, for_update=True, refresh=True)
-    router = await ModelInstance.one_by_id(
-        session, router_id, for_update=True, refresh=True
+    if model is None:
+        raise ValueError("Motor Router launch is no longer active")
+    members = await ModelInstance.all_by_field(
+        session, "model_id", model_id, refresh=True, for_update=True
     )
+    router = next((member for member in members if member.id == router_id), None)
     if (
-        model is None
-        or not control_eligible(router)
+        not control_eligible(router)
         or router.model_id != model.id
         or router.cluster_id != model.cluster_id
         or router.owner_principal_id != model.owner_principal_id
@@ -351,9 +353,6 @@ async def _control_inputs(session, model_id: int, router_id: int):
     mode = pd_mode_for_model(projected)
     if mode.router is None or mode.router.adapter != "motor_v1":
         raise ValueError("Motor Router is not bound to the managed adapter")
-    members = await ModelInstance.all_by_field(
-        session, "model_id", model_id, refresh=True, for_update=True
-    )
     ips = await router_worker_ips(session, model.cluster_id)
     features = projected.disaggregation.features
     affinity = "kv_event_routing" in features

@@ -54,7 +54,13 @@ def preview(monkeypatch, draft):
     )
     monkeypatch.setattr(pd_plan_commit, "load_pd_deployment_resolution", resolution)
     token = pd_mode_resolver.prepare_pd_preview_token(
-        draft, plan, owner_principal_id=5, cluster_id=2, model_id=7, context=context
+        draft,
+        plan,
+        owner_principal_id=5,
+        cluster_id=2,
+        model_id=7,
+        context=context,
+        resolution=resolution.return_value,
     )
     return SimpleNamespace(
         context=context,
@@ -674,3 +680,65 @@ async def test_unrelated_edit_preserves_baseline_recipe_revision_on_preview_and_
     )
     assert changed_preview.status == "satisfied", changed_preview.reasons
     assert changed_preview.plan.recipe_revision == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("for_update", [False, True])
+async def test_pd_commit_context_and_baseline_respect_for_update(
+    monkeypatch, for_update
+):
+    from sqlalchemy.dialects import mysql, postgresql
+    from gpustack.schemas.models import Model, PDRevisionState
+    from gpustack.server.model_revisions import pd_revision_status
+
+    model = Model(
+        id=9,
+        name="lock-check",
+        source="local_path",
+        local_path="/model",
+        cluster_id=2,
+        owner_principal_id=5,
+        backend="vLLM",
+        disaggregation={"mode": "vllm-nixl"},
+        pd_revision_state=PDRevisionState(running_revision_id=10),
+    )
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [(10, 3)]))
+    )
+    ctx = await pd_plan_commit.pd_commit_context(session, model, for_update=for_update)
+    assert ctx.expected_saved_revision == 3
+    assert ctx.expected_running_revision == 3
+    statement = session.exec.await_args.args[0]
+    for dialect in (mysql.dialect(), postgresql.dialect()):
+        assert ("FOR UPDATE" in str(statement.compile(dialect=dialect))) == for_update
+
+    # Also verify pd_revision_status directly accepts for_update.
+    session.exec.reset_mock()
+    status = await pd_revision_status(session, model, for_update=for_update)
+    assert status.saved_revision == 3
+    direct_stmt = session.exec.await_args.args[0]
+    for dialect in (mysql.dialect(), postgresql.dialect()):
+        assert (
+            "FOR UPDATE" in str(direct_stmt.compile(dialect=dialect))
+        ) == for_update
+
+
+@pytest.mark.asyncio
+async def test_confirm_pd_plan_locks_latest_revision_when_preserving_baseline(
+    draft, preview, monkeypatch
+):
+    fake_session = SimpleNamespace(exec=AsyncMock())
+    latest_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(pd_plan_commit, "latest_revision", latest_mock)
+
+    # Read-only preview keeps for_update=False.
+    await pd_plan_commit.preserved_baseline_recipe_revision(fake_session, draft, 7)
+    latest_mock.assert_awaited_once_with(fake_session, 7, for_update=False)
+
+    # Commit path locks latest_revision with for_update=True.
+    latest_mock.reset_mock()
+    draft.pd_plan_commit = preview.commit
+    await pd_plan_commit.confirm_pd_plan(
+        fake_session, draft, preview.context, owner_principal_id=5, cluster_id=2, model_id=7
+    )
+    latest_mock.assert_awaited_once_with(fake_session, 7, for_update=True)

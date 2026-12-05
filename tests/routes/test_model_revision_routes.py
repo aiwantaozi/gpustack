@@ -764,15 +764,20 @@ async def test_preview_catalog_update_reads_model_without_for_update_lock(
     )
     resolution = PDDeploymentResolution(status="satisfied", plan=plan)
     draft = ModelUpdate.model_validate(setup.model.model_dump())
-    resolve = AsyncMock(return_value=(setup.latest, draft, resolution))
+    resolve_draft = draft.model_copy(deep=True)
+    resolve = AsyncMock(return_value=(setup.latest, draft, resolve_draft, resolution))
     monkeypatch.setattr(routes, "resolve_catalog_update", resolve)
     monkeypatch.setattr(routes, "assert_resource_visible", lambda *_a, **_kw: None)
     monkeypatch.setattr(
         routes, "pd_commit_context", AsyncMock(return_value=None)
     )
-    monkeypatch.setattr(
-        routes, "prepare_pd_preview_token", lambda *_a, **_kw: "preview-token"
-    )
+    token_calls = []
+
+    def fake_prepare_token(*args, **kwargs):
+        token_calls.append((args, kwargs))
+        return "preview-token"
+
+    monkeypatch.setattr(routes, "prepare_pd_preview_token", fake_prepare_token)
     setup.session.exec = AsyncMock(
         return_value=SimpleNamespace(one_or_none=lambda: setup.model)
     )
@@ -782,6 +787,9 @@ async def test_preview_catalog_update_reads_model_without_for_update_lock(
     assert preview.current_revision == setup.latest.revision
     assert preview.target_recipe_revision == 2
     assert preview.resolution.preview_token == "preview-token"
+    assert len(token_calls) == 1
+    assert token_calls[0][0][0] is draft
+    assert token_calls[0][1]["resolution"] is resolution
     routes.lock_model.assert_not_awaited()
     resolve.assert_awaited_once_with(setup.session, setup.model)
     query = setup.session.exec.await_args.args[0]
@@ -804,6 +812,7 @@ async def test_apply_catalog_update_probes_before_acquiring_for_update_lock(
         layout_config_checked=True,
     )
     draft = ModelUpdate.model_validate(setup.model.model_dump())
+    resolve_draft = draft.model_copy(deep=True)
 
     async def fake_read(session, ctx, model_id):
         events.append("read_unlocked")
@@ -813,6 +822,9 @@ async def test_apply_catalog_update_probes_before_acquiring_for_update_lock(
         events.append("probe")
         return pre_probe
 
+    async def fake_rollback():
+        events.append("rollback")
+
     async def fake_lock(session, ctx, model_id):
         events.append("lock_model")
         return setup.model
@@ -821,7 +833,7 @@ async def test_apply_catalog_update_probes_before_acquiring_for_update_lock(
         events.append("resolve_catalog_update")
         assert for_update is True
         assert probe is pre_probe
-        return setup.latest, draft, None
+        return setup.latest, draft, resolve_draft, None
 
     async def fake_save(
         session,
@@ -832,13 +844,17 @@ async def test_apply_catalog_update_probes_before_acquiring_for_update_lock(
         restart=False,
         pd_probe=None,
         preserve_baseline_recipe_revision=True,
+        pd_resolve_deployment=None,
     ):
         events.append("save_model_update")
+        assert incoming is draft
+        assert pd_resolve_deployment is resolve_draft
         assert pd_probe is pre_probe
         assert restart is True
         assert preserve_baseline_recipe_revision is False
         return model
 
+    setup.session.rollback = AsyncMock(side_effect=fake_rollback)
     monkeypatch.setattr(routes, "_read_model", fake_read)
     monkeypatch.setattr(routes, "prepare_catalog_update_probe", fake_probe)
     monkeypatch.setattr(routes, "lock_model", fake_lock)
@@ -854,7 +870,256 @@ async def test_apply_catalog_update_probes_before_acquiring_for_update_lock(
     assert events == [
         "read_unlocked",
         "probe",
+        "rollback",
         "lock_model",
         "resolve_catalog_update",
         "save_model_update",
     ]
+
+
+@pytest.mark.asyncio
+async def test_update_model_rolls_back_pre_lock_probe_snapshot_before_locking(
+    setup, monkeypatch
+):
+    from gpustack.schemas.models import PDPlanCommit
+    from gpustack.server.pd_mode_resolver import PDModelProbe
+
+    events = []
+    pre_probe = PDModelProbe(
+        image_input_checked=True,
+        image_input_supported=True,
+        layout_config_checked=True,
+    )
+
+    async def fake_probe(session, ctx, model_id, incoming):
+        events.append("probe")
+        return pre_probe if incoming.pd_plan_commit is not None else None
+
+    async def fake_rollback():
+        events.append("rollback")
+
+    async def fake_lock(session, ctx, model_id):
+        events.append("lock_model")
+        return setup.model
+
+    async def fake_save(session, ctx, model, incoming, **kwargs):
+        events.append("save_model_update")
+        return model
+
+    setup.session.rollback = AsyncMock(side_effect=fake_rollback)
+    monkeypatch.setattr(model_routes, "_prepare_model_update_pd_probe", fake_probe)
+    monkeypatch.setattr(model_routes, "lock_model", fake_lock)
+    monkeypatch.setattr(model_routes, "save_model_update", fake_save)
+
+    # With pd_plan_commit: rolls back pre-lock read transaction before lock_model.
+    with_commit = ModelUpdate.model_validate(
+        {
+            **setup.model.model_dump(),
+            "pd_plan_commit": PDPlanCommit(preview_token="tok"),
+        }
+    )
+    await model_routes.update_model(setup.session, setup.ctx, 1, with_commit)
+    assert events == ["probe", "rollback", "lock_model", "save_model_update"]
+
+    # Without pd_plan_commit: no pre-lock read ran, so rollback is not called.
+    events.clear()
+    without_commit = ModelUpdate.model_validate(setup.model.model_dump())
+    await model_routes.update_model(setup.session, setup.ctx, 1, without_commit)
+    assert events == ["probe", "lock_model", "save_model_update"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_update_preview_and_apply_preserves_unpinned_auto_roles(
+    setup, monkeypatch
+):
+    from gpustack.schemas.model_revisions import PDCatalogUpdateRequest
+    from gpustack.schemas.models import PDCommitContext, PDPlanCommit, RoleSpec
+    from gpustack.schemas.pd_mode_resolution import (
+        PDDeploymentPlan,
+        PDDeploymentResolution,
+    )
+    from gpustack.server import pd_catalog_updates, pd_mode_resolver, pd_plan_commit
+
+    monkeypatch.setattr(
+        pd_mode_resolver,
+        "get_global_config",
+        lambda: SimpleNamespace(jwt_secret_key="fixture"),
+    )
+
+    # User deployed with Auto roles (unpinned backend_version and omitted router).
+    pd_model = Model(
+        id=1,
+        name="auto-pd",
+        source="local_path",
+        local_path="/model",
+        owner_principal_id=5,
+        cluster_id=7,
+        backend="vLLM",
+        distributed_inference_across_workers=True,
+        disaggregation=DisaggregationSpec(mode="vllm-nixl", topology="pd"),
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="decode", replicas=1),
+        ],
+        pd_revision_state=PDRevisionState(running_revision_id=10),
+    )
+    plan_v1 = PDDeploymentPlan.model_validate(
+        {
+            "mode": "vllm-nixl",
+            "topology": "pd",
+            "recipe_revision": 1,
+            "router": "vLLM Router",
+            "catalog_digest": "fixture",
+            "mode_spec": {"name": "vllm-nixl"},
+            "roles": {
+                "prefill": {
+                    "backend": "vLLM",
+                    "backend_version": "0.17.0",
+                    "command_source": "recipe",
+                },
+                "decode": {
+                    "backend": "vLLM",
+                    "backend_version": "0.17.0",
+                    "command_source": "recipe",
+                },
+                "router": {
+                    "backend": "vLLM Router",
+                    "backend_version": "0.1.17",
+                    "command_source": "recipe",
+                },
+            },
+        }
+    )
+    plan_v2_pinned = plan_v1.model_copy(update={"recipe_revision": 2})
+    plan_v2_unpinned = plan_v2_pinned.model_copy(
+        deep=True,
+        update={
+            "roles": {
+                **plan_v2_pinned.roles,
+                "decode": plan_v2_pinned.roles["decode"].model_copy(
+                    update={"backend_version": "0.18.0"}
+                ),
+            }
+        },
+    )
+    latest = ModelRevision(
+        id=10,
+        model_id=1,
+        revision=1,
+        spec=deployment_spec(pd_model),
+        plan=plan_v1.model_dump(mode="json"),
+    )
+    target_rev = SimpleNamespace(
+        revision=2,
+        status="active",
+        auto_select=True,
+        requires={"prefill": ">=0.16.0", "decode": ">=0.16.0", "router": ">=0.1.17"},
+        mode_spec=SimpleNamespace(backend_versions=">=0.16.0"),
+    )
+    monkeypatch.setattr(
+        pd_catalog_updates,
+        "load_pd_mode_catalog",
+        lambda: SimpleNamespace(
+            recipes={
+                "vllm-nixl": [
+                    SimpleNamespace(
+                        topology="pd",
+                        router="vLLM Router",
+                        revisions=[target_rev],
+                    )
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        pd_catalog_updates, "latest_revision", AsyncMock(return_value=latest)
+    )
+
+    # Resolver returns pinned 0.17.0 plan ONLY when the resolution input pins decode=0.17.0
+    # and router=0.1.17; if an unpinned draft were passed, it would jump to 0.18.0.
+    async def fake_load_resolution(_session, spec, **_kwargs):
+        by_name = {role.name: role for role in (spec.roles or [])}
+        if (
+            by_name.get("decode")
+            and by_name["decode"].backend_version == "0.17.0"
+            and by_name.get("router")
+            and by_name["router"].backend_version == "0.1.17"
+        ):
+            return PDDeploymentResolution(status="satisfied", plan=plan_v2_pinned)
+        return PDDeploymentResolution(status="satisfied", plan=plan_v2_unpinned)
+
+    monkeypatch.setattr(
+        pd_catalog_updates, "load_pd_deployment_resolution", fake_load_resolution
+    )
+    monkeypatch.setattr(
+        pd_plan_commit, "load_pd_deployment_resolution", fake_load_resolution
+    )
+
+    context = PDCommitContext(expected_saved_revision=1, expected_running_revision=1)
+    monkeypatch.setattr(routes, "_read_model", AsyncMock(return_value=pd_model))
+    monkeypatch.setattr(routes, "lock_model", AsyncMock(return_value=pd_model))
+    monkeypatch.setattr(routes, "pd_commit_context", AsyncMock(return_value=context))
+    monkeypatch.setattr(
+        routes, "prepare_catalog_update_probe", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        model_routes, "pd_commit_context", AsyncMock(return_value=context)
+    )
+    monkeypatch.setattr(model_routes, "assert_cluster_belongs_to_org", AsyncMock())
+    monkeypatch.setattr(
+        model_routes, "ensure_baseline", AsyncMock(return_value=latest)
+    )
+    monkeypatch.setattr(model_routes, "revoke_model_access_cache", AsyncMock())
+
+    # 1. Preview signs against unpinned draft while resolving with pinned constraints.
+    preview = await routes.preview_catalog_update(setup.session, setup.ctx, 1)
+    assert preview.target_recipe_revision == 2
+    assert preview.resolution.plan.roles["decode"].backend_version == "0.17.0"
+    assert preview.resolution.preview_token
+
+    # 2. Apply confirms the token + pinned plan and saves unpinned Auto roles!
+    saved_updates = []
+
+    async def fake_apply_update(session, ctx, model, incoming, **_kwargs):
+        saved_updates.append(incoming)
+        model.roles = incoming.roles
+        return model
+
+    recorded = {}
+
+    async def fake_record_update(session, model, before, prev, created_by, **kwargs):
+        recorded["spec"] = deployment_spec(model)
+        recorded["plan"] = kwargs.get("plan")
+        return ModelRevision(
+            id=11,
+            model_id=model.id,
+            revision=2,
+            spec=recorded["spec"],
+            plan=recorded["plan"],
+        )
+
+    monkeypatch.setattr(model_routes, "_apply_model_update", fake_apply_update)
+    monkeypatch.setattr(model_routes, "record_update", fake_record_update)
+    monkeypatch.setattr(model_routes, "_settle_pd_revision_state", AsyncMock())
+
+    body = PDCatalogUpdateRequest(
+        pd_plan_commit=PDPlanCommit(
+            preview_token=preview.resolution.preview_token, **context.model_dump()
+        ),
+        restart=False,
+    )
+    await routes.apply_catalog_update(setup.session, setup.ctx, 1, body)
+
+    assert len(saved_updates) == 1
+    # Saved Model.roles and ModelRevision.spec keep user's original unpinned Auto roles!
+    assert [role.name for role in pd_model.roles] == ["prefill", "decode"]
+    assert all(role.backend_version is None for role in pd_model.roles)
+    assert [role["name"] for role in recorded["spec"]["roles"]] == [
+        "prefill",
+        "decode",
+    ]
+    assert all(role["backend_version"] is None for role in recorded["spec"]["roles"])
+    # Recorded plan is the upgraded recipe revision 2 with pinned compatible versions!
+    assert recorded["plan"]["recipe_revision"] == 2
+    assert recorded["plan"]["roles"]["decode"]["backend_version"] == "0.17.0"
+    assert recorded["plan"]["roles"]["router"]["backend_version"] == "0.1.17"

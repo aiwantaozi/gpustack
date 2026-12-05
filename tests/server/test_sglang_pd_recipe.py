@@ -354,7 +354,7 @@ async def test_sglang_family_auto_confirms_and_freezes_concrete_program(monkeypa
     context = PDCommitContext()
     model.pd_plan_commit = PDPlanCommit(
         preview_token=pd_mode_resolver.prepare_pd_preview_token(
-            model, resolution.plan, context=context, **scope
+            model, resolution.plan, context=context, resolution=resolution, **scope
         )
     )
     monkeypatch.setattr(

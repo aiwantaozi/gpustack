@@ -207,8 +207,25 @@ class KVConductorServer:
         try:
             self._start()
         except Exception as error:
+            import traceback
+
+            from gpustack.worker.backends.motor import (
+                _format_error_chain,
+                _sanitize_error_text,
+            )
+
             message = 'KV Conductor launch failed. Check the CPU image and runtime.'
-            logger.warning('%s (%s)', message, type(error).__name__)
+            logger.warning('%s (%s)', message, _format_error_chain(error))
+            logger.debug(
+                'KV Conductor launch traceback:\n%s',
+                _sanitize_error_text(
+                    ''.join(
+                        traceback.format_exception(
+                            type(error), error, error.__traceback__
+                        )
+                    )
+                ),
+            )
             try:
                 current = self._current_start()
                 if current is not None:

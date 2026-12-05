@@ -846,20 +846,20 @@ async def test_lifecycle_preserves_defined_api_errors(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "paused,draining,stale,system,allowed",
+    "paused,draining,stale,system",
     [
-        (False, True, None, False, True),
-        (True, False, None, False, True),
-        (False, True, "group", False, False),
-        (True, False, "revision", False, False),
-        (False, True, None, True, True),
-        (True, False, None, True, True),
-        (False, True, "group", True, False),
-        (True, False, "revision", True, False),
+        (False, True, None, False),
+        (True, False, None, False),
+        (False, True, "group", False),
+        (True, False, "revision", False),
+        (False, True, None, True),
+        (True, False, None, True),
+        (False, True, "group", True),
+        (True, False, "revision", True),
     ],
 )
-async def test_delete_bound_instance_preserves_the_generation_fence(
-    monkeypatch, paused, draining, stale, system, allowed
+async def test_delete_bound_instance_allows_current_and_stale_generation_cleanup(
+    monkeypatch, paused, draining, stale, system
 ):
     from fastapi import Response
 
@@ -893,11 +893,6 @@ async def test_delete_bound_instance_preserves_the_generation_fence(
     response = Response()
     session = MagicMock()
 
-    if allowed:
-        await model_instances.delete_model_instance(session, ctx, 1, response)
-        delete.assert_awaited_once_with(instance)
-        assert response.status_code == 202
-    else:
-        with pytest.raises(ConflictException):
-            await model_instances.delete_model_instance(session, ctx, 1, response)
-        delete.assert_not_awaited()
+    await model_instances.delete_model_instance(session, ctx, 1, response)
+    delete.assert_awaited_once_with(instance)
+    assert response.status_code == 202

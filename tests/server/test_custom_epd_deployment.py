@@ -62,7 +62,7 @@ def test_custom_epd_signs_authored_launches_and_renders_router_peers(config):
         assert resolved.required_args == resolved.backend_parameters == []
         assert resolved.required_env == {}
         assert resolved.peer_defaults == []
-    signed_for = {"owner_principal_id": 1, "cluster_id": 2}
+    signed_for = {"owner_principal_id": 1, "cluster_id": 2, "resolution": result}
     token = prepare_pd_preview_token(draft, plan, **signed_for)
     assert verify_pd_preview_token(token, draft, plan, **signed_for)
 

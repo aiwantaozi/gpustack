@@ -1,5 +1,6 @@
 """Check and resolve an update to a deployment's selected PD recipe."""
 
+import logging
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from pydantic import ValidationError
@@ -26,6 +27,8 @@ from gpustack.server.pd_mode_resolver import (
     resolution_can_commit,
 )
 from gpustack.utils.version import version_in_range
+
+logger = logging.getLogger(__name__)
 
 
 def _role_requirement(target, role_name: str) -> Optional[str]:
@@ -124,7 +127,7 @@ def _pin_unpinned_roles(
         )
         changed = True
     if changed:
-        draft.roles = pinned_roles
+        return draft.model_copy(update={"roles": pinned_roles})
     return draft
 
 
@@ -151,8 +154,8 @@ def _catalog_update_candidate(
     latest: ModelRevision,
     *,
     catalog: Any = None,
-) -> tuple[PDDeploymentPlan, ModelUpdate]:
-    """Validate eligibility and build a pinned draft purely in memory."""
+) -> tuple[PDDeploymentPlan, ModelUpdate, ModelUpdate]:
+    """Validate eligibility and build unpinned (save) and pinned (resolve) drafts."""
     check_catalog_update_allowed(model, latest)
     try:
         current = PDDeploymentPlan.model_validate(latest.plan)
@@ -178,13 +181,13 @@ def _catalog_update_candidate(
             message="No newer compatible PD recipe revision is available."
         )
     try:
-        draft = ModelUpdate.model_validate(model)
+        save_draft = ModelUpdate.model_validate(model)
     except ValidationError:
         raise ConflictException(
             message="The saved deployment no longer passes validation."
         ) from None
-    draft = _pin_unpinned_roles(draft, current, candidates[0])
-    return current, draft
+    resolve_draft = _pin_unpinned_roles(save_draft, current, candidates[0])
+    return current, save_draft, resolve_draft
 
 
 async def prepare_catalog_update_probe(
@@ -195,12 +198,12 @@ async def prepare_catalog_update_probe(
     if latest is None:
         return None
     try:
-        _, draft = _catalog_update_candidate(model, latest)
+        _, _, resolve_draft = _catalog_update_candidate(model, latest)
     except (NotFoundException, ConflictException):
         return None
     return await prepare_pd_plan_probe(
         session,
-        draft,
+        resolve_draft,
         owner_principal_id=model.owner_principal_id,
         cluster_id=model.cluster_id,
     )
@@ -212,14 +215,14 @@ async def resolve_catalog_update(
     *,
     for_update: bool = False,
     probe: Optional[PDModelProbe] = None,
-) -> tuple[ModelRevision, ModelUpdate, PDDeploymentResolution]:
+) -> tuple[ModelRevision, ModelUpdate, ModelUpdate, PDDeploymentResolution]:
     latest = await latest_revision(session, model.id, for_update=for_update)
     if latest is None:
         raise NotFoundException(message="This deployment has no saved revision.")
-    draft, resolution = await _resolve_catalog_update(
+    save_draft, resolve_draft, resolution = await _resolve_catalog_update(
         session, model, latest, probe=probe
     )
-    return latest, draft, resolution
+    return latest, save_draft, resolve_draft, resolution
 
 
 async def _resolve_catalog_update(
@@ -231,8 +234,10 @@ async def _resolve_catalog_update(
     resolution_context: Optional[PDResolutionContext] = None,
     skip_remote_probes: bool = False,
     catalog: Any = None,
-) -> tuple[ModelUpdate, PDDeploymentResolution]:
-    current, draft = _catalog_update_candidate(model, latest, catalog=catalog)
+) -> tuple[ModelUpdate, ModelUpdate, PDDeploymentResolution]:
+    current, save_draft, resolve_draft = _catalog_update_candidate(
+        model, latest, catalog=catalog
+    )
     resolve_options: Dict[str, Any] = {
         "owner_principal_id": model.owner_principal_id,
         "cluster_id": model.cluster_id,
@@ -245,7 +250,7 @@ async def _resolve_catalog_update(
         resolve_options["skip_remote_probes"] = True
     result = await load_pd_deployment_resolution(
         session,
-        draft,
+        resolve_draft,
         **resolve_options,
     )
     plan = result.plan
@@ -260,7 +265,7 @@ async def _resolve_catalog_update(
         raise NotFoundException(
             message="No newer compatible PD recipe revision is available."
         )
-    return draft, result
+    return save_draft, resolve_draft, result
 
 
 async def pd_catalog_update_revision(
@@ -270,7 +275,7 @@ async def pd_catalog_update_revision(
     if latest is None:
         return None
     try:
-        _, result = await _resolve_catalog_update(
+        _, _, result = await _resolve_catalog_update(
             session, model, latest, skip_remote_probes=True
         )
     except (NotFoundException, ConflictException):
@@ -282,13 +287,11 @@ async def pd_catalog_update_revision(
     )
 
 
-async def pd_catalog_update_revisions(
-    session: AsyncSession,
+def _collect_batch_catalog_candidates(
     models: Sequence[Model],
     heads: Mapping[int, ModelRevision],
-) -> Dict[int, Optional[int]]:
-    """Batch-check compatible catalog updates without N+1 DB or hub queries."""
-    catalog = load_pd_mode_catalog()
+    catalog: Any,
+) -> tuple[List[tuple[Model, PDDeploymentPlan, ModelUpdate]], Dict[int, Optional[int]]]:
     candidates: List[tuple[Model, PDDeploymentPlan, ModelUpdate]] = []
     results: Dict[int, Optional[int]] = {}
     for model in models:
@@ -299,12 +302,32 @@ async def pd_catalog_update_revisions(
             results[model.id] = None
             continue
         try:
-            current, draft = _catalog_update_candidate(model, latest, catalog=catalog)
+            current, _, resolve_draft = _catalog_update_candidate(
+                model, latest, catalog=catalog
+            )
         except (NotFoundException, ConflictException):
             results[model.id] = None
             continue
-        candidates.append((model, current, draft))
+        except Exception:
+            logger.warning(
+                "Failed to prepare PD catalog update candidate for model %s",
+                model.id,
+                exc_info=True,
+            )
+            results[model.id] = None
+            continue
+        candidates.append((model, current, resolve_draft))
+    return candidates, results
 
+
+async def pd_catalog_update_revisions(
+    session: AsyncSession,
+    models: Sequence[Model],
+    heads: Mapping[int, ModelRevision],
+) -> Dict[int, Optional[int]]:
+    """Batch-check compatible catalog updates without N+1 DB or hub queries."""
+    catalog = load_pd_mode_catalog()
+    candidates, results = _collect_batch_catalog_candidates(models, heads, catalog)
     if not candidates:
         return results
 
@@ -317,14 +340,23 @@ async def pd_catalog_update_revisions(
         catalog=catalog,
     )
     for model, current, draft in candidates:
-        result = await load_pd_deployment_resolution(
-            session,
-            draft,
-            owner_principal_id=model.owner_principal_id,
-            cluster_id=model.cluster_id,
-            resolution_context=context,
-            skip_remote_probes=True,
-        )
+        try:
+            result = await load_pd_deployment_resolution(
+                session,
+                draft,
+                owner_principal_id=model.owner_principal_id,
+                cluster_id=model.cluster_id,
+                resolution_context=context,
+                skip_remote_probes=True,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to resolve PD catalog update for model %s",
+                model.id,
+                exc_info=True,
+            )
+            results[model.id] = None
+            continue
         plan = result.plan
         compatible = bool(
             plan

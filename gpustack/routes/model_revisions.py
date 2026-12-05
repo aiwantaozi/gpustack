@@ -126,7 +126,7 @@ async def _rollback_runtime_status(
 ) -> Optional[PDRevisionStatus]:
     if model.pd_revision_state is None:
         return None
-    return await pd_revision_status(session, model)
+    return await pd_revision_status(session, model, for_update=True)
 
 
 async def _check_rollback_preview(
@@ -318,7 +318,7 @@ async def preview_catalog_update(
     session: SessionDep, ctx: TenantContextDep, id: int
 ) -> PDCatalogUpdatePreview:
     model = await _read_model(session, ctx, id)
-    latest, draft, resolution = await resolve_catalog_update(session, model)
+    latest, draft, _, resolution = await resolve_catalog_update(session, model)
     resolution.can_commit = resolution_can_commit(resolution)
     if resolution.can_commit:
         resolution.commit_context = await pd_commit_context(session, model)
@@ -329,6 +329,7 @@ async def preview_catalog_update(
             cluster_id=model.cluster_id,
             model_id=model.id,
             context=resolution.commit_context,
+            resolution=resolution,
         )
     for role in resolution.plan.roles.values():
         role.env = {}
@@ -347,15 +348,20 @@ async def apply_catalog_update(
 
     preview_model = await _read_model(session, ctx, id)
     pd_probe = await prepare_catalog_update_probe(session, preview_model)
+    if hasattr(session, "rollback"):
+        # End the pre-lock read transaction so MySQL REPEATABLE READ begins a
+        # fresh MVCC snapshot when acquiring the row lock.
+        await session.rollback()
     model = await lock_model(session, ctx, id)
     resolve_options = {"probe": pd_probe} if pd_probe is not None else {}
-    _, draft, _ = await resolve_catalog_update(
+    _, draft, resolve_draft, _ = await resolve_catalog_update(
         session, model, for_update=True, **resolve_options
     )
     draft.pd_plan_commit = body.pd_plan_commit
     save_options = {
         **({"pd_probe": pd_probe} if pd_probe is not None else {}),
         "preserve_baseline_recipe_revision": False,
+        "pd_resolve_deployment": resolve_draft,
     }
     return await save_model_update(
         session, ctx, model, draft, restart=body.restart, **save_options

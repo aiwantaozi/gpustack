@@ -857,3 +857,109 @@ def test_motor_kv_events_reports_accurate_engine_unverified_reasons():
         == 'Motor KV Events requires an ARM64 vLLM-Ascend >=0.30.0 Runner.'
     )
     assert exc_info.value.reason.role == 'prefill'
+
+
+@pytest.mark.asyncio
+async def test_motor_control_inputs_locks_instances_in_pk_order_without_one_by_id(
+    monkeypatch,
+):
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        Model,
+        ModelInstance,
+        PDRevisionState,
+    )
+    from gpustack.server import motor_membership, pd_mode_catalog, pd_router_membership
+    from gpustack.server import pd_runtime
+
+    model = SimpleNamespace(
+        id=12,
+        name="m",
+        cluster_id=1,
+        owner_principal_id=2,
+        replicas=1,
+        roles=[],
+        backend_parameters=[],
+        disaggregation=DisaggregationSpec(mode="vllm-ascend-mooncake", features=[]),
+        pd_revision_state=PDRevisionState(running_revision_id=91, execution_id="pdo"),
+    )
+    prefill = _router(
+        id=10,
+        role="prefill",
+        state="running",
+        cluster_id=1,
+        group_id="12-pdo",
+        deleted_at=None,
+        draining_since=None,
+        port=40100,
+        distributed_servers=None,
+        gpu_indexes=[0],
+    )
+    decode = _router(
+        id=20,
+        role="decode",
+        state="running",
+        cluster_id=1,
+        group_id="12-pdo",
+        deleted_at=None,
+        draining_since=None,
+        port=40200,
+        distributed_servers=None,
+        gpu_indexes=[1],
+    )
+    router = _router(
+        id=72,
+        role="router",
+        state="running",
+        cluster_id=1,
+        group_id="12-pdo",
+        deleted_at=None,
+        draining_since=None,
+    )
+    lock_calls = []
+
+    async def load_model(session, model_id, *, for_update=False, refresh=False):
+        lock_calls.append(("model", model_id, for_update, refresh))
+        return model
+
+    async def load_members(session, field, value, *, refresh=False, for_update=False):
+        lock_calls.append(("members", field, value, for_update, refresh))
+        return [prefill, decode, router]
+
+    one_instance = AsyncMock(
+        side_effect=AssertionError("ModelInstance.one_by_id must not be called")
+    )
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(side_effect=load_model))
+    monkeypatch.setattr(ModelInstance, "one_by_id", one_instance)
+    monkeypatch.setattr(
+        ModelInstance, "all_by_field", AsyncMock(side_effect=load_members)
+    )
+    monkeypatch.setattr(
+        pd_runtime, "load_pd_execution_model", AsyncMock(return_value=model)
+    )
+    monkeypatch.setattr(
+        pd_mode_catalog,
+        "pd_mode_for_model",
+        lambda _m: SimpleNamespace(router=SimpleNamespace(adapter="motor_v1")),
+    )
+    monkeypatch.setattr(
+        pd_router_membership,
+        "router_worker_ips",
+        AsyncMock(return_value={8: "10.1.0.4"}),
+    )
+
+    found_router, sources = await motor_membership._control_inputs(
+        SimpleNamespace(), model.id, router.id
+    )
+
+    assert found_router is router
+    assert len(sources) == 2
+    one_instance.assert_not_awaited()
+    assert lock_calls == [
+        ("model", 12, True, True),
+        ("members", "model_id", 12, True, True),
+    ]
+
+    with pytest.raises(ValueError, match="no longer active"):
+        await motor_membership._control_inputs(SimpleNamespace(), model.id, 999)
+    one_instance.assert_not_awaited()

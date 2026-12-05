@@ -287,14 +287,20 @@ async def test_catalog_update_pins_unpinned_roles_unless_new_requires_rejects_th
         pd_catalog_updates, "load_pd_deployment_resolution", fake_resolve
     )
 
-    draft, _ = await pd_catalog_updates._resolve_catalog_update(object(), model, head)
+    save_draft, resolve_draft, _ = await pd_catalog_updates._resolve_catalog_update(
+        object(), model, head
+    )
 
     assert len(seen_drafts) == 1
-    by_name = {role.name: role for role in draft.roles}
-    # prefill 0.17.0 fails >=0.18.0 so it stays unpinned; decode and router stay pinned.
-    assert by_name["prefill"].backend_version is None
-    assert by_name["decode"].backend_version == "0.17.0"
-    assert by_name["router"].backend_version == "0.1.17"
+    assert seen_drafts[0] == resolve_draft
+    resolve_by_name = {role.name: role for role in resolve_draft.roles}
+    # prefill 0.17.0 fails >=0.18.0 so it stays unpinned; decode and router stay pinned
+    # in the resolution constraint draft.
+    assert resolve_by_name["prefill"].backend_version is None
+    assert resolve_by_name["decode"].backend_version == "0.17.0"
+    assert resolve_by_name["router"].backend_version == "0.1.17"
+    # The saved draft preserves the user's original unpinned Auto roles.
+    assert all(role.backend_version is None for role in save_draft.roles)
     # The stored model was not mutated in place.
     assert all(role.backend_version is None for role in model.roles)
 
@@ -370,13 +376,23 @@ async def test_catalog_update_pins_implicit_router_and_sglang_family_router(
         ),
     )
 
-    draft, _ = await pd_catalog_updates._resolve_catalog_update(object(), model, head)
-    by_name = {role.name: role for role in draft.roles}
-    assert by_name["prefill"].backend_version == "0.5.8"
-    assert by_name["decode"].backend_version == "0.5.7"
-    assert by_name["router"].backend == "SGLang Model Gateway"
-    assert by_name["router"].backend_version == "0.3.2"
-    assert "kv-conductor" not in by_name
+    save_draft, resolve_draft, _ = await pd_catalog_updates._resolve_catalog_update(
+        object(), model, head
+    )
+    resolve_by_name = {role.name: role for role in resolve_draft.roles}
+    assert resolve_by_name["prefill"].backend_version == "0.5.8"
+    assert resolve_by_name["decode"].backend_version == "0.5.7"
+    assert resolve_by_name["router"].backend == "SGLang Model Gateway"
+    assert resolve_by_name["router"].backend_version == "0.3.2"
+    assert "kv-conductor" not in resolve_by_name
+
+    # Saved draft preserves user's unpinned decode and SGLang Router family intent.
+    save_by_name = {role.name: role for role in save_draft.roles}
+    assert save_by_name["prefill"].backend_version == "0.5.8"
+    assert save_by_name["decode"].backend_version is None
+    assert save_by_name["router"].backend == "SGLang Router"
+    assert save_by_name["router"].backend_version is None
+    assert "kv-conductor" not in save_by_name
 
 
 @pytest.mark.asyncio
@@ -687,3 +703,82 @@ async def test_catalog_update_only_advertises_clean_satisfied_upgrades(
     ) == {1: None}
     with pytest.raises(NotFoundException):
         await pd_catalog_updates._resolve_catalog_update(object(), model, head)
+
+
+@pytest.mark.asyncio
+async def test_batch_catalog_updates_isolates_per_model_resolution_errors(
+    monkeypatch, caplog
+):
+    bad_model = Model(
+        id=101,
+        name="bad-pd",
+        source="huggingface",
+        huggingface_repo_id="org/bad",
+        owner_principal_id=5,
+        cluster_id=7,
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=PDRevisionState(running_revision_id=10),
+    )
+    good_model = Model(
+        id=102,
+        name="good-pd",
+        source="huggingface",
+        huggingface_repo_id="org/good",
+        owner_principal_id=5,
+        cluster_id=7,
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=PDRevisionState(running_revision_id=20),
+    )
+    plan_v1 = PDDeploymentPlan.model_validate(
+        {
+            "mode": "vllm-nixl",
+            "topology": "pd",
+            "recipe_revision": 1,
+            "router": "vLLM Router",
+            "catalog_digest": "fixture",
+            "mode_spec": {"name": "vllm-nixl"},
+            "roles": {},
+        }
+    )
+    plan_v2 = plan_v1.model_copy(update={"recipe_revision": 2})
+    heads = {
+        101: ModelRevision(id=10, model_id=101, revision=1, spec={}, plan=plan_v1.model_dump()),
+        102: ModelRevision(id=20, model_id=102, revision=1, spec={}, plan=plan_v1.model_dump()),
+    }
+    catalog = SimpleNamespace(
+        recipes={
+            "vllm-nixl": [
+                SimpleNamespace(
+                    topology="pd",
+                    router="vLLM Router",
+                    revisions=[
+                        SimpleNamespace(revision=1, status="active", auto_select=True),
+                        SimpleNamespace(revision=2, status="active", auto_select=True),
+                    ],
+                )
+            ]
+        }
+    )
+    monkeypatch.setattr(pd_catalog_updates, "load_pd_mode_catalog", lambda: catalog)
+    monkeypatch.setattr(
+        pd_catalog_updates,
+        "preload_pd_resolution_context",
+        AsyncMock(return_value=SimpleNamespace()),
+    )
+
+    async def fake_resolve(_session, draft, **_kwargs):
+        if draft.name == "bad-pd":
+            raise RuntimeError("corrupt model data")
+        return PDDeploymentResolution(status="satisfied", plan=plan_v2)
+
+    monkeypatch.setattr(
+        pd_catalog_updates, "load_pd_deployment_resolution", fake_resolve
+    )
+
+    with caplog.at_level("WARNING"):
+        updates = await pd_catalog_updates.pd_catalog_update_revisions(
+            object(), [bad_model, good_model], heads
+        )
+
+    assert updates == {101: None, 102: 2}
+    assert "101" in caplog.text

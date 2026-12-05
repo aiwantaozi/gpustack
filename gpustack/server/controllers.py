@@ -26,7 +26,7 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import func
+from sqlalchemy import func, inspect as sa_inspect
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -596,7 +596,8 @@ class ModelController:
             async with async_session() as session:
                 # Delayed events are hints: a user may have stopped, edited or
                 # deleted the deployment since this pass was scheduled.
-                attached = await Model.one_by_id(session, model.id)
+                model_id = model.id
+                attached = await Model.one_by_id(session, model_id)
                 if attached is not None:
                     model = attached
                 elif event.type != EventType.DELETED:
@@ -619,6 +620,11 @@ class ModelController:
                 # from queueing behind that I/O; the status pass re-reads
                 # the row under the lock before it writes.
                 await session.commit()
+                if attached is not None:
+                    attached = await _reload_if_expired(session, attached, model_id)
+                    if attached is None:
+                        return
+                    model = attached
                 # A rejected stop release must not spin the per-model queue.
                 drain_deadline = (
                     asyncio.get_running_loop().time() + max(1.0, drain_due)
@@ -636,6 +642,12 @@ class ModelController:
                 # update this may publish converges after one round.
                 if attached is not None:
                     await sync_model_status(session, attached)
+                    attached = await _reload_if_expired(
+                        session, attached, model_id, commit=True
+                    )
+                    if attached is None:
+                        return
+                    model = attached
                 membership_due = (
                     await _router_membership_due(session, model)
                     if attached is not None
@@ -1049,6 +1061,9 @@ class ModelInstanceController:
                     await session.commit()
                 await model.refresh(session)
                 await sync_model_status(session, model)
+                model = await _reload_if_expired(session, model, model_id, commit=True)
+                if model is None:
+                    return
                 await _notify_model_instance_endpoints(session, model, event)
                 if any_lora_route_deleted:
                     await revoke_model_access_cache(session=session)
@@ -1970,12 +1985,35 @@ def _replica_sync_intent(model: Model) -> dict:
     )
 
 
+def _is_expired(obj: Any) -> bool:
+    state = sa_inspect(obj, raiseerr=False)
+    return bool(state is not None and state.expired)
+
+
+async def _reload_if_expired(
+    session: AsyncSession,
+    model: Optional[Model],
+    model_id: int,
+    *,
+    commit: bool = False,
+) -> Optional[Model]:
+    if model is None or not _is_expired(model):
+        return model
+    refreshed = await Model.one_by_id(session, model_id, refresh=True)
+    if commit:
+        await session.commit()
+    return refreshed
+
+
 async def _lock_replica_sync_intent(
     session: AsyncSession, model: Model, expected: dict
 ) -> bool:
     """Reacquire the parent lock after commits without reusing obsolete decisions."""
     current = await Model.one_by_id(session, model.id, for_update=True, refresh=True)
-    return current is not None and _replica_sync_intent(current) == expected
+    if current is not None and _replica_sync_intent(current) == expected:
+        return True
+    await session.rollback()
+    return False
 
 
 async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
@@ -2962,9 +3000,10 @@ async def _sync_replicas_per_role(
             )
         elif len(have) > role.replicas and not preserve_legacy_members:
             draining = {"expected_intent": intent} if revision_id is not None else {}
-            await _scale_down_role(
+            if not await _scale_down_role(
                 session, runtime_model, role, have, generation, **draining
-            )
+            ):
+                return 0
 
     if not await _lock_replica_sync_intent(session, model, intent):
         return 0
@@ -3043,7 +3082,7 @@ async def _scale_down_role(
         # first is still draining is how a burst of reconciles scales a role
         # to zero one window at a time — the surplus has been acted on, it
         # just has not finished.
-        return
+        return True
 
     keep = [i for i in have if i.draining_since is None]
     candidates = await find_scale_down_candidates(keep, model, peers=generation)
@@ -3051,13 +3090,13 @@ async def _scale_down_role(
         # `find_scale_down_candidates` returns [] on its internal exception,
         # so an empty result is indistinguishable from a scoring failure.
         # Not deleting is the fail-safe reading of that ambiguity.
-        return
+        return True
 
     if not _soft_scale_down_enabled(model):
         await _release_and_delete(
             session, [c.model_instance for c in candidates[:excess]]
         )
-        return
+        return True
 
     now = datetime.now(timezone.utc)
     intent = (
@@ -3065,7 +3104,7 @@ async def _scale_down_role(
     )
     for candidate in candidates[:excess]:
         if not await _lock_replica_sync_intent(session, model, intent):
-            return
+            return False
         instance = candidate.model_instance
         instance.draining_since = now
         await instance.update(session)
@@ -3074,6 +3113,7 @@ async def _scale_down_role(
             f"{model.name}; it leaves the router now and is deleted in "
             f"{envs.SCHEDULER_DRAIN_WINDOW_SECONDS}s"
         )
+    return True
 
 
 def _soft_scale_down_enabled(model: Model) -> bool:

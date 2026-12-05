@@ -2,7 +2,10 @@
 
 import json
 import logging
+import re
+import traceback
 from pathlib import Path
+from typing import Optional
 
 from gpustack_runtime.deployer import (
     Container,
@@ -28,6 +31,53 @@ from gpustack.worker.tokenizer_assets import TokenizerAssetError, read_tokenizer
 
 logger = logging.getLogger(__name__)
 
+_AUTH_HEADER_RE = re.compile(
+    r"(Authorization\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?)([^\s,'\";}\]]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(
+    r"(\b(?:Bearer|Basic)\s+)([^\s,'\";}\]]+)",
+    re.IGNORECASE,
+)
+_SECRET_FIELD_RE = re.compile(
+    r"""((?:["']?\b(?:[\w-]*management[_-]?key|"""
+    r"""[\w-]*(?:auth|access|api)[_-]?(?:token|key)|"""
+    r"""secret|password|token)\b["']?)\s*[:=]\s*["']?)([^"'\s,;}\]]+)""",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_error_text(text: str, *secrets: Optional[str]) -> str:
+    sanitized = text
+    for secret in secrets:
+        if secret:
+            sanitized = sanitized.replace(secret, "[REDACTED]")
+    sanitized = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _BEARER_RE.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _SECRET_FIELD_RE.sub(r"\1[REDACTED]", sanitized)
+    return sanitized
+
+
+def _format_error_chain(error: BaseException, *secrets: Optional[str]) -> str:
+    parts = []
+    seen = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        detail = _sanitize_error_text(str(current), *secrets)
+        parts.append(
+            f"{type(current).__name__}: {detail}"
+            if detail
+            else type(current).__name__
+        )
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif not current.__suppress_context__ and current.__context__ is not None:
+            current = current.__context__
+        else:
+            current = None
+    return " <- ".join(parts)
+
 
 class MotorServer(CustomServer):
     def _handle_error(self, error: Exception):
@@ -36,7 +86,21 @@ class MotorServer(CustomServer):
             if isinstance(error, TokenizerAssetError)
             else "Motor Coordinator launch failed. Check the CPU image and runtime."
         )
-        logger.warning("%s (%s)", message, type(error).__name__)
+        secret = getattr(self, "_motor_management_key", None)
+        secret_value = secret.get_secret_value() if secret is not None else None
+        self._motor_management_key = None
+        detail = _format_error_chain(error, secret_value)
+        logger.warning("%s (%s)", message, detail)
+        if error.__traceback__ is not None:
+            sanitized_tb = _sanitize_error_text(
+                "".join(
+                    traceback.format_exception(
+                        type(error), error, error.__traceback__
+                    )
+                ),
+                secret_value,
+            )
+            logger.debug("Motor Coordinator launch traceback:\n%s", sanitized_tb)
         try:
             self._update_model_instance(
                 self._model_instance.id,
@@ -57,6 +121,7 @@ class MotorServer(CustomServer):
     def _start(self):
         instance = self._model_instance
         material = get_motor_launch_material(self._clientset, instance)
+        self._motor_management_key = material.management_key
         affinity = material.conductor_endpoint is not None
         tokenizer = (
             read_tokenizer_files(Path(self._model_path), router="Motor KV affinity")
@@ -129,3 +194,4 @@ class MotorServer(CustomServer):
         deployer.create(
             workload=self._transform_workload_plan(plan, accelerator_free=True)
         )
+        self._motor_management_key = None

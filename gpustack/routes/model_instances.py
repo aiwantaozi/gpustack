@@ -18,7 +18,6 @@ from gpustack import envs
 from gpustack.server.services import ModelInstanceService
 from gpustack.server.controllers import model_members_stale
 from gpustack.server.pd_runtime import (
-    bound_member_matches_current_generation,
     bound_member_may_launch,
     legacy_pd_member_requires_preview,
     load_pd_execution_model,
@@ -131,16 +130,6 @@ async def _launch_model(session, instance):
         raise ConflictException(message="Model configuration is unavailable")
     _require_launch_binding(model, instance)
     return model
-
-
-def _require_deletion_binding(model: Model, instance: ModelInstance) -> None:
-    if getattr(instance, "pd_revision_id", None) is None:
-        _require_launch_binding(model, instance)
-        return
-    if not bound_member_matches_current_generation(model, instance):
-        raise ConflictException(
-            message="The instance belongs to a different PD generation."
-        )
 
 
 async def _strip_private_snapshot_changes(event: Event) -> None:
@@ -2801,21 +2790,22 @@ async def delete_model_instance(
         not_found_message="Model instance not found",
     )
 
-    if model_instance.group_id:
+    if (
+        model_instance.group_id
+        and getattr(model_instance, "pd_revision_id", None) is None
+        and get_model_instance_workloads(model_instance) is not None
+    ):
         model = await Model.one_by_id(session, model_instance.model_id, refresh=True)
-        if model is not None:
-            _require_deletion_binding(model, model_instance)
-            if (
-                getattr(model_instance, "pd_revision_id", None) is None
-                and get_model_instance_workloads(model_instance) is not None
-            ):
-                instances = await ModelInstance.all_by_field(
-                    session, "model_id", model_instance.model_id
+        if model is not None and not legacy_pd_member_requires_preview(
+            model, model_instance
+        ):
+            instances = await ModelInstance.all_by_field(
+                session, "model_id", model_instance.model_id
+            )
+            if await model_members_stale(session, model, instances):
+                raise BadRequestException(
+                    message="The PD configuration has changed; restart the model instead."
                 )
-                if await model_members_stale(session, model, instances):
-                    raise BadRequestException(
-                        message="The PD configuration has changed; restart the model instead."
-                    )
 
     try:
         deleted = await ModelInstanceService(session).delete(model_instance)

@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import uuid4
 from typing import Dict, Optional
 
+import docker.errors
 from kubernetes import client as k
 from pydantic import SecretStr
 
@@ -161,8 +162,28 @@ class CPUDockerDeployer(DockerDeployer):
         self._cpu_env = dict(env)
         self._cpu_tokenizer_directory = tokenizer_directory
 
+    def _remove_existing_containers(self, workload) -> None:
+        # The runtime reuses existing same-name containers without re-creating
+        # them or re-uploading ephemeral files, which would leave stale config,
+        # credentials, mounts, or ports behind across restarts.
+        name = getattr(workload, 'name', None)
+        if not self._client or not name:
+            return
+        names = [f'{name}-unhealthy-restart']
+        for index, container in enumerate(getattr(workload, 'containers', None) or ()):
+            profile = (getattr(container, 'profile', None) or 'run').lower()
+            names.append(f'{name}-{profile}-{index}')
+        names.append(f'{name}-pause')
+        for container_name in dict.fromkeys(names):
+            try:
+                existing = self._client.containers.get(container_name)
+                existing.remove(force=True)
+            except docker.errors.NotFound:
+                continue
+
     def _create(self, workload):
         assert_runtime_contract()
+        self._remove_existing_containers(workload)
         return super()._create(workload)
 
     def _prepare_mirrored_deployment(self):
@@ -287,7 +308,11 @@ def cpu_kubernetes_pod(pod, env, configmap_names=()):
     spec.host_ipc = spec.host_pid = spec.share_process_namespace = False
     spec.automount_service_account_token = False
     spec.security_context = k.V1PodSecurityContext(
-        run_as_user=1000, run_as_group=1000, fs_group=1000, run_as_non_root=True
+        run_as_user=1000,
+        run_as_group=1000,
+        fs_group=1000,
+        fs_group_change_policy='OnRootMismatch',
+        run_as_non_root=True,
     )
     allowed = [
         v

@@ -528,7 +528,9 @@ async def test_epd_negative_detection_allows_signed_admission(
     preview = await resolve_with_model_facts(None, draft)
     assert preview.status == "satisfied", preview.reasons
     assert "image_input_unsupported" in [reason.code for reason in preview.reasons]
-    token = pd_mode_resolver.prepare_pd_preview_token(draft, preview.plan, **scope)
+    token = pd_mode_resolver.prepare_pd_preview_token(
+        draft, preview.plan, resolution=preview, **scope
+    )
     draft.pd_plan_commit = PDPlanCommit(preview_token=token)
     plan = await pd_plan_commit.confirm_pd_plan(None, draft, **scope)
 

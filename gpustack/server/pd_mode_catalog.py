@@ -449,21 +449,31 @@ def pd_catalog_lock(catalog: PDModeCatalog) -> dict:
 
 
 def validate_pd_catalog_lock(catalog: PDModeCatalog, baseline: dict) -> None:
-    """Require each released identity to retain its locked configuration."""
+    """Require the catalog and its lockfile to agree on every published identity."""
     if not isinstance(baseline, dict) or baseline.get('schema_version') != 2:
         raise PDModeCatalogError('PD catalog lock must use schema version 2')
     current = pd_catalog_lock(catalog)
     for kind in ('mode_scope_digests', 'revision_digests', 'motor_image_digests'):
-        if kind == 'motor_image_digests' and kind not in baseline:
+        current_entries = current.get(kind, {})
+        if (
+            kind == 'motor_image_digests'
+            and kind not in baseline
+            and not current_entries
+        ):
             continue
         locked = baseline.get(kind)
         if not isinstance(locked, dict) or not locked:
             raise PDModeCatalogError(f'PD catalog lock requires {kind}')
         for identity, digest in locked.items():
-            if current.get(kind, {}).get(identity) != digest:
+            if current_entries.get(identity) != digest:
                 raise PDModeCatalogError(
                     f'Published PD configuration {identity!r} was changed or removed'
                 )
+        missing = sorted(set(current_entries) - set(locked))
+        if missing:
+            raise PDModeCatalogError(
+                f'PD catalog configuration {missing[0]!r} is missing from {_LOCK_NAME}'
+            )
 
 
 def _revision_facets(revision):

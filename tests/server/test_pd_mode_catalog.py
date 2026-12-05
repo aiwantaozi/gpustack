@@ -257,6 +257,61 @@ def test_recipe_lock_binds_vllm_stock_kv_router_versions(mode):
         validate_pd_catalog_lock(catalog, baseline)
 
 
+def test_catalog_lock_requires_exact_set_of_revisions_and_motor_images():
+    catalog = parse_pd_mode_catalog(_published_catalog_document())
+    baseline = pd_catalog_lock(catalog)
+    validate_pd_catalog_lock(catalog, baseline)
+
+    # Removing a revision from the lock simulates adding a new catalog revision
+    # without recording it in pd-modes.lock.json.
+    missing_revision = {
+        **baseline,
+        "revision_digests": {
+            key: value
+            for key, value in baseline["revision_digests"].items()
+            if key != "vllm-nixl/pd/vLLM Router@2"
+        },
+    }
+    with pytest.raises(
+        PDModeCatalogError,
+        match="vllm-nixl/pd/vLLM Router@2.*missing from pd-modes.lock.json",
+    ):
+        validate_pd_catalog_lock(catalog, missing_revision)
+
+    # Omitting motor_image_digests when the catalog declares motor images must fail.
+    missing_motor_section = {
+        key: value for key, value in baseline.items() if key != "motor_image_digests"
+    }
+    with pytest.raises(PDModeCatalogError, match="motor_image_digests"):
+        validate_pd_catalog_lock(catalog, missing_motor_section)
+
+    # Removing a single motor image from motor_image_digests must also fail.
+    motor_key = next(iter(baseline["motor_image_digests"]))
+    catalog_extra_motor = catalog.model_copy(deep=True)
+    motor_recipe = next(
+        recipe
+        for recipe in catalog_extra_motor.recipes["vllm-ascend-mooncake"]
+        if recipe.router == "MindIE-Motor"
+    )
+    extra_image = motor_recipe.motor_images[0].model_copy(
+        deep=True, update={"release": "9.9.9"}
+    )
+    motor_recipe.motor_images.append(extra_image)
+    with pytest.raises(PDModeCatalogError, match="9.9.9.*missing from pd-modes.lock.json"):
+        validate_pd_catalog_lock(catalog_extra_motor, baseline)
+    assert motor_key in baseline["motor_image_digests"]
+
+    # A synthetic catalog without motor images still validates against a lock
+    # that omits motor_image_digests.
+    no_motor = catalog.model_copy(deep=True)
+    for recipes in no_motor.recipes.values():
+        for recipe in recipes:
+            recipe.motor_images.clear()
+    no_motor_lock = pd_catalog_lock(no_motor)
+    assert "motor_image_digests" not in no_motor_lock
+    validate_pd_catalog_lock(no_motor, no_motor_lock)
+
+
 def test_catalog_names_are_exactly_the_enum():
     """The load-time assertion's happy path: the catalog is looked up by
     mode name, so the two sets have to be equal, not merely overlapping."""

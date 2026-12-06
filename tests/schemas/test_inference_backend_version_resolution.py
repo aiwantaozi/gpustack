@@ -4,6 +4,17 @@ from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDi
 from gpustack.schemas.models import BackendSourceEnum
 
 
+def test_legacy_conductor_platform_does_not_prevent_reading_backend_versions():
+    stored = {
+        '0.1.0': {'kv_conductor': {'platform': 'linux/arm64', 'version': '0.1.0'}}
+    }
+
+    conductor = VersionConfigDict.model_validate(stored).root['0.1.0'].kv_conductor
+
+    assert conductor.model_dump(exclude_none=True) == {'version': '0.1.0'}
+    assert stored['0.1.0']['kv_conductor']['platform'] == 'linux/arm64'
+
+
 def test_legacy_community_runtime_uses_latest_config_when_a_version_disappears():
     backend = InferenceBackend(
         backend_name="Community Engine",

@@ -854,3 +854,57 @@ def test_sglang_affinity_revisions_do_not_match_without_advertised_flag(source):
         '--cache-affinity-min-matched-tokens'
         not in without_feature.plan.roles['router'].required_args
     )
+
+
+@pytest.mark.parametrize('mode', ['sglang-mooncake', 'sglang-nixl'])
+@pytest.mark.parametrize('topology', ['pd', 'epd'])
+def test_sgl_router_accepts_versions_newer_than_0_1_0(mode, topology):
+    digest = 'sha256:' + 'f' * 64
+    roles = RoleImageCatalog.model_validate(
+        {
+            'schema_version': 1,
+            'images': [
+                {
+                    'image': 'lmsysorg/sgl-router:v0.2.0',
+                    'platform': 'linux/amd64',
+                    'manifest_digest': digest,
+                    'release': '0.2.0',
+                    'programs': [
+                        {
+                            'name': 'sgl-router',
+                            'version': '0.2.0',
+                            'entrypoint': ['/usr/local/bin/sgl-router'],
+                            'capabilities': ['kv_event_routing'],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    model = _deployment('sgl-router')
+    model.disaggregation.mode = PDModeEnum(mode)
+    model.disaggregation.topology = topology
+    if topology == 'epd':
+        model = ModelSpecBase.model_validate(
+            {
+                **model.model_dump(),
+                'roles': [{'name': 'encoder'}]
+                + [role.model_dump() for role in model.roles],
+            }
+        )
+    engine = _engine(
+        dependencies={'nixl': '1.0.0', 'mooncake-transfer-engine': '0.3.9'},
+        bundles=[],
+    )
+    resolved = resolve_pd_deployment(
+        model,
+        {'nvidia'},
+        {},
+        {'SGLang': [engine]},
+        role_catalog=roles,
+        router_platforms={'linux/amd64'},
+    )
+    assert resolved.status == 'satisfied', resolved.reasons
+    assert resolved.plan is not None
+    assert resolved.plan.router == 'sgl-router'
+    assert resolved.plan.roles['router'].backend_version == '0.2.0'

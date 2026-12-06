@@ -130,10 +130,17 @@ class MotorKVConductorConfig(BaseModel):
     default_backend_param: Optional[List[str]] = None
     env: Optional[Dict[str, str]] = None
 
+    @model_validator(mode='before')
+    @classmethod
+    def read_legacy_platform(cls, value):
+        # Conductor placement inherits the Coordinator artifact's platform.
+        if isinstance(value, dict) and 'platform' in value:
+            value = value.copy()
+            value.pop('platform')
+        return value
 
-def _allows_kv_conductor(
-    backend_name: Optional[str], config: 'VersionConfig'
-) -> bool:
+
+def _allows_kv_conductor(backend_name: Optional[str], config: 'VersionConfig') -> bool:
     return bool(
         (backend_name and backend_name.casefold() == 'mindie-motor')
         or (
@@ -590,7 +597,9 @@ class InferenceBackendPublic(InferenceBackendBase):
             **(self.built_in_version_configs or {}),
             **(self.version_configs.root if self.version_configs else {}),
         }
-        return 'router' if is_pd_router_backend(self.backend_name, configs) else 'engine'
+        return (
+            'router' if is_pd_router_backend(self.backend_name, configs) else 'engine'
+        )
 
 
 InferenceBackendsPublic = PaginatedList[InferenceBackendPublic]

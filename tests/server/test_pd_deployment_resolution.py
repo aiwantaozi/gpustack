@@ -552,9 +552,7 @@ def test_preview_token_is_bound_to_scope_facts_and_input(config, monkeypatch):
     model.env = {'USER_CREDENTIAL': 'secret-value'}
     resolved = resolver.resolve_pd_deployment(model, {'nvidia'}, {}, {})
     plan = PDDeploymentPlan.model_validate(resolved.plan.model_dump(mode='json'))
-    scope = dict(
-        owner_principal_id=1, cluster_id=2, model_id=3, resolution=resolved
-    )
+    scope = dict(owner_principal_id=1, cluster_id=2, model_id=3, resolution=resolved)
     token = resolver.prepare_pd_preview_token(model, plan, **scope)
     assert 'secret-value' not in token
     assert resolver.verify_pd_preview_token(token, model, plan, **scope)
@@ -2037,7 +2035,15 @@ def test_version_above_closed_upper_bound_falls_back_to_latest_active_revision()
         resolve_pd_deployment,
     )
 
-    # sgl-router 0.2.0 against sglang-mooncake sgl-router (closed "0.1.0" router requirement).
+    # sgl-router 0.2.0 against a closed "0.1.0" router requirement falls back with version_unverified_range.
+    closed_sglang_catalog = load_pd_mode_catalog().model_copy(deep=True)
+    sglang_recipe = next(
+        recipe
+        for recipe in closed_sglang_catalog.recipes["sglang-mooncake"]
+        if recipe.topology == "pd" and recipe.router == "sgl-router"
+    )
+    for rev in sglang_recipe.revisions:
+        rev.requires["router"] = "0.1.0"
     sglang_draft = ModelSpecBase.model_validate(
         {
             "name": "sglang-newer",
@@ -2076,14 +2082,18 @@ def test_version_above_closed_upper_bound_falls_back_to_latest_active_revision()
             }
         ],
     )
-    result = resolve_pd_deployment(sglang_draft, {"nvidia"}, {}, {"SGLang": [runner]})
+    result = resolve_pd_deployment(
+        sglang_draft,
+        {"nvidia"},
+        {},
+        {"SGLang": [runner]},
+        catalog=closed_sglang_catalog,
+    )
     assert result.status == "needs_confirmation", result.reasons
     assert result.plan is not None
     assert result.plan.recipe_revision == 2
     assert resolution_can_commit(result)
-    upper_reasons = [
-        r for r in result.reasons if r.code == "version_unverified_range"
-    ]
+    upper_reasons = [r for r in result.reasons if r.code == "version_unverified_range"]
     assert upper_reasons
     for reason in upper_reasons:
         assert "revision" not in reason.message.lower()
@@ -2438,7 +2448,9 @@ async def test_load_pd_deployment_resolution_handles_invalid_conductor_selector(
         resolver.RunnerOverrideEntry, "all_by_fields", AsyncMock(return_value=[])
     )
     monkeypatch.setattr(
-        resolver, "active_role_images", AsyncMock(return_value=SimpleNamespace(images=[]))
+        resolver,
+        "active_role_images",
+        AsyncMock(return_value=SimpleNamespace(images=[])),
     )
 
     real_workers_for_role = resolver._workers_for_role

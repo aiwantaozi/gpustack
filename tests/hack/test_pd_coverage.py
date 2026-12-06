@@ -288,7 +288,18 @@ def test_cli_loads_packaged_evidence_and_accepts_an_explicit_override(
     tmp_path, monkeypatch
 ):
     runner = tmp_path / "runner.json"
-    runner.write_text(json.dumps([_runner("sglang", "0.5.23", bundles=[])]))
+    runner.write_text(
+        json.dumps(
+            [
+                _runner(
+                    "sglang",
+                    "0.5.23",
+                    dependencies={"sgl-router": "0.1.0"},
+                    bundles=[],
+                )
+            ]
+        )
+    )
     output = tmp_path / "report.json"
     command = ["pd_coverage", "--runner-metadata", str(runner), "--output", str(output)]
 

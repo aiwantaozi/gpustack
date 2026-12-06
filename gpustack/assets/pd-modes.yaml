@@ -792,7 +792,7 @@ modes:
             requires:
               prefill: "0.5.23"
               decode: "0.5.23"
-              router: "0.1.0"
+              router: ">=0.1.0"
             sglang_router: &native_sglang_router
               membership_update: restart
               protocol: same_dispatch
@@ -816,7 +816,7 @@ modes:
             requires:
               prefill: ">=0.5.23"
               decode: ">=0.5.23"
-              router: "0.1.0"
+              router: ">=0.1.0"
             sglang_router: *native_sglang_router
             features:
               kv_event_routing: &sglang_kv_event_affinity
@@ -859,7 +859,7 @@ modes:
               encoder: ">=0.5.23"
               prefill: ">=0.5.23"
               decode: ">=0.5.23"
-              router: "0.1.0"
+              router: ">=0.1.0"
             sglang_router: *native_sglang_router
     transport: Mooncake
     display_name: SGLang + Mooncake
@@ -1078,7 +1078,7 @@ modes:
             requires:
               prefill: "0.5.23"
               decode: "0.5.23"
-              router: "0.1.0"
+              router: ">=0.1.0"
             sglang_router: *native_sglang_router
             features:
               kv_event_routing: &sglang_kv_event_routing
@@ -1118,7 +1118,7 @@ modes:
             requires:
               prefill: "0.5.23"
               decode: "0.5.23"
-              router: "0.1.0"
+              router: ">=0.1.0"
             sglang_router: *native_sglang_router
             note: Enables affinity for one cached page on a short prompt when the Router advertises the tuning flag.
             features:
@@ -1127,7 +1127,7 @@ modes:
             requires:
               prefill: ">=0.5.23"
               decode: ">=0.5.23"
-              router: "0.1.0"
+              router: ">=0.1.0"
             sglang_router: *native_sglang_router
             features:
               kv_event_routing: *sglang_kv_event_affinity
@@ -1141,7 +1141,7 @@ modes:
               encoder: ">=0.5.23"
               prefill: ">=0.5.23"
               decode: ">=0.5.23"
-              router: "0.1.0"
+              router: ">=0.1.0"
             sglang_router: *native_sglang_router
             features:
               kv_event_routing: *sglang_kv_event_routing

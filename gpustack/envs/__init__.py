@@ -750,3 +750,33 @@ BOOTSTRAP_WITH_EMBEDDED_SOURCES: Optional[bool] = (
     if _bootstrap_with_embedded_sources is None
     else _bootstrap_with_embedded_sources.lower() == "true"
 )
+
+# Post-training attempt lease. Every Worker claim poll and report renews the
+# heartbeat of its active attempts; the leader fails (or, while cancelling,
+# cancels) an attempt whose heartbeat is older than this. Clamped to >= 60s so
+# a misconfiguration cannot reap attempts between two healthy polls.
+POST_TRAINING_LEASE_SECONDS = max(
+    60, int(os.getenv("GPUSTACK_POST_TRAINING_LEASE_SECONDS", 300))
+)
+# Optional wall-clock budget for one training attempt, measured from its claim.
+# Unset or empty (``None``) means attempts may run indefinitely; an attempt over
+# the budget is asked to cancel and is marked with the ``timeout`` category.
+_post_training_max_runtime = (
+    os.getenv("GPUSTACK_POST_TRAINING_MAX_RUNTIME_SECONDS") or None
+)
+POST_TRAINING_MAX_RUNTIME_SECONDS: Optional[int] = (
+    None if _post_training_max_runtime is None else int(_post_training_max_runtime)
+)
+# How often the leader scans post-training attempts for expired leases.
+POST_TRAINING_LEASE_SCAN_INTERVAL = 30  # in seconds
+# Version of the training executor recorded on each claimed attempt. It must
+# match the executor shipped in GPUSTACK_POST_TRAINING_IMAGE.
+POST_TRAINING_EXECUTOR_VERSION = os.getenv(
+    "GPUSTACK_POST_TRAINING_EXECUTOR_VERSION", "4.6.1"
+)
+# Whether the training image ships vLLM for colocated GRPO rollouts. The
+# default executor image does not, so GRPO jobs requesting ``use_vllm`` are
+# rejected at submission instead of failing after a GPU is claimed.
+POST_TRAINING_VLLM_ROLLOUT = os.getenv(
+    "GPUSTACK_POST_TRAINING_VLLM_ROLLOUT", ""
+).lower() in ("1", "true", "yes")

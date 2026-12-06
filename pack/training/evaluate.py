@@ -55,6 +55,41 @@ def extract_adapter(archive, target):
     return json.loads((target / "adapter_config.json").read_text(encoding="utf-8"))
 
 
+def base_model_error(config, model_dir: Path, base_model_id=None):
+    """Explain why ``model_dir`` is not the base the adapter was trained on.
+
+    The training runner records the selected model: an absolute local path, or
+    a hub repository ID plus the commit it loaded. A repository base matches a
+    Hugging Face cache snapshot (``models--org--name/snapshots/<commit>``) or a
+    directory the caller vouches for with ``--base-model-id``.
+
+    Returns:
+        None when the base matches, otherwise the reason it does not.
+    """
+    recorded = config.get("base_model_name_or_path")
+    if not isinstance(recorded, str) or not recorded:
+        return "The adapter does not record its base model."
+    model_dir = model_dir.resolve()
+    if Path(recorded).is_absolute():
+        if Path(recorded).resolve() != model_dir:
+            return "The adapter's base model path differs from the evaluation snapshot."
+        return None
+    revision = config.get("revision")
+    snapshots = model_dir.parent
+    cached = (
+        snapshots.name == "snapshots"
+        and snapshots.parent.name == "models--" + recorded.replace("/", "--")
+    )
+    if not cached and base_model_id != recorded:
+        return (
+            f"The adapter was trained on {recorded}. Provide its snapshot directory "
+            "or confirm it with --base-model-id."
+        )
+    if cached and revision and model_dir.name != revision:
+        return f"The adapter was trained on {recorded} at revision {revision}."
+    return None
+
+
 def decode(model, tokenizer, prompts, generation, batch_size, device):
     import torch
 
@@ -114,6 +149,10 @@ def main():
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument(
+        "--base-model-id",
+        help="Hub repository ID the local model directory is a snapshot of.",
+    )
     args = parser.parse_args()
     if min(args.batch_size, args.threads, args.max_new_tokens) < 1:
         parser.error(
@@ -150,14 +189,9 @@ def main():
     )
     with tempfile.TemporaryDirectory(prefix="post-training-adapter-") as temp:
         config = extract_adapter(args.adapter_zip, Path(temp))
-        trained_base = Path(config["base_model_name_or_path"])
-        if (
-            not trained_base.is_absolute()
-            or trained_base.resolve() != args.model.resolve()
-        ):
-            parser.error(
-                "The adapter's base model path differs from the evaluation snapshot."
-            )
+        mismatch = base_model_error(config, args.model, args.base_model_id)
+        if mismatch:
+            parser.error(mismatch)
         model = AutoModelForCausalLM.from_pretrained(
             model_path,
             local_files_only=True,

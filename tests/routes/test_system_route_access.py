@@ -119,6 +119,9 @@ def management_api(management_app, monkeypatch):
     )
     handler = AsyncMock(return_value=Response(status_code=204))
     session = AsyncMock()
+    # Feature-gated routers must be reachable for their auth tier to be exercised.
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_ENABLED", "true")
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_TOKENIZER_PREVIEW", "true")
     for route in management_app.routes:
         if isinstance(route, APIRoute):
             # Preserve dependency solving and dispatch; isolate handler side effects.

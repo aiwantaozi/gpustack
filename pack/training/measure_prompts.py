@@ -1,11 +1,17 @@
-"""Count initial rollout prompt tokens using the training image's tokenizer and TRL template."""
+"""Count initial rollout prompt tokens with the model's tokenizer.
+
+The server runs this in a bounded CPU container with a 12-second budget, so it
+uses the Transformers tokenizer and chat template directly instead of
+importing ms-swift. For agentic GRPO the prompt includes the fact-lookup tool
+schemas the rollout advertises.
+"""
 
 import json
 import sys
 from pathlib import Path
 
-from agentic_rl import ToolUseGame
-from train import model_reference
+from agentic_rl import TOOLS
+from training_job import model_reference
 
 
 def count_prompts(request):
@@ -18,24 +24,10 @@ def count_prompts(request):
         trust_remote_code=False,
         local_files_only=True,
     )
-    tools = None
-    template = None
-    if request["recipe"] == "agentic-grpo":
-        from trl.chat_template_utils import (
-            get_training_chat_template,
-            is_chat_template_prefix_preserving,
-        )
-
-        env = ToolUseGame(None)
-        tools = [env.list_fact_keys, env.lookup]
-        if not is_chat_template_prefix_preserving(tokenizer):
-            template = get_training_chat_template(tokenizer)
-    # GRPOTrainer._tokenize_prompts and DistillationTrainer use the generation
-    # prompt and per-environment tools for conversational text inputs.
+    tools = TOOLS if request["recipe"] == "agentic-grpo" else None
     encoded = tokenizer.apply_chat_template(
         conversation=request["prompts"],
         tools=tools,
-        chat_template=template,
         add_generation_prompt=True,
         tokenize=True,
         return_dict=True,

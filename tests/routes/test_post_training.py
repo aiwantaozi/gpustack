@@ -25,6 +25,7 @@ from gpustack.schemas.post_training import (
     PostTrainingJobCreate,
     PostTrainingJobPublic,
     PostTrainingWorkerReport,
+    OpdTrainingOptions,
 )
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, WorkerStateEnum
@@ -210,8 +211,9 @@ async def test_create_opd_job_persists_resolved_options_and_teacher(
     assert job.model_id == "owner/student"
     assert job.teacher_model_id == expected_teacher
     assert job.teacher_model_source == selection.get("teacher_model_source")
-    expected = _OPD_DEFAULTS | (options or {})
-    assert job.opd_options == expected
+    expected = OpdTrainingOptions(**(options or {})).model_dump(mode="json")
+    assert job.opd_options is None
+    assert job.training_options == expected
 
     job.id = 8
     job.created_at = job.updated_at = datetime.now(timezone.utc)
@@ -219,7 +221,8 @@ async def test_create_opd_job_persists_resolved_options_and_teacher(
     claim = PostTrainingClaim.model_validate(
         await post_training._claim_payload(session, job)
     )
-    assert claim.model_dump()["opd_options"] == expected
+    assert claim.training_options == expected
+    assert claim.gpu_count == 1
     assert claim.teacher_model_id == expected_teacher
     assert claim.teacher_model_source == selection.get("teacher_model_source")
 
@@ -317,7 +320,9 @@ async def test_dpo_recipe_publishes_defaults_and_freezes_job_parameters(monkeypa
     claim = PostTrainingClaim.model_validate(
         await post_training._claim_payload(session, job)
     )
-    assert claim.model_dump()["dpo_options"] == defaults | overrides
+    resolved = recipes["dpo"]["training_options"] | overrides
+    assert claim.training_options == job.training_options == resolved
+    assert resolved["loss_type"] == "sigmoid" and resolved["max_length"] == 768
 
 
 @pytest.mark.parametrize(
@@ -520,7 +525,7 @@ def test_trajectories_are_append_only_and_kept_across_attempts(tmp_path, monkeyp
     post_training._save_trajectories(job, _report(trajectories=[start]))
     post_training._save_trajectories(job, _report(trajectories=[start, finish]))
     post_training._save_trajectories(job, _report(trajectories=[start]))
-    with pytest.raises(ConflictException):
+    with pytest.raises(InvalidException):
         post_training._save_trajectories(
             job, _report(trajectories=[start | {"event": "rewritten"}])
         )
@@ -576,6 +581,7 @@ async def test_claim_freezes_assignment_and_returns_dataset(monkeypatch):
         exec=AsyncMock(
             side_effect=[
                 SimpleNamespace(first=lambda: None),
+                SimpleNamespace(all=lambda: [job]),
                 SimpleNamespace(first=lambda: job),
             ]
         ),
@@ -775,7 +781,7 @@ async def test_automatic_distillation_reads_both_configs(monkeypatch):
             "bf16_gib": 8,
             "fp32_gib": 13,
             "estimator_version": "0.1.0",
-            "schema_version": 1,
+            "schema_version": 2,
         }
     )
     monkeypatch.setattr(post_training_sizing, "estimator_api", lambda: calculate)
@@ -824,7 +830,9 @@ async def test_automatic_distillation_reads_both_configs(monkeypatch):
         ("org/teacher", "modelscope", []),
     ]
     sent = calculate.call_args.args[0]
-    assert sent["recipe"] == "opd" and sent["schema_version"] == 1
+    # The request speaks the estimator protocol this server is built against.
+    assert post_training_sizing.ESTIMATOR_PROTOCOL == 2
+    assert sent["recipe"] == "opd" and sent["schema_version"] == 2
     assert sent["model_config"] == sent["teacher_config"] == config
     assert sent["observations"] == [] and sent["prompt_measurement"] is None
     assert estimate["method"] == "static_v1"
@@ -886,7 +894,8 @@ async def test_repeated_metrics_are_idempotent_and_distinct_events_survive():
     stored = [call.args[0] for call in session.add.call_args_list]
     assert [(row.seq, row.step, row.value) for row in stored] == [(2, 2, 0.22)]
     report.metrics[0].value = 0.11
-    with pytest.raises(ConflictException) as error:
+    # 409 tells the Worker its attempt is gone, so a payload error must not use it.
+    with pytest.raises(InvalidException) as error:
         await post_training._append_metrics(session, _job(), report)
 
     assert 'cannot be overwritten' in error.value.message

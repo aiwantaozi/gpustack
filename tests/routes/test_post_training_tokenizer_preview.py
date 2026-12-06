@@ -181,16 +181,22 @@ async def _claim(client, worker_id=11, header_id=None):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "recipe,dataset_id,train_count,validation_count,max_length",
-    [("sft-lora", 3, 5, 5, 1024), ("dpo", 5, 1, 0, 256)],
+    "recipe,dataset_id,train_count,validation_count,max_length,options",
+    [
+        ("sft-lora", 3, 5, 5, 1024, None),
+        ("dpo", 5, 1, 0, 256, "dpo_options"),
+        ("dpo", 5, 1, 0, 32768, "dpo_options"),
+        ("sft-lora", 3, 5, 5, 8192, "training_options"),
+        ("dpo", 5, 1, 0, 4096, "training_options"),
+    ],
 )
 async def test_user_submits_and_worker_reports_bounded_statistics(
-    previews, recipe, dataset_id, train_count, validation_count, max_length
+    previews, recipe, dataset_id, train_count, validation_count, max_length, options
 ):
     client, ctx, clock, _ = previews
     request = {"recipe": recipe, "dataset_id": dataset_id, "cluster_id": 2}
-    if recipe == "dpo":
-        request["dpo_options"] = {"max_length": max_length}
+    if options is not None:
+        request[options] = {"max_length": max_length}
     created = await client.post(_PATH, json=request)
     assert created.status_code == 201, created.text
     preview = created.json()
@@ -210,8 +216,11 @@ async def test_user_submits_and_worker_reports_bounded_statistics(
     assert datetime.fromisoformat(claim_body["expires_at"]) == clock[0] + timedelta(
         minutes=3
     )
+    assert claim_body["max_length"] == max_length
     if recipe == "dpo":
         assert claim_body["dpo_options"]["max_length"] == max_length
+    else:
+        assert claim_body["dpo_options"] is None
     assert (await _claim(client)).json() == claim_body
     assert (await client.get(url)).json()["state"] == "running"
 
@@ -327,3 +336,21 @@ async def test_preview_rejects_non_local_or_archived_and_reports_worker_failure(
     monkeypatch.delenv("GPUSTACK_POST_TRAINING_TOKENIZER_PREVIEW")
     assert (await client.get(f"{_PATH}/capabilities")).json() == {"enabled": False}
     assert (await client.post(_PATH, json=_REQUEST)).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_options",
+    [
+        {"recipe": "sft-lora", "dpo_options": {"max_length": 512}},
+        {"recipe": "dpo", "dpo_options": {"max_length": 32769}},
+        {"recipe": "sft-lora", "training_options": {"max_length": 32769}},
+        {"recipe": "sft-lora", "training_options": {"beta": 0.1}},
+    ],
+)
+async def test_preview_rejects_options_outside_the_training_schema(
+    previews, request_options
+):
+    client, _, _, _ = previews
+    request = {"dataset_id": 3, "cluster_id": 2} | request_options
+    assert (await client.post(_PATH, json=request)).status_code == 422

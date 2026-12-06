@@ -1,9 +1,18 @@
+# Direct dependencies of the training image. Dockerfile installs the fully
+# resolved requirements-lock.txt; regenerate it after changing this file (see
+# README "Dependencies").
+torch==2.11.0+cu128
+ms-swift==4.6.1
+transformers==5.22.2
+trl==0.29.1
+peft==0.20.0
 accelerate==1.16.0
-datasets==5.2.0
-huggingface-hub==2.4.0
+datasets==4.8.4
+deepspeed==0.19.7
 modelscope==1.38.0
-peft==0.22.0
+huggingface-hub==1.33.0
 safetensors==0.8.0
 tokenizers==0.23.3
-transformers==5.22.2
-trl==1.19.0
+# ms-swift 4.6.1 imports msgspec in every RLHF trainer (DPO, GRPO, GKD) but
+# does not declare it in requirements/framework.txt.
+msgspec==0.23.0

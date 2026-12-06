@@ -23,13 +23,13 @@ from gpustack.routes.post_training import (
     require_active_training_dataset,
 )
 from gpustack.schemas.post_training import (
-    DpoOptions,
     PostTrainingClaimRequest,
     PostTrainingDataset,
     PostTrainingDatasetInput,
     _validate_model_reference,
 )
 from gpustack.schemas.post_training_tokenizer_preview import (
+    DEFAULT_PREVIEW_SEQUENCE_LENGTH,
     MAX_TOKENIZER_PREVIEW_ROWS,
     PostTrainingTokenizerPreview,
     TokenizerPreviewClaim,
@@ -150,11 +150,7 @@ async def create_tokenizer_preview(
             dataset_id=dataset.id,
             recipe=payload.recipe,
             model_id=model_id,
-            dpo_options=(
-                (payload.dpo_options or DpoOptions()).model_dump()
-                if payload.recipe == "dpo"
-                else None
-            ),
+            dpo_options=payload.stored_options(),
             expires_at=now + _QUEUED_TTL,
         ),
     )
@@ -225,6 +221,12 @@ def _sample_dataset(dataset: PostTrainingDataset) -> PostTrainingDatasetInput:
     return sample
 
 
+def _preview_length(preview: PostTrainingTokenizerPreview) -> int:
+    return (preview.dpo_options or {}).get(
+        "max_length", DEFAULT_PREVIEW_SEQUENCE_LENGTH
+    )
+
+
 async def _claim_payload(
     session: SessionDep, preview: PostTrainingTokenizerPreview
 ) -> TokenizerPreviewClaim:
@@ -233,7 +235,8 @@ async def _claim_payload(
         id=preview.id,
         recipe=preview.recipe,
         model_id=preview.model_id,
-        dpo_options=preview.dpo_options,
+        dpo_options=preview.dpo_options if preview.recipe == "dpo" else None,
+        max_length=_preview_length(preview),
         expires_at=preview.expires_at,
         dataset=_sample_dataset(dataset),
     )
@@ -296,7 +299,7 @@ async def _check_result(
     preview: PostTrainingTokenizerPreview,
     result: TokenizerPreviewResult,
 ) -> None:
-    max_length = (preview.dpo_options or {}).get("max_length", 1024)
+    max_length = _preview_length(preview)
     if (
         result.recipe != preview.recipe
         or result.model_revision is not None

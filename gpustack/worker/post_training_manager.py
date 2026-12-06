@@ -1,15 +1,19 @@
-"""Run a training attempt as a short-lived workload on an opted-in worker."""
+"""Run training attempts as short-lived workloads on an opted-in worker."""
 
 import json
 import logging
-import math
 import os
+import re
+import shutil
 import tempfile
+from dataclasses import dataclass
 from zipfile import ZIP_STORED, ZipFile
 from pathlib import Path
 
+import httpx
 from gpustack_runtime.deployer import (
     Container,
+    ContainerCapabilities,
     ContainerEnv,
     ContainerExecution,
     ContainerMount,
@@ -22,12 +26,14 @@ from gpustack_runtime.deployer import (
     create_workload,
     delete_workload,
     get_workload,
+    list_workloads,
 )
 
 from gpustack.schemas.post_training import (
     MAX_TRAJECTORY_EVENTS,
     MAX_TRAJECTORY_LINE_BYTES,
     TRAINING_LOG_LIMIT,
+    TrainingMetricInput,
     TrainingTrajectoryEvent,
 )
 from gpustack.utils.post_training import (
@@ -52,6 +58,54 @@ TERMINAL_WORKLOAD_STATES = {
     WorkloadStatusStateEnum.INACTIVE,
     WorkloadStatusStateEnum.FAILED,
 }
+TERMINAL_REPORT_STATES = {"succeeded", "failed", "cancelled"}
+CANCEL_STATES = {"cancelling", "cancel_requested"}
+ERROR_CATEGORIES = frozenset(
+    {
+        "oom",
+        "device",
+        "model_load",
+        "input",
+        "network",
+        "executor",
+        "worker_lost",
+        "timeout",
+        "unknown",
+    }
+)
+# A container killed by SIGKILL exits with 128 + 9. Nothing on the worker sends
+# SIGKILL to a running trainer outside cancellation, which takes another path,
+# so this exit is the kernel OOM killer (host RAM or the cgroup limit).
+SIGKILL_EXIT_CODE = 137
+METRIC_BATCH = 2000
+# Bounds the metric backlog drained before a terminal report (100k points).
+MAX_TERMINAL_METRIC_BATCHES = 50
+TRAINING_SHM_BYTES = 16 * GIB
+# On SIGTERM the runner asks every rank to save a checkpoint before exiting,
+# escalating to the process group after the stop grace and killing it after
+# the kill grace. The container grace covers both so Docker never kills the
+# trainer while a checkpoint is being written.
+TRAINING_STOP_GRACE_SECONDS = 60
+TRAINING_KILL_GRACE_SECONDS = 15
+TRAINING_TERMINATION_GRACE_SECONDS = (
+    TRAINING_STOP_GRACE_SECONDS + TRAINING_KILL_GRACE_SECONDS + 15
+)
+REPORT_STATE_FILE = "report-state.json"
+ERROR_FILE_LIMIT = 4096
+WORKLOAD_NAME = re.compile(r"^gpustack-training-(\d+)-(\d+)-(\d+)$")
+ATTEMPT_DIRECTORY = re.compile(r"^(?:attempt|scratch)-(\d+)$")
+
+
+class TrainingDeviceError(RuntimeError):
+    """The attempt's GPU assignment cannot be honored on this worker."""
+
+
+@dataclass(frozen=True)
+class _AttemptPaths:
+    name: str
+    inputs: Path
+    scratch: Path
+    output: Path
 
 
 def _workload_log_tail(name: str) -> str | None:
@@ -76,50 +130,149 @@ def _workload_log_tail(name: str) -> str | None:
         return None
 
 
-def _points(path: Path, attempt: int) -> list[dict]:
-    if not path.is_file():
+def _file_tail(path: Path, limit: int) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - limit))
+            data = stream.read(limit)
+    except OSError:
+        logger.debug("Could not read %s", path, exc_info=True)
+        return None
+    return data.decode("utf-8", errors="replace")[-limit:] or None
+
+
+def _training_logs(output: Path, name: str) -> str | None:
+    """The runner's own log is complete; the container log is the fallback."""
+    return _file_tail(output / "training.log", TRAINING_LOG_LIMIT) or (
+        _workload_log_tail(name)
+    )
+
+
+def _training_error(output: Path) -> tuple[str | None, str | None]:
+    """Read the runner's classified failure as (category, message)."""
+    text = _file_tail(output / "training-error.json", ERROR_FILE_LIMIT + 1)
+    if text is None or len(text) > ERROR_FILE_LIMIT:
+        return None, None
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None, None
+    if not isinstance(body, dict):
+        return None, None
+    category = body.get("category")
+    message = body.get("message")
+    if category not in ERROR_CATEGORIES:
+        category = "unknown"
+    if not isinstance(message, str) or not message.strip():
+        message = None
+    return category, message[:500].strip() if message else None
+
+
+def _legacy_training_error(output: Path) -> str | None:
+    error_file = output / "training-error.txt"
+    if error_file.is_symlink() or not error_file.is_file():
+        return None
+    try:
+        with error_file.open(encoding="utf-8") as stream:
+            return stream.read(500).strip() or None
+    except (OSError, UnicodeError):
+        return None
+
+
+def _killed_by_oom(exit_info) -> bool:
+    return (
+        getattr(exit_info, "reason", None) == "OOMKilled"
+        or exit_info.exit_code == SIGKILL_EXIT_CODE
+    )
+
+
+def _metric_batch(path: Path, attempt: int, after: int, limit: int) -> list[dict]:
+    """Return up to ``limit`` valid metrics of ``attempt`` with seq above ``after``.
+
+    A point without an explicit ``seq`` uses its line number, which stays
+    stable because the runner only appends.
+    """
+    if path.is_symlink() or not path.is_file():
         return []
     observations = []
-    with path.open(encoding="utf-8") as stream:
-        for seq, line in enumerate(stream, 1):
-            # Leave the writer's final partial line for the next poll.
-            if not line.endswith("\n"):
-                break
-            try:
-                point = json.loads(line)
-                if point.get("attempt", attempt) == attempt and math.isfinite(
-                    point["value"]
-                ):
-                    observations.append(
-                        {
-                            "seq": seq,
-                            "step": point["step"],
-                            "name": point["name"],
-                            "value": point["value"],
-                        }
-                    )
-            except (ValueError, TypeError, KeyError):
-                logger.warning("Ignoring an invalid training metric")
-    return observations
-
-
-def _trajectories(path: Path, attempt: int) -> list[dict]:
-    if not path.is_file():
-        return []
-    events = []
     with path.open("rb") as stream:
-        while len(events) < MAX_TRAJECTORY_EVENTS:
-            line = stream.readline(MAX_TRAJECTORY_LINE_BYTES)
-            # Keep an incomplete final line for the next poll.
+        for line_number, line in enumerate(stream, 1):
+            # Leave the writer's final partial line for the next poll.
             if not line.endswith(b"\n"):
                 break
             try:
+                point = json.loads(line)
+                if point.get("attempt", attempt) != attempt:
+                    continue
+                metric = TrainingMetricInput.model_validate(
+                    {
+                        "seq": point.get("seq", line_number),
+                        "step": point["step"],
+                        "name": point["name"],
+                        "value": point["value"],
+                    }
+                )
+            except (ValueError, TypeError, KeyError, AttributeError):
+                logger.warning("Ignoring an invalid training metric")
+                continue
+            if metric.seq <= after:
+                continue
+            observations.append(metric.model_dump())
+            if len(observations) >= limit:
+                break
+    return observations
+
+
+def _points(path: Path, attempt: int) -> list[dict]:
+    return _metric_batch(path, attempt, 0, 10000)
+
+
+def _bounded_lines(stream, limit: int):
+    """Yield complete lines up to ``limit`` bytes, and None for longer ones.
+
+    Stops at a final line that the writer has not finished yet.
+    """
+    while True:
+        line = stream.readline(limit)
+        if line.endswith(b"\n"):
+            yield line
+            continue
+        if len(line) < limit:
+            return
+        while True:
+            rest = stream.readline(limit)
+            if rest.endswith(b"\n"):
+                break
+            if len(rest) < limit:
+                return
+        yield None
+
+
+def _trajectories(path: Path, attempt: int) -> list[dict]:
+    """Return the attempt's events as the contiguous sequence the server accepts."""
+    if path.is_symlink() or not path.is_file():
+        return []
+    events = []
+    with path.open("rb") as stream:
+        for line in _bounded_lines(stream, MAX_TRAJECTORY_LINE_BYTES):
+            if len(events) >= MAX_TRAJECTORY_EVENTS:
+                break
+            try:
+                if line is None:
+                    raise ValueError("Trajectory event exceeds the line limit")
                 event = TrainingTrajectoryEvent.model_validate_json(line)
             except ValueError:
                 logger.warning("Ignoring an invalid training trajectory event")
+                continue
+            if event.attempt != attempt or event.sequence <= len(events):
+                continue
+            if event.sequence != len(events) + 1:
+                logger.warning("Training trajectory events skip a sequence number")
                 break
-            if event.attempt == attempt:
-                events.append(event.model_dump())
+            events.append(event.model_dump())
     return events
 
 
@@ -130,6 +283,27 @@ def _contained_path(root: Path, value: str) -> Path:
     return path
 
 
+def _checkpoint_committed(path: Path, step: int) -> bool:
+    """Whether the runner committed this checkpoint after every rank saved it.
+
+    The runner writes ``.complete`` only after verifying the files that the
+    attempt's backend needs (per-rank RNG state for DDP, ``global_step*``
+    shards for ZeRO), so the marker, not a fixed file list, decides.
+    """
+    marker = path / ".complete"
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        committed = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(committed, dict)
+        and committed.get("step") == step
+        and (path / "trainer_state.json").is_file()
+    )
+
+
 def _checkpoint(output: Path) -> str | None:
     checkpoints = output / "checkpoints"
     if not checkpoints.is_dir():
@@ -137,21 +311,9 @@ def _checkpoint(output: Path) -> str | None:
     candidates = {}
     for path in checkpoints.glob("checkpoint-*"):
         number = path.name.removeprefix("checkpoint-")
-        complete = all(
-            (path / name).is_file()
-            for name in (
-                ".complete",
-                "optimizer.pt",
-                "scheduler.pt",
-                "trainer_state.json",
-                "adapter_config.json",
-                "adapter_model.safetensors",
-                "rng_state.pth",
-            )
-        )
         if (
             number.isdigit()
-            and complete
+            and _checkpoint_committed(path, int(number))
             and path.resolve().is_relative_to(output.resolve())
         ):
             candidates[int(number)] = path
@@ -160,12 +322,51 @@ def _checkpoint(output: Path) -> str | None:
     return None
 
 
+def _load_progress(path: Path, attempt: int) -> dict:
+    """Read what the server has acknowledged for this attempt."""
+    progress = {"attempt": attempt, "metrics_seq": 0, "trajectories": 0}
+    if path.is_symlink() or not path.is_file():
+        return progress
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        if stored.get("attempt") == attempt:
+            for key in ("metrics_seq", "trajectories"):
+                value = stored.get(key)
+                if isinstance(value, int) and value >= 0:
+                    progress[key] = value
+    except (OSError, ValueError, AttributeError):
+        logger.warning("Ignoring unreadable training report progress at %s", path)
+    return progress
+
+
+def _save_progress(path: Path, progress: dict) -> None:
+    if not path.parent.is_dir():
+        return
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", dir=path.parent, delete=False, encoding="utf-8"
+        ) as stream:
+            json.dump(progress, stream)
+        os.replace(stream.name, path)
+    except OSError:
+        logger.warning("Could not persist training report progress at %s", path)
+
+
+def _is_conflict(exc: Exception) -> bool:
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409
+
+
 class PostTrainingManager:
     def __init__(self, worker_id_getter, clientset_getter, config):
         self._worker_id = worker_id_getter
         self._clientset = clientset_getter
         self._config = config
         self._image = os.getenv("GPUSTACK_POST_TRAINING_IMAGE")
+        # Set when the configured training image is the vLLM variant, so the
+        # server may hand this Worker GRPO jobs with vLLM rollout.
+        self._vllm_rollout = os.getenv(
+            "GPUSTACK_POST_TRAINING_IMAGE_VLLM", ""
+        ).lower() in ("1", "true", "yes")
         self._directory = Path(config.data_dir) / "post-training"
         self._tokenizer_preview = (
             TrainingTokenizerPreview(config, self._image, self._directory)
@@ -190,92 +391,229 @@ class PostTrainingManager:
             # The server independently checks the worker's identity and pool.
             if not is_training_worker(worker):
                 return
-            response = client.post(
-                "/post-training/worker/claim",
-                json={
-                    "worker_id": worker.id,
-                    "supports_gpu_pinning": DockerDeployer.is_supported(),
-                },
-            )
-            response.raise_for_status()
-            job = response.json()
-            if job is not None:
-                self._reconcile(client, worker, job)
+            attempts, authoritative = self._claim(client, worker)
         except Exception:
-            logger.exception("Could not reconcile the training attempt")
+            logger.exception("Could not claim training attempts")
+            return
+        if authoritative:
+            try:
+                self._remove_inactive(worker.id, attempts)
+            except Exception:
+                # A reclaimed attempt may still hold GPUs the server has already
+                # handed to a new attempt, so nothing launches until it is gone.
+                # Claims keep renewing the active leases in the meantime.
+                logger.exception("Could not remove inactive training attempts")
+                return
+        for job in attempts:
+            self._reconcile_attempt(client, worker, job)
+
+    def _claim(self, client, worker) -> tuple[list[dict], bool]:
+        """Return the worker's active attempts and whether the list is complete."""
+        supports_pinning = DockerDeployer.is_supported()
+        response = client.post(
+            "/post-training/worker/claims",
+            json={
+                "worker_id": worker.id,
+                "supports_gpu_pinning": supports_pinning,
+                "vllm_rollout": self._vllm_rollout,
+                "max_new": 1,
+            },
+        )
+        if response.status_code not in (404, 405):
+            response.raise_for_status()
+            return list(response.json().get("attempts") or []), True
+        # A server without the multi-attempt API leases one attempt per worker.
+        response = client.post(
+            "/post-training/worker/claim",
+            json={"worker_id": worker.id, "supports_gpu_pinning": supports_pinning},
+        )
+        response.raise_for_status()
+        job = response.json()
+        return ([job] if job is not None else []), False
+
+    def _paths(self, worker_id: int, job_id: int, attempt: int) -> _AttemptPaths:
+        root = self._directory / str(job_id)
+        return _AttemptPaths(
+            name=f"gpustack-training-{worker_id}-{job_id}-{attempt}",
+            inputs=root / f"attempt-{attempt}",
+            scratch=root / f"scratch-{attempt}",
+            output=root / "output",
+        )
+
+    def _attempt_paths(self, worker_id: int, job) -> _AttemptPaths:
+        return self._paths(worker_id, int(job["id"]), int(job["attempt"]))
+
+    def _reconcile_attempt(self, client, worker, job):
+        try:
+            self._reconcile(client, worker, job)
+        except Exception as exc:
+            if _is_conflict(exc):
+                logger.info(
+                    "Training attempt %s of job %s is no longer active",
+                    job.get("attempt"),
+                    job.get("id"),
+                )
+                self._release(self._attempt_paths(worker.id, job))
+                return
+            logger.exception(
+                "Could not reconcile attempt %s of training job %s",
+                job.get("attempt"),
+                job.get("id"),
+            )
+
+    def _release(self, paths: _AttemptPaths) -> None:
+        """Remove an attempt's container and inputs; output stays for resuming."""
+        try:
+            if get_workload(paths.name) is not None:
+                delete_workload(paths.name)
+        except Exception:
+            logger.exception("Could not delete training workload %s", paths.name)
+        self._remove_attempt_files(paths)
+
+    @staticmethod
+    def _remove_attempt_files(paths: _AttemptPaths) -> None:
+        for directory in (paths.inputs, paths.scratch):
+            if directory.is_dir() and not directory.is_symlink():
+                shutil.rmtree(directory, ignore_errors=True)
+
+    def _remove_inactive(self, worker_id: int, attempts: list[dict]) -> None:
+        active = {(int(job["id"]), int(job["attempt"])) for job in attempts}
+        for workload in list_workloads(labels={"type": "post-training"}) or []:
+            if (workload.labels or {}).get("type") != "post-training":
+                continue
+            match = WORKLOAD_NAME.match(workload.name or "")
+            if match is None or int(match.group(1)) != worker_id:
+                continue
+            job_id, attempt = int(match.group(2)), int(match.group(3))
+            if (job_id, attempt) in active:
+                continue
+            logger.info("Removing inactive training workload %s", workload.name)
+            self._release(self._paths(worker_id, job_id, attempt))
+        if not self._directory.is_dir():
+            return
+        for root in self._directory.iterdir():
+            if not root.name.isdigit() or root.is_symlink() or not root.is_dir():
+                continue
+            for directory in root.iterdir():
+                match = ATTEMPT_DIRECTORY.match(directory.name)
+                if match is None or directory.is_symlink():
+                    continue
+                key = (int(root.name), int(match.group(1)))
+                if key not in active and directory.is_dir():
+                    shutil.rmtree(directory, ignore_errors=True)
 
     def _reconcile(self, client, worker, job):
-        job_id, attempt = int(job["id"]), int(job["attempt"])
-        name = f"gpustack-training-{worker.id}-{job_id}-{attempt}"
-        root = self._directory / str(job_id)
-        inputs = root / f"attempt-{attempt}"
-        output = root / "output"
-        workload = get_workload(name)
-        if job["state"] in {"cancelling", "cancel_requested"}:
+        paths = self._attempt_paths(worker.id, job)
+        workload = get_workload(paths.name)
+        if job["state"] in CANCEL_STATES:
             logs = None
             if workload is not None:
-                logs = _workload_log_tail(name)
-                delete_workload(name)
-                if get_workload(name) is not None:
+                logs = _training_logs(paths.output, paths.name)
+                delete_workload(paths.name)
+                if get_workload(paths.name) is not None:
                     return
-            self._report(client, worker.id, job, "cancelled", output, logs=logs)
+            self._report(client, worker.id, job, "cancelled", paths.output, logs=logs)
             return
         if workload is None:
-            if inputs.exists():
+            if paths.inputs.exists():
                 self._report(
                     client,
                     worker.id,
                     job,
                     "failed",
-                    output,
+                    paths.output,
                     error="Training workload disappeared. Resume from a checkpoint.",
+                    error_category="unknown",
                 )
                 return
             try:
-                self._launch(worker, job, name, inputs, output)
+                self._launch(worker, job, paths)
             except Exception as exc:
                 logger.exception("Training workload launch failed")
                 # A timed-out creation request might still have started a container.
-                if get_workload(name) is None:
+                if get_workload(paths.name) is None:
                     self._report(
-                        client, worker.id, job, "failed", output, error=str(exc)[:500]
+                        client,
+                        worker.id,
+                        job,
+                        "failed",
+                        paths.output,
+                        error=str(exc)[:500],
+                        error_category=(
+                            "device"
+                            if isinstance(exc, TrainingDeviceError)
+                            else "executor"
+                        ),
                     )
             return
         if workload.state not in TERMINAL_WORKLOAD_STATES:
             self._report(
-                client, worker.id, job, "running", output, logs=_workload_log_tail(name)
+                client,
+                worker.id,
+                job,
+                "running",
+                paths.output,
+                logs=_training_logs(paths.output, paths.name),
             )
             return
-        self._finish(client, worker.id, job, workload, name, output)
+        self._finish(client, worker.id, job, workload, paths.name, paths.output)
 
-    def _launch(self, worker, job, name, inputs, output):
-        device_index = _training_gpu_index(worker, job)
+    def _launch(self, worker, job, paths: _AttemptPaths):
+        inputs, scratch, output = paths.inputs, paths.scratch, paths.output
+        devices = _training_gpus(worker, job)
+        pinned = bool(_gpu_assignments(job))
         image_digest = training_image_digest(self._image)
-        if job.get("assigned_gpu") and image_digest:
-            device = next(
-                device
-                for device in training_cuda_devices(worker)
-                if device.index == device_index
-            )
-            signature = calibration_device_signature(device, image_digest)
+        # Calibration describes one physical GPU; a multi-GPU run measures a
+        # different (distributed) workload, so it carries no device signature.
+        if pinned and len(devices) == 1 and image_digest:
+            signature = calibration_device_signature(devices[0], image_digest)
             if signature:
                 job = {**job, "calibration_device_signature": signature}
         inputs.mkdir(parents=True, mode=0o700)
+        scratch.mkdir(exist_ok=True, mode=0o700)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
-        (output / "result.json").unlink(missing_ok=True)
-        (output / "training-error.txt").unlink(missing_ok=True)
+        for stale in (
+            "result.json",
+            "training-error.txt",
+            "training-error.json",
+            "training.log",
+        ):
+            (output / stale).unlink(missing_ok=True)
         config = inputs / "job.json"
         config.write_text(json.dumps(job), encoding="utf-8")
         config.chmod(0o600)
         cache = self._directory / "model-cache"
         cache.mkdir(exist_ok=True, mode=0o700)
+        (cache / "modelscope").mkdir(exist_ok=True, mode=0o700)
         local_models = os.getenv("GPUSTACK_POST_TRAINING_MODEL_DIR")
         mounts = [
             ContainerMount(path=str(inputs), mode=ContainerMountModeEnum.ROX),
             ContainerMount(path=str(output)),
             ContainerMount(path=str(cache)),
+            ContainerMount(path=str(scratch)),
         ]
-        envs = [ContainerEnv(name="HF_HOME", value=str(cache))]
+        envs = [
+            ContainerEnv(name="HF_HOME", value=str(cache)),
+            ContainerEnv(name="MODELSCOPE_CACHE", value=str(cache / "modelscope")),
+            ContainerEnv(name="HF_HUB_DISABLE_TELEMETRY", value="1"),
+            ContainerEnv(name="NPROC_PER_NODE", value=str(len(devices))),
+            # The trainer runs as the worker's user, which may have no home in
+            # the image; per-attempt scratch takes compiler and temp caches.
+            ContainerEnv(name="HOME", value=str(scratch)),
+            ContainerEnv(name="TMPDIR", value=str(scratch)),
+            # The uid has no passwd entry in the image; getpass.getuser(), used
+            # by torch's compiler caches, reads these before the passwd file.
+            ContainerEnv(name="USER", value="gpustack-training"),
+            ContainerEnv(name="LOGNAME", value="gpustack-training"),
+            ContainerEnv(
+                name="GPUSTACK_TRAINING_STOP_GRACE_SECONDS",
+                value=str(TRAINING_STOP_GRACE_SECONDS),
+            ),
+            ContainerEnv(
+                name="GPUSTACK_TRAINING_KILL_GRACE_SECONDS",
+                value=str(TRAINING_KILL_GRACE_SECONDS),
+            ),
+        ]
         if local_models:
             envs.append(
                 ContainerEnv(name="GPUSTACK_TRAINING_MODEL_ROOT", value=local_models)
@@ -284,43 +622,58 @@ class PostTrainingManager:
                 ContainerMount(path=local_models, mode=ContainerMountModeEnum.ROX)
             )
         args = [str(config), str(output)]
-        if job.get("assigned_gpu") is not None:
+        if pinned:
             # A runner without the assignment contract must fail at argument parsing.
             args.insert(0, "--verify-gpu-assignment")
         container = Container(
             name="trainer",
             image=self._image,
-            execution=ContainerExecution(args=args, privileged=False),
+            execution=ContainerExecution(
+                args=args,
+                privileged=False,
+                run_as_user=os.getuid(),
+                run_as_group=os.getgid(),
+                # Read-only DAC bypass lets the trainer read model directories
+                # provisioned for another user; every writable mount is the
+                # attempt's own, and no write or ownership override is kept.
+                capabilities=ContainerCapabilities(
+                    drop=["ALL"], add=["DAC_READ_SEARCH"]
+                ),
+            ),
             restart_policy=ContainerRestartPolicyEnum.NEVER,
-            resources=ContainerResources(**{"nvidia.com/devices": str(device_index)}),
+            resources=ContainerResources(
+                **{
+                    "nvidia.com/devices": ",".join(
+                        str(device.index) for device in devices
+                    )
+                }
+            ),
             mounts=mounts,
             envs=envs,
         )
         plan = WorkloadPlan(
-            name=name,
+            name=paths.name,
             containers=[container],
             labels={"type": "post-training"},
+            # NCCL exchanges tensors between local ranks through /dev/shm.
+            shm_size=TRAINING_SHM_BYTES,
+            termination_grace_period_seconds=TRAINING_TERMINATION_GRACE_SECONDS,
         )
         create_workload(transform_workload_plan(self._config, plan))
 
     def _finish(self, client, worker_id, job, workload, name, output):
         runtime = None
         state, artifact, error = "failed", None, "Training workload exited"
+        category, message = _training_error(output)
         exits = workload.exits or []
         failed_exit = next(
             (item for item in exits if item.exit_code not in (None, 0)), None
         )
         if failed_exit:
             error += f" (code {failed_exit.exit_code})"
-            error_file = output / "training-error.txt"
-            if error_file.is_file() and not error_file.is_symlink():
-                try:
-                    with error_file.open(encoding="utf-8") as stream:
-                        error = stream.read(500).strip() or error
-                except (OSError, UnicodeError):
-                    logger.warning(
-                        "Could not read training input error for job %s", job["id"]
-                    )
+            error = message or _legacy_training_error(output) or error
+            if category is None:
+                category = "oom" if _killed_by_oom(failed_exit) else "executor"
         elif workload.state == WorkloadStatusStateEnum.INACTIVE:
             try:
                 result = json.loads(
@@ -337,6 +690,7 @@ class PostTrainingManager:
                     raise ValueError("The PEFT adapter is incomplete")
                 self._upload_artifact(client, worker_id, job, directory)
                 artifact, state, error = result["artifact"], "succeeded", None
+                category = None
                 if result.get("calibration_runtime"):
                     try:
                         runtime = TrainingCalibrationRuntime.model_validate(
@@ -348,7 +702,11 @@ class PostTrainingManager:
                             job["id"],
                         )
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                error = f"Training artifact could not be verified: {exc}"
+                error = message or f"Training artifact could not be verified: {exc}"
+                category = category or "executor"
+        else:
+            error = message or error
+            category = category or "executor"
         # Upload/read the terminal state before removing diagnostic data.
         self._report(
             client,
@@ -358,7 +716,8 @@ class PostTrainingManager:
             output,
             artifact,
             error,
-            logs=_workload_log_tail(name),
+            logs=_training_logs(output, name),
+            error_category=category,
             **({"calibration_runtime": runtime.model_dump()} if runtime else {}),
         )
         delete_workload(name)
@@ -392,8 +751,8 @@ class PostTrainingManager:
             )
             response.raise_for_status()
 
-    @staticmethod
     def _report(
+        self,
         client,
         worker_id,
         job,
@@ -403,57 +762,124 @@ class PostTrainingManager:
         error=None,
         logs=None,
         calibration_runtime=None,
+        error_category=None,
     ):
+        """Report the attempt, sending only metrics the server has not stored.
+
+        A terminal report first drains the metric backlog in ``running``
+        reports, because the server ignores the metrics of a sealed attempt.
+        """
+        attempt = int(job["attempt"])
+        paths = self._attempt_paths(worker_id, job)
+        state_file = paths.inputs / REPORT_STATE_FILE
+        progress = _load_progress(state_file, attempt)
+        terminal = state in TERMINAL_REPORT_STATES
+        base = {"worker_id": worker_id, "job_id": job["id"], "attempt": attempt}
+        for batch in range(MAX_TERMINAL_METRIC_BATCHES + 1):
+            metrics = _metric_batch(
+                output / "metrics.jsonl", attempt, progress["metrics_seq"], METRIC_BATCH
+            )
+            if (
+                terminal
+                and len(metrics) == METRIC_BATCH
+                and batch < MAX_TERMINAL_METRIC_BATCHES
+            ):
+                self._post_report(client, {**base, "state": "running"}, metrics)
+                progress["metrics_seq"] = max(m["seq"] for m in metrics)
+                _save_progress(state_file, progress)
+                continue
+            break
+        trajectories = _trajectories(output / "trajectories.jsonl", attempt)
+        image_digest = training_image_digest(self._image)
+        payload = {
+            **base,
+            "state": state,
+            # The server keeps a prefix of trajectory events, so an unchanged
+            # list is omitted rather than resent.
+            "trajectories": (
+                trajectories if len(trajectories) > progress["trajectories"] else []
+            ),
+            "checkpoint": _checkpoint(output),
+            "artifact": artifact,
+            "error": error,
+            "logs": logs,
+            **({"error_category": error_category} if error_category else {}),
+            **({"image_digest": image_digest} if image_digest else {}),
+            **(
+                {"calibration_runtime": calibration_runtime}
+                if calibration_runtime
+                else {}
+            ),
+        }
+        self._post_report(client, payload, metrics)
+        if metrics:
+            progress["metrics_seq"] = max(m["seq"] for m in metrics)
+        progress["trajectories"] = max(progress["trajectories"], len(trajectories))
+        if terminal:
+            # The server has sealed the attempt; its inputs are no longer needed.
+            self._remove_attempt_files(paths)
+        else:
+            _save_progress(state_file, progress)
+
+    @staticmethod
+    def _post_report(client, payload, metrics):
         response = client.post(
-            "/post-training/worker/report",
-            json={
-                "worker_id": worker_id,
-                "job_id": job["id"],
-                "attempt": job["attempt"],
-                "state": state,
-                "metrics": _points(output / "metrics.jsonl", job["attempt"]),
-                "trajectories": _trajectories(
-                    output / "trajectories.jsonl", job["attempt"]
-                ),
-                "checkpoint": _checkpoint(output),
-                "artifact": artifact,
-                "error": error,
-                "logs": logs,
-                **(
-                    {"calibration_runtime": calibration_runtime}
-                    if calibration_runtime
-                    else {}
-                ),
-            },
+            "/post-training/worker/report", json={**payload, "metrics": metrics}
         )
         response.raise_for_status()
 
 
-def _training_gpu_index(worker, job) -> int:
+def _gpu_assignments(job) -> list[dict]:
+    assignments = job.get("assigned_gpus")
+    if assignments:
+        return list(assignments)
+    return [job["assigned_gpu"]] if job.get("assigned_gpu") else []
+
+
+def _training_gpus(worker, job) -> list:
+    """Resolve the attempt's GPUs and verify they still match the assignment."""
     devices = training_cuda_devices(worker)
     if not devices:
-        raise RuntimeError("The training worker requires an NVIDIA CUDA GPU")
-    assignment = job.get("assigned_gpu")
+        raise TrainingDeviceError("The training worker requires an NVIDIA CUDA GPU")
+    assignments = _gpu_assignments(job)
     minimum = job.get("min_gpu_memory_gib")
-    if assignment is None:
+    if not assignments:
         if minimum is not None:
-            raise RuntimeError("The training attempt has no compatible GPU assignment")
-        return devices[0].index
+            raise TrainingDeviceError(
+                "The training attempt has no compatible GPU assignment"
+            )
+        return [devices[0]]
     if not DockerDeployer.is_supported():
-        raise RuntimeError("A GPU-pinned training attempt requires the Docker runtime")
-    matching = [
-        device
-        for device in devices
-        if device.index == assignment["index"] and device.uuid == assignment["uuid"]
-    ]
-    if len(matching) != 1:
-        raise RuntimeError(
-            "The assigned GPU is no longer present on the training worker"
+        raise TrainingDeviceError(
+            "A GPU-pinned training attempt requires the Docker runtime"
         )
-    if minimum is not None and (
-        (training_gpu_memory_bytes(matching[0]) or 0) < minimum * GIB
-    ):
-        raise RuntimeError(
-            "The assigned GPU no longer meets the minimum memory requirement"
+    expected = job.get("gpu_count")
+    if expected is not None and expected != len(assignments):
+        raise TrainingDeviceError(
+            "The training attempt's GPU assignment does not match its GPU count"
         )
-    return matching[0].index
+    if len({item["index"] for item in assignments}) != len(assignments) or len(
+        {item["uuid"] for item in assignments}
+    ) != len(assignments):
+        raise TrainingDeviceError("The GPU assignment repeats a device")
+    selected = []
+    for assignment in assignments:
+        matching = [
+            device
+            for device in devices
+            if device.index == assignment["index"] and device.uuid == assignment["uuid"]
+        ]
+        if len(matching) != 1:
+            raise TrainingDeviceError(
+                f"The assigned GPU {assignment['index']} is no longer present "
+                "on the training worker"
+            )
+        if minimum is not None and (
+            (training_gpu_memory_bytes(matching[0]) or 0) < minimum * GIB
+        ):
+            raise TrainingDeviceError(
+                f"The assigned GPU {assignment['index']} no longer meets the "
+                "minimum memory requirement"
+            )
+        selected.append(matching[0])
+    return selected

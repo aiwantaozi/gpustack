@@ -122,6 +122,7 @@ SYSTEM_ROUTES = frozenset(
         ("POST", benchmarks.update_benchmark_metrics),
         ("POST", benchmarks.update_benchmark_results),
         ("POST", post_training.claim_training_job),
+        ("POST", post_training.claim_training_jobs),
         ("POST", post_training.report_training_job),
         ("POST", post_training.upload_training_artifact),
         ("POST", post_training_tokenizer_preview.claim_tokenizer_preview),

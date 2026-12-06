@@ -1,8 +1,9 @@
 """REST endpoints for dedicated-worker post-training jobs."""
 
 import json
+import math
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import file_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,8 +14,11 @@ import aiofiles
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
+from sqlalchemy import func
 from sqlalchemy.orm import load_only
 from sqlmodel import col, select
+
+from gpustack import envs
 
 from gpustack.api.auth import get_worker_principal, is_server_token_principal
 from gpustack.api.exceptions import (
@@ -45,6 +49,8 @@ from gpustack.schemas.post_training import (
     DpoOptions,
     OpdOptions,
     PostTrainingClaim,
+    PostTrainingClaims,
+    PostTrainingClaimsRequest,
     PostTrainingDataset,
     PostTrainingDatasetCreate,
     PostTrainingDatasetInput,
@@ -61,7 +67,9 @@ from gpustack.schemas.post_training import (
     TrainingMetricPublic,
     TrainingModelSource,
     TrainingQueueReason,
+    TRAINING_EXECUTOR_NAME,
     TrainingTrajectoryEvent,
+    resolve_training_options,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
@@ -75,6 +83,11 @@ from gpustack.server.post_training_dataset_sources import (
     search_dataset_sources,
 )
 from gpustack.utils.model_instance_workers import get_model_instance_worker_match
+from gpustack.server.post_training_calibration import (
+    PEAK_RESERVED_METRIC,
+    oom_floor_gib,
+)
+from gpustack.server.post_training_lease import ACTIVE_STATES, WORKER_LOST_ERROR
 from gpustack.server.post_training_sizing import compute_job_estimate
 from gpustack.utils.gpu import compare_compute_capability
 from gpustack.utils.post_training import (
@@ -84,7 +97,8 @@ from gpustack.utils.post_training import (
     training_gpu_memory_bytes,
 )
 
-_ACTIVE = ("claimed", "running", "cancelling")
+_ACTIVE = ACTIVE_STATES
+EXECUTOR_NAME = TRAINING_EXECUTOR_NAME
 _TERMINAL = ("succeeded", "failed", "cancelled")
 _RECIPE_NAMES = {
     "sft-lora": "SFT with LoRA",
@@ -333,7 +347,13 @@ async def list_training_recipes():
     recipes = []
     for key, name in _enabled_recipes().items():
         models = _configured_models(key)
-        recipe = {"id": key, "name": name, "model_id": models[0], "model_ids": models}
+        recipe = {
+            "id": key,
+            "name": name,
+            "model_id": models[0],
+            "model_ids": models,
+            "training_options": resolve_training_options(key, None).model_dump(),
+        }
         if key == "opd":
             teacher = _teacher_model()
             if teacher is not None:
@@ -639,7 +659,7 @@ async def _job_resource_estimate(
     for worker in workers:
         session.expunge(worker)
     await session.commit()
-    return await compute_job_estimate(
+    estimate = await compute_job_estimate(
         session,
         payload=payload,
         model=model,
@@ -651,6 +671,44 @@ async def _job_resource_estimate(
         owner_id=owner,
         cluster_id=cluster_id,
     )
+    await _apply_oom_floor(session, estimate, payload, model, teacher, options, owner)
+    return estimate
+
+
+async def _apply_oom_floor(
+    session, estimate, payload, model, teacher, training_options, owner
+) -> None:
+    """Keep an automatic estimate above GPUs this setup already ran out of.
+
+    A sized estimate's per-precision floors are raised in place. The observed
+    floor is also kept as ``oom_floor_gib``: an unavailable estimate has no
+    floor of its own, so the job stores it as ``min_gpu_memory_gib``.
+    """
+    floor = await oom_floor_gib(
+        session,
+        payload.recipe,
+        training_options,
+        payload.gpu_count,
+        _executor(),
+        owner_id=owner,
+        dataset_id=payload.dataset_id,
+        model_id=model,
+        model_source=payload.model_source,
+        teacher_model_id=teacher,
+        teacher_model_source=payload.teacher_model_source,
+    )
+    if floor is None:
+        return
+    estimate["oom_floor_gib"] = floor
+    if estimate.get("method") == "static_v1":
+        for key in ("bf16_gib", "fp32_gib"):
+            if estimate.get(key) is not None:
+                estimate[key] = max(estimate[key], floor)
+    estimate["assumptions"] = [
+        *estimate.get("assumptions", []),
+        f"This configuration ran out of memory on a {floor - 1} GiB GPU before; "
+        f"the per-GPU floor is at least {floor} GiB.",
+    ]
 
 
 @router.post("/jobs", response_model=PostTrainingJobPublic, status_code=201)
@@ -675,14 +733,17 @@ async def create_training_job(
     name = payload.name.strip()
     if not name:
         raise InvalidException(message="Job name must not be blank")
-    opd_options = None
-    dpo_options = None
-    if payload.recipe == "opd":
-        opd_options = (payload.opd_options or OpdOptions()).model_dump()
-    elif payload.recipe == "dpo":
-        dpo_options = (payload.dpo_options or DpoOptions()).model_dump()
+    training_options = resolve_training_options(
+        payload.recipe, payload.training_options, gpu_count=payload.gpu_count
+    ).model_dump(mode="json")
+    if training_options.get("use_vllm") and not envs.POST_TRAINING_VLLM_ROLLOUT:
+        raise InvalidException(
+            message="vLLM rollouts are not available in this training image; "
+            "turn off use_vllm"
+        )
     cluster_id = cluster.id
     estimate = None
+    minimum = payload.min_gpu_memory_gib
     if automatic:
         estimate = await _job_resource_estimate(
             session,
@@ -691,10 +752,17 @@ async def create_training_job(
             payload,
             model,
             teacher,
-            opd_options or dpo_options,
+            training_options,
             dataset,
             owner,
         )
+        if payload.gpu_count > 1 and estimate.get("method") != "static_v1":
+            raise InvalidException(
+                message="Automatic sizing is unavailable for this job; set "
+                "min_gpu_memory_gib to request more than one GPU"
+            )
+        if estimate.get("method") != "static_v1":
+            minimum = estimate.get("oom_floor_gib")
         # Recheck archive/ownership under lock after the bounded metadata lookup.
         await require_active_training_dataset(session, ctx, payload.dataset_id)
         await _target_cluster(session, ctx, cluster_id, owner)
@@ -710,10 +778,11 @@ async def create_training_job(
             model_source=payload.model_source,
             teacher_model_id=teacher,
             teacher_model_source=payload.teacher_model_source,
-            opd_options=opd_options,
-            dpo_options=dpo_options,
+            training_options=training_options,
             max_steps=payload.max_steps,
-            min_gpu_memory_gib=payload.min_gpu_memory_gib,
+            gpu_count=payload.gpu_count,
+            min_gpu_memory_gib=minimum,
+            oom_retry_limit=payload.oom_retry_limit,
             resource_estimate=estimate,
         ),
     )
@@ -734,10 +803,55 @@ async def get_training_job(job_id: int, session: SessionDep, ctx: TenantContextD
     return public
 
 
+def lease_cutoff(now: datetime) -> datetime:
+    return now - timedelta(seconds=envs.POST_TRAINING_LEASE_SECONDS)
+
+
+def _lease_expired(job: PostTrainingJob, now: datetime) -> bool:
+    seen = job.heartbeat_at or job.updated_at
+    if seen is None:
+        return True
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+    return seen < lease_cutoff(now)
+
+
+def _worker_lost(worker: Optional[Worker]) -> bool:
+    return (
+        worker is None
+        or worker.deleted_at is not None
+        or worker.unreachable
+        or worker.state in (WorkerStateEnum.NOT_READY, WorkerStateEnum.UNREACHABLE)
+    )
+
+
+async def _force_cancel(session: SessionDep, job: PostTrainingJob) -> None:
+    if job.state not in _ACTIVE:
+        raise ConflictException(message="Only an active training job can be forced")
+    worker = (
+        await session.get(Worker, job.worker_id) if job.worker_id is not None else None
+    )
+    if not _worker_lost(worker) and not _lease_expired(job, datetime.now(timezone.utc)):
+        raise ConflictException(
+            message="The training worker is still reporting; cancel normally"
+        )
+    job.state = "cancelled"
+    job.error_category = "worker_lost"
+    job.error = WORKER_LOST_ERROR
+
+
 @router.post("/jobs/{job_id}/cancel", response_model=PostTrainingJobPublic)
-async def cancel_training_job(job_id: int, session: SessionDep, ctx: TenantContextDep):
+async def cancel_training_job(
+    job_id: int,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    force: bool = False,
+):
     job = await _visible_job(session, ctx, job_id, lock=True)
-    if job.state == "queued":
+    if force:
+        # The router is mounted for platform administrators only.
+        await _force_cancel(session, job)
+    elif job.state == "queued":
         job.state = "cancelled"
     elif job.state in _ACTIVE:
         job.state = "cancelling"
@@ -761,8 +875,12 @@ async def resume_training_job(job_id: int, session: SessionDep, ctx: TenantConte
         )
     job.state = "queued"
     job.error = None
+    job.error_category = None
     job.artifact = None
     job.assigned_gpu = None
+    job.assigned_gpus = None
+    job.heartbeat_at = None
+    job.started_at = None
     # Checkpoints are on the previous Worker's persistent volume.
     return await _saved(session, job)
 
@@ -885,15 +1003,41 @@ def _planned_revision(job: PostTrainingJob, key: str) -> str | None:
     )
 
 
+def _executor() -> dict:
+    """Describe the executor frozen into a claimed attempt.
+
+    The Worker reports the digest of the image it actually launched.
+    """
+    return {
+        "name": EXECUTOR_NAME,
+        "version": envs.POST_TRAINING_EXECUTOR_VERSION,
+        "image": os.getenv("GPUSTACK_POST_TRAINING_IMAGE", "").strip() or None,
+        "image_digest": None,
+    }
+
+
+def _job_assignments(job: PostTrainingJob) -> list[dict]:
+    if job.assigned_gpus:
+        return list(job.assigned_gpus)
+    return [job.assigned_gpu] if job.assigned_gpu else []
+
+
 async def _claim_payload(session: SessionDep, job: PostTrainingJob) -> dict:
     dataset = await session.get(PostTrainingDataset, job.dataset_id)
+    assignments = _job_assignments(job)
+    floors = [
+        assignment["required_memory_gib"]
+        for assignment in assignments
+        if assignment.get("required_memory_gib")
+    ]
     return {
         **job.model_dump(),
+        "assigned_gpu": assignments[0] if assignments else None,
+        "assigned_gpus": assignments,
         "model_revision": _planned_revision(job, "model_weights"),
         "teacher_model_revision": _planned_revision(job, "teacher_weights"),
-        # The Worker/runner contract enforces the frozen floor for this attempt.
-        "min_gpu_memory_gib": job.min_gpu_memory_gib
-        or (job.assigned_gpu or {}).get("required_memory_gib"),
+        # The Worker/runner contract enforces the frozen per-GPU floor.
+        "min_gpu_memory_gib": job.min_gpu_memory_gib or max(floors, default=None),
         "dataset": PostTrainingDatasetInput(
             id=dataset.id,
             rows=dataset.rows,
@@ -948,6 +1092,124 @@ def _fits_training_gpu(job: PostTrainingJob, device: GPUDeviceStatus) -> bool:
     ) * GIB
 
 
+def _device_memory(device: GPUDeviceStatus) -> int:
+    return training_gpu_memory_bytes(device) or 0
+
+
+def _device_order(device: GPUDeviceStatus) -> tuple[int, int]:
+    return _device_memory(device), device.index
+
+
+def _select_training_gpus(
+    job: PostTrainingJob, devices: list[GPUDeviceStatus]
+) -> Optional[list[GPUDeviceStatus]]:
+    """Choose ``gpu_count`` free devices for a job, or ``None`` if impossible.
+
+    A sized job takes the N smallest devices that each meet its per-GPU floor,
+    all of one estimate precision so every rank trains with the same dtype; ties
+    in total memory go to the lower indexes. Without any floor, a single-GPU job
+    takes the largest free device whole, so it has the best chance to fit.
+
+    Args:
+        job: The queued job.
+        devices: Pinnable devices not used by another active attempt.
+
+    Returns:
+        Devices ordered by index, or ``None``.
+    """
+    count = job.gpu_count or 1
+    if not _needs_training_gpu_assignment(job):
+        if count != 1 or not devices:
+            return None
+        return [
+            max(devices, key=lambda device: (_device_memory(device), -device.index))
+        ]
+    best = None
+    for precision in ("bf16_gib", "fp32_gib"):
+        group = sorted(
+            (
+                device
+                for device in devices
+                if _estimate_precision(device) == precision
+                and _fits_training_gpu(job, device)
+            ),
+            key=_device_order,
+        )[:count]
+        if len(group) < count:
+            continue
+        rank = (
+            sum(_device_memory(device) for device in group),
+            [device.index for device in group],
+        )
+        if best is None or rank < best[0]:
+            best = (rank, group)
+    return None if best is None else sorted(best[1], key=lambda device: device.index)
+
+
+def _assignment_record(job: PostTrainingJob, device: GPUDeviceStatus) -> dict:
+    sized = (job.resource_estimate or {}).get("method") == "static_v1"
+    return TrainingGPUAssignment(
+        index=device.index,
+        uuid=device.uuid,
+        name=device.name,
+        memory_bytes=training_gpu_memory_bytes(device),
+        required_memory_gib=(
+            _device_floor_gib(job, device)
+            if job.min_gpu_memory_gib is None and sized
+            else None
+        ),
+    ).model_dump()
+
+
+def _occupancy(attempts: list[PostTrainingJob]) -> tuple[set[str], bool]:
+    """Return GPU UUIDs held by active attempts and whether one holds the Worker."""
+    occupied, whole_worker = set(), False
+    for attempt in attempts:
+        assignments = _job_assignments(attempt)
+        if not assignments:
+            whole_worker = True
+        occupied.update(item["uuid"] for item in assignments if item.get("uuid"))
+    return occupied, whole_worker
+
+
+def _admissible_gpus(
+    job: PostTrainingJob,
+    worker: Worker,
+    attempts: list[PostTrainingJob],
+    pinning: bool,
+) -> Optional[list[GPUDeviceStatus]]:
+    """Return the devices a job would get now, ``[]`` for the whole Worker.
+
+    Args:
+        job: The queued job.
+        worker: The candidate Worker.
+        attempts: Active attempts already running on the Worker.
+        pinning: Whether the Worker can pin a container to specific GPUs.
+
+    Returns:
+        The devices to assign, ``[]`` for an unpinned exclusive attempt, or
+        ``None`` when the job cannot start on this Worker now.
+    """
+    occupied, whole_worker = _occupancy(attempts)
+    if whole_worker:
+        return None
+    devices = (
+        [
+            device
+            for device in pinnable_training_devices(worker)
+            if device.uuid not in occupied
+        ]
+        if pinning
+        else []
+    )
+    if devices or _needs_training_gpu_assignment(job):
+        return _select_training_gpus(job, devices)
+    # An unsized job on a Worker that cannot pin GPUs owns the whole Worker.
+    if (job.gpu_count or 1) == 1 and not attempts:
+        return []
+    return None
+
+
 def _eligible_training_resources(devices: list[GPUDeviceStatus]):
     capacity = {"bf16_gib": 0, "fp32_gib": 0}
     for device in devices:
@@ -966,7 +1228,25 @@ def _eligible_training_resources(devices: list[GPUDeviceStatus]):
     return (manual <= max(capacity.values())) | (manual.is_(None) & auto_fits)
 
 
-async def _queue_reason(
+async def _active_attempts(
+    session: SessionDep, worker_ids: list[int], *, lock: bool = False
+) -> list[PostTrainingJob]:
+    statement = (
+        select(PostTrainingJob)
+        .where(
+            col(PostTrainingJob.worker_id).in_(worker_ids),
+            col(PostTrainingJob.state).in_(_ACTIVE),
+        )
+        .order_by(PostTrainingJob.id)
+    )
+    if lock:
+        statement = statement.with_for_update().execution_options(
+            populate_existing=True
+        )
+    return list((await session.exec(statement)).all())
+
+
+async def _queue_reason(  # noqa: C901 - one ordered diagnosis per admission rule
     session: SessionDep, job: PostTrainingJob
 ) -> TrainingQueueReason:
     statement = select(Worker).where(
@@ -991,35 +1271,173 @@ async def _queue_reason(
     cuda = [worker for worker in ready if training_cuda_devices(worker)]
     if not cuda:
         return "no_cuda_worker"
-    if _needs_training_gpu_assignment(job):
+    if _requires_vllm(job):
+        cuda = [worker for worker in cuda if _vllm_workers.get(worker.id)]
+        if not cuda:
+            return "no_vllm_training_worker"
+    sized = _needs_training_gpu_assignment(job)
+    if sized:
         pinnable = [(worker, pinnable_training_devices(worker)) for worker in cuda]
         if not any(devices for _, devices in pinnable):
             return "gpu_pinning_unavailable"
+        if not any(
+            _fits_training_gpu(job, device)
+            for _, devices in pinnable
+            for device in devices
+        ):
+            return "insufficient_gpu_memory"
         cuda = [
             worker
             for worker, devices in pinnable
-            if any(_fits_training_gpu(job, device) for device in devices)
+            if _select_training_gpus(job, devices) is not None
         ]
         if not cuda:
-            return "insufficient_gpu_memory"
+            return "insufficient_gpu_count"
     available = [
-        worker.id for worker in cuda if not await _busy_with_inference(session, worker)
+        worker for worker in cuda if not await _busy_with_inference(session, worker)
     ]
     if not available:
         return "inference_busy"
-    busy = (
+    attempts = await _active_attempts(session, [worker.id for worker in available])
+    for worker in available:
+        current = [attempt for attempt in attempts if attempt.worker_id == worker.id]
+        if _admissible_gpus(job, worker, current, pinning=True) is not None:
+            return "waiting_for_assignment"
+    return "insufficient_free_gpus" if sized else "training_busy"
+
+
+def _accepts_training(worker: Worker) -> bool:
+    return (
+        _training_worker(worker)
+        and not worker.unreachable
+        and worker.state == WorkerStateEnum.READY
+        and bool(training_cuda_devices(worker))
+    )
+
+
+def _start_attempt(
+    job: PostTrainingJob, worker: Worker, devices: list[GPUDeviceStatus]
+) -> None:
+    now = datetime.now(timezone.utc)
+    assignments = [_assignment_record(job, device) for device in devices]
+    job.worker_id = worker.id
+    job.attempt += 1
+    job.state = "claimed"
+    job.assigned_gpus = assignments or None
+    job.assigned_gpu = assignments[0] if assignments else None
+    job.executor = _executor()
+    job.error_category = None
+    job.started_at = now
+    job.heartbeat_at = now
+
+
+_CLAIM_SCAN_LIMIT = 64
+# Last ``vllm_rollout`` flag each Worker sent with a claims poll, used only to
+# explain why a vLLM job waits. Admission always uses the flag of the current
+# request. Polls arrive every few seconds, so a restarted server or another
+# replica relearns it at once; until then the Worker counts as without vLLM.
+_vllm_workers: dict[int, bool] = {}
+
+
+def _requires_vllm(job: PostTrainingJob) -> bool:
+    return bool((job.training_options or {}).get("use_vllm"))
+
+
+def _runs_on(job: PostTrainingJob, vllm_rollout: bool) -> bool:
+    return vllm_rollout or not _requires_vllm(job)
+
+
+async def _claim_next(
+    session: SessionDep,
+    worker: Worker,
+    attempts: list[PostTrainingJob],
+    pinning: bool,
+    vllm_rollout: bool = False,
+) -> Optional[PostTrainingJob]:
+    occupied, whole_worker = _occupancy(attempts)
+    if whole_worker:
+        return None
+    devices = (
+        [
+            device
+            for device in pinnable_training_devices(worker)
+            if device.uuid not in occupied
+        ]
+        if pinning
+        else []
+    )
+    candidates = (
         await session.exec(
-            select(col(PostTrainingJob.worker_id))
+            select(PostTrainingJob)
             .where(
-                col(PostTrainingJob.worker_id).in_(available),
-                col(PostTrainingJob.state).in_(_ACTIVE),
+                PostTrainingJob.cluster_id == worker.cluster_id,
+                PostTrainingJob.state == "queued",
+                (col(PostTrainingJob.worker_id).is_(None))
+                | (PostTrainingJob.worker_id == worker.id),
+                PostTrainingJob.gpu_count <= max(1, len(devices)),
+                _eligible_training_resources(devices),
             )
-            .distinct()
+            .order_by(PostTrainingJob.id)
+            .limit(_CLAIM_SCAN_LIMIT)
         )
     ).all()
-    if len(busy) == len(available):
-        return "training_busy"
-    return "waiting_for_assignment"
+    for candidate in candidates:
+        if not _runs_on(candidate, vllm_rollout):
+            continue
+        selected = _admissible_gpus(candidate, worker, attempts, pinning)
+        if selected is None:
+            continue
+        # Lock only the job being taken; another Worker may have claimed it.
+        job = (
+            await session.exec(
+                select(PostTrainingJob)
+                .where(PostTrainingJob.id == candidate.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).first()
+        if job is None or job.state != "queued":
+            continue
+        _start_attempt(job, worker, selected)
+        return job
+    return None
+
+
+@worker_router.post("/worker/claims", response_model=PostTrainingClaims)
+async def claim_training_jobs(
+    payload: PostTrainingClaimsRequest,
+    session: SessionDep,
+    principal: _WorkerPrincipal,
+):
+    """Renew this Worker's active attempts and admit up to ``max_new`` jobs.
+
+    The Worker row lock serializes concurrent polls of one Worker, so GPU
+    occupancy computed here cannot be raced by another claim for the Worker.
+    """
+    worker = await _worker(session, principal, payload.worker_id)
+    _vllm_workers[worker.id] = payload.vllm_rollout
+    attempts = await _active_attempts(session, [worker.id], lock=True)
+    now = datetime.now(timezone.utc)
+    for attempt in attempts:
+        attempt.heartbeat_at = now
+    if (
+        payload.max_new
+        and _accepts_training(worker)
+        and not await _busy_with_inference(session, worker)
+    ):
+        for _ in range(payload.max_new):
+            job = await _claim_next(
+                session,
+                worker,
+                attempts,
+                payload.supports_gpu_pinning,
+                payload.vllm_rollout,
+            )
+            if job is None:
+                break
+            attempts.append(job)
+    await session.commit()
+    return {"attempts": [await _claim_payload(session, job) for job in attempts]}
 
 
 @worker_router.post("/worker/claim", response_model=Optional[PostTrainingClaim])
@@ -1028,6 +1446,7 @@ async def claim_training_job(
     session: SessionDep,
     principal: _WorkerPrincipal,
 ):
+    """Single-attempt claim for Workers that predate concurrent training."""
     worker = await _worker(session, principal, payload.worker_id)
     current = (
         await session.exec(
@@ -1041,66 +1460,71 @@ async def claim_training_job(
         )
     ).first()
     if current:
-        if current.assigned_gpu is not None and not payload.supports_gpu_pinning:
+        if (current.gpu_count or 1) > 1 or (
+            current.assigned_gpu is not None and not payload.supports_gpu_pinning
+        ):
             return None
+        current.heartbeat_at = datetime.now(timezone.utc)
+        await _saved(session, current)
         return await _claim_payload(session, current)
-    if (
-        not _training_worker(worker)
-        or worker.unreachable
-        or worker.state != WorkerStateEnum.READY
-        or not training_cuda_devices(worker)
-    ):
+    if not _accepts_training(worker):
         return None
     if await _busy_with_inference(session, worker):
         return None
     devices = pinnable_training_devices(worker) if payload.supports_gpu_pinning else []
-    statement = (
-        select(PostTrainingJob)
-        .where(
-            PostTrainingJob.cluster_id == worker.cluster_id,
-            PostTrainingJob.state == "queued",
-            (col(PostTrainingJob.worker_id).is_(None))
-            | (PostTrainingJob.worker_id == worker.id),
-            _eligible_training_resources(devices),
+    candidates = (
+        await session.exec(
+            select(PostTrainingJob)
+            .where(
+                PostTrainingJob.cluster_id == worker.cluster_id,
+                PostTrainingJob.state == "queued",
+                (col(PostTrainingJob.worker_id).is_(None))
+                | (PostTrainingJob.worker_id == worker.id),
+                PostTrainingJob.gpu_count == 1,
+                _eligible_training_resources(devices),
+            )
+            .order_by(PostTrainingJob.id)
+            .limit(_CLAIM_SCAN_LIMIT)
         )
-        .order_by(PostTrainingJob.id)
-        .limit(1)
-        .with_for_update()
-    )
-    job = (await session.exec(statement)).first()
+    ).all()
+    # Workers on this endpoint cannot declare a vLLM image.
+    candidate = next((job for job in candidates if not _requires_vllm(job)), None)
+    if candidate is None:
+        return None
+    job = (
+        await session.exec(
+            select(PostTrainingJob)
+            .where(PostTrainingJob.id == candidate.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).first()
     if job is None or job.state != "queued":
         return None
-    job.worker_id = worker.id
-    job.attempt += 1
-    job.state = "claimed"
-    job.assigned_gpu = _training_gpu_assignment(job, devices)
+    assignment = _training_gpu_assignment(job, devices)
+    _start_attempt(job, worker, [assignment] if assignment else [])
     await _saved(session, job)
     return await _claim_payload(session, job)
 
 
 def _training_gpu_assignment(
     job: PostTrainingJob, devices: list[GPUDeviceStatus]
-) -> dict | None:
+) -> Optional[GPUDeviceStatus]:
     if not _needs_training_gpu_assignment(job):
         return None
     # Prefer the smallest device that meets the declared capacity.
-    device = min(
-        (device for device in devices if _fits_training_gpu(job, device)),
-        key=lambda device: (training_gpu_memory_bytes(device), device.index),
-    )
-    return TrainingGPUAssignment(
-        index=device.index,
-        uuid=device.uuid,
-        name=device.name,
-        memory_bytes=training_gpu_memory_bytes(device),
-        required_memory_gib=(
-            _device_floor_gib(job, device) if job.min_gpu_memory_gib is None else None
-        ),
-    ).model_dump()
+    selected = _select_training_gpus(job, devices)
+    return selected[0] if selected else None
 
 
 def _assert_assignment(job: PostTrainingJob, worker: Worker, attempt: int) -> None:
-    if job.worker_id != worker.id or job.cluster_id != worker.cluster_id:
+    if job.cluster_id != worker.cluster_id:
+        raise NotFoundException(message="Training assignment not found")
+    if job.worker_id is None and job.state == "queued" and attempt == job.attempt:
+        # The attempt was requeued off this Worker (e.g. after running out of
+        # GPU memory); it is no longer active anywhere.
+        raise ConflictException(message="The training attempt is no longer active")
+    if job.worker_id != worker.id:
         raise NotFoundException(message="Training assignment not found")
     if job.attempt != attempt or job.state == "queued":
         raise ConflictException(message="The training attempt is no longer active")
@@ -1111,6 +1535,11 @@ async def _append_metrics(
 ) -> None:
     if not report.metrics:
         return
+    points = [
+        (metric.seq if metric.seq is not None else idx, metric)
+        for idx, metric in enumerate(report.metrics, 1)
+    ]
+    # Only rows inside the reported window can collide with this report.
     existing = {
         row.seq: (row.step, row.name, row.value)
         for row in (
@@ -1118,16 +1547,18 @@ async def _append_metrics(
                 select(PostTrainingMetric).where(
                     PostTrainingMetric.job_id == job.id,
                     PostTrainingMetric.attempt == report.attempt,
+                    PostTrainingMetric.seq >= min(seq for seq, _ in points),
+                    PostTrainingMetric.seq <= max(seq for seq, _ in points),
                 )
             )
         ).all()
     }
-    for idx, metric in enumerate(report.metrics, 1):
-        seq = metric.seq if metric.seq is not None else idx
+    for seq, metric in points:
         value = (metric.step, metric.name, metric.value)
         if seq in existing:
             if existing[seq] != value:
-                raise ConflictException(
+                # 409 is reserved for an attempt that is no longer active.
+                raise InvalidException(
                     message="A metric sequence cannot be overwritten"
                 )
             continue
@@ -1165,7 +1596,7 @@ def _save_trajectories(job: PostTrainingJob, report: PostTrainingWorkerReport) -
     existing = _read_trajectory_file(destination)
     shared = min(len(existing), len(events))
     if existing[:shared] != events[:shared]:
-        raise ConflictException(message="Reported trajectory events are immutable")
+        raise InvalidException(message="Reported trajectory events are immutable")
     if len(events) <= len(existing):
         return
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1211,9 +1642,15 @@ async def report_training_job(
         and job.state != "cancelling"
         and not _archive_path(job).is_file()
     ):
-        raise ConflictException(
+        raise InvalidException(
             message="Upload the training artifact before reporting success"
         )
+    job.heartbeat_at = datetime.now(timezone.utc)
+    if report.image_digest is not None:
+        job.executor = {
+            **(job.executor or _executor()),
+            "image_digest": report.image_digest,
+        }
     await _append_metrics(session, job, report)
     if report.trajectories:
         await run_in_threadpool(_save_trajectories, job, report)
@@ -1226,16 +1663,178 @@ async def report_training_job(
     if job.state == "cancelling":
         if report.state in _TERMINAL:
             job.state = "cancelled"
-    else:
+            # A control-plane reason such as ``timeout`` outranks the Worker's.
+            job.error_category = job.error_category or report.error_category
+    elif not (
+        report.state == "failed"
+        and report.error_category == "oom"
+        and await _handle_oom(session, job, report)
+    ):
         job.state = report.state
         job.artifact = report.artifact if report.state == "succeeded" else None
         job.error = report.error if report.state == "failed" else None
+        job.error_category = _reported_category(report)
     if job.state == "succeeded" and job.assigned_gpu and report.calibration_runtime:
         job.assigned_gpu = {
             **job.assigned_gpu,
             "calibration_runtime": report.calibration_runtime.model_dump(),
         }
     return await _saved(session, job)
+
+
+# Headroom over the larger of the previous floor and the measured peak.
+_OOM_FLOOR_GROWTH = 1.25
+_MAX_GPU_FLOOR_GIB = 1024
+NO_LARGER_GPU_ERROR = (
+    "Out of GPU memory, and no larger GPU {scope} offers the {floor} GiB needed "
+    "to retry. Reduce per_device_train_batch_size or max_length, use ZeRO-3, "
+    "or request more GPUs."
+)
+
+
+def _oom_capacity_gib(job: PostTrainingJob) -> Optional[float]:
+    """Return the smallest assigned GPU's capacity, the one that ran out first."""
+    sizes = [
+        assignment["memory_bytes"] / GIB
+        for assignment in _job_assignments(job)
+        if assignment.get("memory_bytes")
+    ]
+    return min(sizes) if sizes else None
+
+
+def _current_floor_gib(job: PostTrainingJob) -> int:
+    if job.min_gpu_memory_gib:
+        return job.min_gpu_memory_gib
+    floors = [
+        assignment.get("required_memory_gib") or 0
+        for assignment in _job_assignments(job)
+    ]
+    return max(floors, default=0)
+
+
+async def _attempt_peak_gib(
+    session: SessionDep, job: PostTrainingJob, report: PostTrainingWorkerReport
+) -> Optional[float]:
+    stored = await session.scalar(
+        select(func.max(PostTrainingMetric.value)).where(
+            PostTrainingMetric.job_id == job.id,
+            PostTrainingMetric.attempt == report.attempt,
+            PostTrainingMetric.name == PEAK_RESERVED_METRIC,
+        )
+    )
+    values = [stored] if stored is not None else []
+    values += [
+        metric.value for metric in report.metrics if metric.name == PEAK_RESERVED_METRIC
+    ]
+    return max(values, default=None)
+
+
+async def _larger_gpus_exist(
+    session: SessionDep, job: PostTrainingJob, floor_gib: int, worker_id
+) -> bool:
+    """Whether some training Worker has ``gpu_count`` pinnable GPUs of the floor.
+
+    Occupancy and current Worker health are ignored: the requeued job waits
+    for such GPUs instead of failing while they are busy or briefly offline.
+
+    Args:
+        session: The database session.
+        job: The job that ran out of memory.
+        floor_gib: The per-GPU floor of the next attempt.
+        worker_id: The only Worker to consider, or ``None`` for the cluster.
+    """
+    statement = select(Worker).where(
+        Worker.cluster_id == job.cluster_id, col(Worker.deleted_at).is_(None)
+    )
+    if worker_id is not None:
+        statement = statement.where(Worker.id == worker_id)
+    for worker in (await session.exec(statement)).all():
+        if not _training_worker(worker):
+            continue
+        fitting = {"bf16_gib": 0, "fp32_gib": 0}
+        for device in pinnable_training_devices(worker):
+            if _device_memory(device) >= floor_gib * GIB:
+                fitting[_estimate_precision(device)] += 1
+        if max(fitting.values()) >= (job.gpu_count or 1):
+            return True
+    return False
+
+
+async def _handle_oom(
+    session: SessionDep, job: PostTrainingJob, report: PostTrainingWorkerReport
+) -> bool:
+    """Requeue an out-of-memory attempt on larger GPUs while retries remain.
+
+    The new per-GPU floor is 1.25x the larger of the previous floor and the
+    attempt's measured reserved peak, and always above the GPU that ran out.
+    A job with a committed checkpoint stays on its Worker, whose volume holds
+    the checkpoint the next attempt resumes from.
+
+    Returns:
+        ``True`` when the job was requeued or failed for lack of larger GPUs;
+        ``False`` leaves the ordinary failure handling to the caller.
+    """
+    capacity = _oom_capacity_gib(job)
+    if capacity is not None:
+        job.oom_gpu_memory_gib = max(job.oom_gpu_memory_gib or 0, math.ceil(capacity))
+    if job.oom_retries >= job.oom_retry_limit:
+        return False
+    peak = await _attempt_peak_gib(session, job, report)
+    base = max(_current_floor_gib(job), peak or 0)
+    if capacity is None and not base:
+        # Nothing tells how much memory the next attempt needs.
+        return False
+    floor = math.ceil(base * _OOM_FLOOR_GROWTH)
+    if capacity is not None:
+        floor = max(floor, math.ceil(capacity) + 1)
+    # Without a checkpoint the next attempt may start on any Worker.
+    pinned = job.worker_id if job.checkpoint else None
+    if floor > _MAX_GPU_FLOOR_GIB or not await _larger_gpus_exist(
+        session, job, floor, pinned
+    ):
+        job.state = "failed"
+        job.error_category = "oom"
+        advice = NO_LARGER_GPU_ERROR.format(
+            scope=(
+                "on the Worker holding the checkpoint" if pinned else "in the cluster"
+            ),
+            floor=floor,
+        )
+        job.error = f"{advice}\n{report.error}" if report.error else advice
+        job.artifact = None
+        return True
+    where = f"{capacity:.1f} GiB GPU" if capacity is not None else "its GPU"
+    note = f"Out of GPU memory on {where}; requeued with a {floor} GiB per-GPU floor"
+    if peak is not None:
+        note += f" (measured peak {peak:.1f} GiB reserved)"
+    if job.checkpoint:
+        note += f"; resumes from {job.checkpoint} on the same worker"
+    job.state = "queued"
+    job.worker_id = pinned
+    job.oom_retries += 1
+    job.min_gpu_memory_gib = floor
+    job.retry_note = note
+    if isinstance(job.resource_estimate, dict):
+        job.resource_estimate = {
+            **job.resource_estimate,
+            "assumptions": [*job.resource_estimate.get("assumptions", []), note],
+        }
+    job.error = None
+    job.error_category = None
+    job.artifact = None
+    job.assigned_gpu = None
+    job.assigned_gpus = None
+    job.heartbeat_at = None
+    job.started_at = None
+    return True
+
+
+def _reported_category(report: PostTrainingWorkerReport) -> Optional[str]:
+    if report.state == "failed":
+        return report.error_category or "unknown"
+    if report.state == "cancelled":
+        return report.error_category
+    return None
 
 
 def _archive_path(job: PostTrainingJob) -> Path:

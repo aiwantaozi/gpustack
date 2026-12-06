@@ -1,21 +1,33 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field as InputField, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field as InputField,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import Column, JSON, Index
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import UTCDateTime
 from gpustack.schemas.post_training import (
+    TRAINING_OPTIONS_MODELS,
     DpoOptions,
+    DpoTrainingOptions,
     PostTrainingClaimRequest,
     PostTrainingDatasetInput,
+    SftTrainingOptions,
     TrainingModelSource,
     _validate_model_reference,
 )
 
 MAX_TOKENIZER_PREVIEW_ROWS = 10
+# Matches the ``max_length`` bound of the unified training options.
+MAX_PREVIEW_SEQUENCE_LENGTH = 32768
+DEFAULT_PREVIEW_SEQUENCE_LENGTH = 1024
 PreviewRecipe = Literal["sft-lora", "dpo"]
 PreviewState = Literal["queued", "running", "succeeded", "failed"]
 PreviewRowError = Literal[
@@ -31,6 +43,14 @@ PreviewRowError = Literal[
 ]
 
 
+class PreviewDpoOptions(DpoOptions):
+    """Legacy DPO options with the unified training sequence-length bound."""
+
+    max_length: int = InputField(
+        DEFAULT_PREVIEW_SEQUENCE_LENGTH, ge=64, le=MAX_PREVIEW_SEQUENCE_LENGTH
+    )
+
+
 class TokenizerPreviewCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -39,7 +59,16 @@ class TokenizerPreviewCreate(BaseModel):
     cluster_id: int | None = InputField(default=None, gt=0)
     model_id: str | None = InputField(default=None, min_length=1, max_length=512)
     model_source: TrainingModelSource | None = None
-    dpo_options: DpoOptions | None = None
+    dpo_options: PreviewDpoOptions | None = None
+    training_options: SftTrainingOptions | DpoTrainingOptions | None = None
+
+    @field_validator("training_options", mode="before")
+    @classmethod
+    def recipe_training_options(cls, value, info):
+        model = TRAINING_OPTIONS_MODELS.get(info.data.get("recipe"))
+        if value is None or model is None or isinstance(value, BaseModel):
+            return value
+        return model.model_validate(value)
 
     @model_validator(mode="after")
     def validate_options(self):
@@ -48,6 +77,20 @@ class TokenizerPreviewCreate(BaseModel):
         if self.recipe != "dpo" and self.dpo_options is not None:
             raise ValueError("DPO options require the DPO recipe")
         return self
+
+    def stored_options(self) -> dict | None:
+        """Return the options the preview runner must apply.
+
+        ``training_options.max_length`` wins over ``dpo_options.max_length``;
+        without either, a DPO preview keeps the legacy defaults and an SFT
+        preview stores nothing.
+        """
+        options = None
+        if self.recipe == "dpo":
+            options = (self.dpo_options or PreviewDpoOptions()).model_dump()
+        if self.training_options is not None:
+            options = (options or {}) | {"max_length": self.training_options.max_length}
+        return options
 
 
 class TokenizerPreviewSequence(BaseModel):
@@ -81,7 +124,7 @@ class TokenizerPreviewResult(BaseModel):
 
     recipe: PreviewRecipe
     model_revision: str | None = InputField(pattern=r"^[a-f0-9]{40}$")
-    max_length: int = InputField(ge=64, le=4096)
+    max_length: int = InputField(ge=64, le=MAX_PREVIEW_SEQUENCE_LENGTH)
     rows: list[TokenizerPreviewRow] = InputField(
         min_length=1, max_length=MAX_TOKENIZER_PREVIEW_ROWS
     )
@@ -119,7 +162,8 @@ class TokenizerPreviewClaim(BaseModel):
     recipe: PreviewRecipe
     model_id: str
     model_source: Literal["local_path"] = "local_path"
-    dpo_options: DpoOptions | None
+    dpo_options: PreviewDpoOptions | None
+    max_length: int = DEFAULT_PREVIEW_SEQUENCE_LENGTH
     expires_at: datetime
     dataset: PostTrainingDatasetInput
 

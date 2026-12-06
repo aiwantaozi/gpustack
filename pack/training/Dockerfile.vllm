@@ -1,0 +1,25 @@
+FROM python:3.12.16-slim-bookworm
+
+# vLLM variant of the training image: the same runner and ms-swift stack as
+# Dockerfile, plus vLLM for GRPO colocate rollouts. torch is PyPI's 2.11.0
+# (CUDA 13.0), which vLLM 0.26.0's wheel is built against, so this image needs
+# a CUDA 13 driver (>= 580). vLLM's usage statistics are disabled.
+ENV PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_XET=1 TOKENIZERS_PARALLELISM=false \
+    USE_HF=1 VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
+WORKDIR /training
+COPY requirements-vllm.txt requirements-vllm-lock.txt ./
+# As in Dockerfile: DS_BUILD_OPS=0 keeps DeepSpeed from compiling CUDA ops and
+# --no-build-isolation lets its setup.py see the installed torch.
+RUN pip install --no-cache-dir pip==26.3 setuptools==84.2.1 wheel==0.48.0 \
+    && pip install --no-cache-dir --index-url https://pypi.org/simple torch==2.11.0 \
+    && DS_BUILD_OPS=0 pip install --no-cache-dir --no-build-isolation \
+        --index-url https://pypi.org/simple -r requirements-vllm-lock.txt
+# Triton compiles its CUDA launcher on the Worker.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY train.py training_job.py swift_command.py model_sources.py checkpoints.py \
+    errors.py metrics.py runner_plugin.py swift_plugin.py safe_loading.py \
+    agentic_rl.py tokenizer_preview.py measure_prompts.py evaluate.py ./
+ENTRYPOINT ["python", "-u", "/training/train.py"]

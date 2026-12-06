@@ -1,3 +1,4 @@
+import math
 import re
 from datetime import datetime
 from pathlib import PurePosixPath
@@ -11,7 +12,16 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import Column, Double, Index, JSON, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Column,
+    Double,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
@@ -26,8 +36,11 @@ TrainingQueueReason = Literal[
     "no_training_worker",
     "worker_unavailable",
     "no_cuda_worker",
+    "no_vllm_training_worker",
     "gpu_pinning_unavailable",
     "insufficient_gpu_memory",
+    "insufficient_gpu_count",
+    "insufficient_free_gpus",
     "inference_busy",
     "training_busy",
     "waiting_for_assignment",
@@ -308,6 +321,167 @@ class DpoOptions(LoraTrainingOptions):
     beta: FiniteFloat = InputField(0.1, ge=0.0001, le=1)
 
 
+TrainingErrorCategory = Literal[
+    "oom",
+    "device",
+    "model_load",
+    "input",
+    "network",
+    "executor",
+    "worker_lost",
+    "timeout",
+    "unknown",
+]
+TrainingDistributedBackend = Literal["ddp", "zero2", "zero3"]
+MAX_TRAINING_GPUS = 8
+TRAINING_EXECUTOR_NAME = "ms-swift"
+DEFAULT_MAX_STEPS = 5
+TargetModule = Annotated[
+    str, InputField(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.]+$")
+]
+
+
+class CommonTrainingOptions(BaseModel):
+    """Executor parameters shared by every recipe; unknown keys are rejected."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    num_train_epochs: Optional[FiniteFloat] = InputField(None, ge=0.01, le=100)
+    learning_rate: FiniteFloat = InputField(1e-4, ge=1e-7, le=0.01)
+    per_device_train_batch_size: int = InputField(1, ge=1, le=64)
+    gradient_accumulation_steps: int = InputField(1, ge=1, le=256)
+    max_length: int = InputField(2048, ge=64, le=32768)
+    lora_rank: int = InputField(8, ge=1, le=256)
+    lora_alpha: int = InputField(32, ge=1, le=512)
+    lora_dropout: FiniteFloat = InputField(0.05, ge=0, le=0.5)
+    target_modules: Literal["all-linear"] | list[TargetModule] = InputField(
+        "all-linear"
+    )
+    gradient_checkpointing: bool = True
+    distributed: TrainingDistributedBackend = "ddp"
+    save_steps: int = InputField(50, ge=1, le=100000)
+    eval_steps: Optional[int] = InputField(None, ge=1, le=100000)
+    seed: int = InputField(42, ge=0, le=2**31 - 1)
+    warmup_ratio: FiniteFloat = InputField(0.05, ge=0, le=0.5)
+    lr_scheduler_type: Literal["cosine", "linear", "constant"] = "cosine"
+
+    @field_validator("target_modules")
+    @classmethod
+    def bounded_modules(cls, value):
+        if isinstance(value, list):
+            if not 1 <= len(value) <= 32:
+                raise ValueError("Specify between 1 and 32 target modules")
+            if len(set(value)) != len(value):
+                raise ValueError("Target modules must not repeat")
+        return value
+
+
+class SftTrainingOptions(CommonTrainingOptions):
+    pass
+
+
+class DpoTrainingOptions(CommonTrainingOptions):
+    beta: FiniteFloat = InputField(0.1, ge=0.0001, le=1)
+    loss_type: Literal["sigmoid", "ipo", "hinge"] = "sigmoid"
+
+
+class GrpoTrainingOptions(CommonTrainingOptions):
+    learning_rate: FiniteFloat = InputField(1e-5, ge=1e-7, le=0.01)
+    num_generations: int = InputField(8, ge=2, le=64)
+    max_completion_length: int = InputField(512, ge=16, le=8192)
+    temperature: FiniteFloat = InputField(1.0, ge=0.1, le=2)
+    top_p: FiniteFloat = InputField(1.0, ge=0.05, le=1)
+    beta: FiniteFloat = InputField(0.04, ge=0, le=1)
+    use_vllm: bool = False
+    vllm_gpu_memory_utilization: FiniteFloat = InputField(0.4, ge=0.1, le=0.9)
+
+
+class AgenticGrpoTrainingOptions(GrpoTrainingOptions):
+    max_turns: int = InputField(4, ge=1, le=16)
+
+
+class OpdTrainingOptions(CommonTrainingOptions):
+    learning_rate: FiniteFloat = InputField(1e-5, ge=1e-7, le=0.01)
+    lmbda: FiniteFloat = InputField(1.0, ge=0, le=1)
+    beta: FiniteFloat = InputField(0.5, ge=0, le=1)
+    temperature: FiniteFloat = InputField(0.9, ge=0.1, le=2)
+    max_completion_length: int = InputField(512, ge=16, le=8192)
+
+
+TrainingOptions = (
+    SftTrainingOptions
+    | DpoTrainingOptions
+    | GrpoTrainingOptions
+    | AgenticGrpoTrainingOptions
+    | OpdTrainingOptions
+)
+TRAINING_OPTIONS_MODELS: dict[str, type[CommonTrainingOptions]] = {
+    "sft-lora": SftTrainingOptions,
+    "dpo": DpoTrainingOptions,
+    "grpo": GrpoTrainingOptions,
+    "agentic-grpo": AgenticGrpoTrainingOptions,
+    "opd": OpdTrainingOptions,
+}
+
+
+def legacy_training_options(recipe: str, legacy: Optional[dict]) -> dict:
+    """Keep the legacy per-recipe options that the unified schema still accepts.
+
+    Args:
+        recipe: The job recipe that selects the target options model.
+        legacy: ``dpo_options`` or ``opd_options`` as submitted or stored.
+
+    Returns:
+        The subset of keys understood by the recipe's options model.
+    """
+    fields = TRAINING_OPTIONS_MODELS[recipe].model_fields
+    return {key: value for key, value in (legacy or {}).items() if key in fields}
+
+
+def _grpo_accumulation(options: GrpoTrainingOptions, gpu_count: int) -> None:
+    group = options.per_device_train_batch_size * gpu_count
+    if "gradient_accumulation_steps" not in options.model_fields_set:
+        # Default to the smallest accumulation that forms whole generation groups.
+        options.gradient_accumulation_steps = options.num_generations // math.gcd(
+            group, options.num_generations
+        )
+    if (group * options.gradient_accumulation_steps) % options.num_generations:
+        raise ValueError(
+            "per_device_train_batch_size * gradient_accumulation_steps * gpu_count "
+            "must be divisible by num_generations"
+        )
+
+
+def resolve_training_options(
+    recipe: str,
+    options: Optional[CommonTrainingOptions | dict],
+    legacy: Optional[dict] = None,
+    gpu_count: int = 1,
+) -> CommonTrainingOptions:
+    """Return the recipe's complete options with defaults filled in.
+
+    Args:
+        recipe: The job recipe.
+        options: Unified ``training_options``; it wins over ``legacy``.
+        legacy: Legacy ``dpo_options``/``opd_options`` used when ``options`` is
+            absent.
+        gpu_count: Whole GPUs requested, needed by the GRPO batch rule.
+
+    Returns:
+        A validated options model for the recipe.
+    """
+    model = TRAINING_OPTIONS_MODELS[recipe]
+    if isinstance(options, CommonTrainingOptions):
+        resolved = options.model_copy()
+    elif options is not None:
+        resolved = model.model_validate(options)
+    else:
+        resolved = model.model_validate(legacy_training_options(recipe, legacy))
+    if isinstance(resolved, GrpoTrainingOptions):
+        _grpo_accumulation(resolved, gpu_count)
+    return resolved
+
+
 class PostTrainingRecipe(BaseModel):
     id: RecipeName
     name: str
@@ -322,6 +496,7 @@ class PostTrainingRecipe(BaseModel):
     dpo_options: Optional[DpoOptions] = InputField(
         None, exclude_if=lambda value: value is None
     )
+    training_options: Optional[dict] = None
 
 
 def _validate_model_reference(
@@ -347,6 +522,11 @@ def _validate_model_reference(
         raise ValueError(f"{field}_id must be a repository ID in owner/name form")
 
 
+# Automatic requeues on a larger GPU after an out-of-memory failure.
+DEFAULT_OOM_RETRY_LIMIT = 1
+MAX_OOM_RETRY_LIMIT = 3
+
+
 class PostTrainingJobCreate(BaseModel):
     name: str = InputField(min_length=1, max_length=120)
     dataset_id: int = InputField(gt=0)
@@ -356,10 +536,23 @@ class PostTrainingJobCreate(BaseModel):
     teacher_model_id: Optional[str] = InputField(None, min_length=1, max_length=512)
     teacher_model_source: Optional[TrainingModelSource] = None
     cluster_id: Optional[int] = InputField(None, gt=0)
-    max_steps: int = InputField(default=5, ge=1, le=200)
+    max_steps: Optional[int] = InputField(default=None, ge=1, le=100000)
     min_gpu_memory_gib: Optional[int] = InputField(None, strict=True, ge=1, le=1024)
+    gpu_count: int = InputField(1, strict=True, ge=1, le=MAX_TRAINING_GPUS)
+    oom_retry_limit: int = InputField(
+        DEFAULT_OOM_RETRY_LIMIT, strict=True, ge=0, le=MAX_OOM_RETRY_LIMIT
+    )
+    training_options: Optional[TrainingOptions] = None
     opd_options: Optional[OpdOptions] = None
     dpo_options: Optional[DpoOptions] = None
+
+    @field_validator("training_options", mode="before")
+    @classmethod
+    def recipe_training_options(cls, value, info):
+        model = TRAINING_OPTIONS_MODELS.get(info.data.get("recipe"))
+        if value is None or model is None or isinstance(value, BaseModel):
+            return value
+        return model.model_validate(value)
 
     @model_validator(mode="after")
     def validate_model_selections(self):
@@ -383,6 +576,25 @@ class PostTrainingJobCreate(BaseModel):
             raise ValueError("OPD options require the OPD recipe")
         if self.dpo_options is not None and self.recipe != "dpo":
             raise ValueError("DPO options require the DPO recipe")
+        if (
+            self.training_options is not None
+            and type(self.training_options) is not TRAINING_OPTIONS_MODELS[self.recipe]
+        ):
+            raise ValueError("Training options do not match the recipe")
+        legacy = self.opd_options or self.dpo_options
+        self.training_options = resolve_training_options(
+            self.recipe,
+            self.training_options,
+            legacy.model_dump(exclude_unset=True) if legacy else None,
+            self.gpu_count,
+        )
+        if self.training_options.num_train_epochs is not None:
+            if self.max_steps is not None:
+                raise ValueError(
+                    "Set either max_steps or training_options.num_train_epochs"
+                )
+        elif self.max_steps is None:
+            self.max_steps = DEFAULT_MAX_STEPS
         return self
 
 
@@ -415,6 +627,7 @@ class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
     __tablename__ = "post_training_jobs"
     __table_args__ = (
         Index("ix_post_training_jobs_queue", "cluster_id", "state", "id"),
+        Index("ix_post_training_jobs_lease", "state", "heartbeat_at"),
     )
 
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -444,7 +657,13 @@ class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
     dpo_options: Optional[dict[str, float | int]] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
-    max_steps: int
+    training_options: Optional[dict] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    max_steps: Optional[int] = None
+    gpu_count: int = Field(
+        default=1, sa_column=Column(Integer, nullable=False, server_default="1")
+    )
     min_gpu_memory_gib: Optional[int] = None
     resource_estimate: Optional[dict] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
@@ -452,9 +671,31 @@ class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
     assigned_gpu: Optional[dict] = Field(
         default=None, sa_column=Column(JSON(none_as_null=True))
     )
+    assigned_gpus: Optional[list[dict]] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    executor: Optional[dict] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
     state: str = Field(default="queued", max_length=16, index=True)
     attempt: int = 0
+    started_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    heartbeat_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    error_category: Optional[str] = Field(default=None, sa_column=Column(String(32)))
     error: Optional[str] = Field(default=None, sa_column=Column(Text))
+    oom_retry_limit: int = Field(
+        default=DEFAULT_OOM_RETRY_LIMIT,
+        sa_column=Column(
+            Integer, nullable=False, server_default=str(DEFAULT_OOM_RETRY_LIMIT)
+        ),
+    )
+    oom_retries: int = Field(
+        default=0, sa_column=Column(Integer, nullable=False, server_default="0")
+    )
+    retry_note: Optional[str] = Field(default=None, sa_column=Column(Text))
+    # Largest per-GPU capacity (whole GiB, rounded up) on which this job's
+    # configuration ran out of memory; feeds later estimates of the same setup.
+    oom_gpu_memory_gib: Optional[int] = None
     artifact: Optional[str] = Field(default=None, max_length=256)
     checkpoint: Optional[str] = Field(default=None, max_length=256)
 
@@ -511,18 +752,80 @@ class PostTrainingJobPublic(BaseModel):
     dpo_options: Optional[DpoOptions] = InputField(
         None, exclude_if=lambda value: value is None
     )
-    max_steps: int
+    max_steps: Optional[int] = None
+    gpu_count: int = 1
+    training_options: Optional[dict] = None
     min_gpu_memory_gib: Optional[int] = None
     resource_estimate: Optional[TrainingResourceEstimate] = None
     assigned_gpu: Optional[TrainingGPUAssignment] = None
+    assigned_gpus: list[TrainingGPUAssignment] = InputField(default_factory=list)
+    executor: Optional[dict] = None
     state: str
     attempt: int
     worker_id: Optional[int]
     error: Optional[str]
+    error_category: Optional[TrainingErrorCategory] = None
+    oom_retry_limit: int = DEFAULT_OOM_RETRY_LIMIT
+    oom_retries: int = 0
+    retry_note: Optional[str] = None
+    heartbeat_at: Optional[datetime] = None
+    started_at: Optional[datetime] = None
     artifact: Optional[str]
     checkpoint: Optional[str]
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("gpu_count", mode="before")
+    @classmethod
+    def stored_gpu_count(cls, value):
+        return 1 if value is None else value
+
+    @field_validator("oom_retry_limit", mode="before")
+    @classmethod
+    def stored_oom_retry_limit(cls, value):
+        return DEFAULT_OOM_RETRY_LIMIT if value is None else value
+
+    @field_validator("oom_retries", mode="before")
+    @classmethod
+    def stored_oom_retries(cls, value):
+        return 0 if value is None else value
+
+    @field_validator("assigned_gpus", mode="before")
+    @classmethod
+    def stored_assignments(cls, value):
+        return [] if value is None else value
+
+    @model_validator(mode="after")
+    def fill_legacy_fields(self):
+        """Present jobs stored before multi-GPU training in the unified shape."""
+        if not self.assigned_gpus and self.assigned_gpu is not None:
+            self.assigned_gpus = [self.assigned_gpu]
+        if self.assigned_gpu is None and self.assigned_gpus:
+            self.assigned_gpu = self.assigned_gpus[0]
+        if self.training_options is None:
+            legacy = self.opd_options or self.dpo_options
+            try:
+                resolved = resolve_training_options(
+                    self.recipe,
+                    None,
+                    legacy.model_dump() if legacy else None,
+                    self.gpu_count,
+                )
+            except ValueError:
+                # Older runners accepted values outside today's ranges (e.g. an
+                # 8-token OPD completion). Show what the job actually ran with
+                # over the recipe defaults instead of hiding its options; a
+                # resume of such a job fails the runner's own validation.
+                defaults = TRAINING_OPTIONS_MODELS[self.recipe]().model_dump(
+                    mode="json"
+                )
+                legacy_values = legacy_training_options(
+                    self.recipe, legacy.model_dump() if legacy else None
+                )
+                self.training_options = {**defaults, **legacy_values}
+                return self
+            self.training_options = resolved.model_dump(mode="json")
+        return self
 
 
 class PostTrainingClaim(PostTrainingJobPublic):
@@ -539,11 +842,23 @@ class PostTrainingJobClaimRequest(PostTrainingClaimRequest):
     supports_gpu_pinning: bool = False
 
 
+class PostTrainingClaimsRequest(PostTrainingJobClaimRequest):
+    max_new: int = InputField(1, ge=0, le=MAX_TRAINING_GPUS)
+    # Whether the Worker's training image ships vLLM for GRPO rollouts.
+    vllm_rollout: bool = False
+
+
+class PostTrainingClaims(BaseModel):
+    attempts: list[PostTrainingClaim]
+
+
 RelativeOutput = Annotated[
     str, InputField(min_length=1, max_length=256, pattern=r"^[a-zA-Z0-9/_\-.]+$")
 ]
 
 
+# Workers may resend every point of an attempt; seq deduplicates the overlap.
+MAX_REPORTED_METRICS = 50000
 MAX_TRAJECTORY_EVENTS = 512
 MAX_TRAJECTORY_LINE_BYTES = 8192
 
@@ -570,7 +885,7 @@ class PostTrainingWorkerReport(PostTrainingClaimRequest):
     attempt: int = InputField(gt=0)
     state: ReportState
     metrics: list[TrainingMetricInput] = InputField(
-        default_factory=list, max_length=10000
+        default_factory=list, max_length=MAX_REPORTED_METRICS
     )
     trajectories: list[TrainingTrajectoryEvent] = InputField(
         default_factory=list, max_length=MAX_TRAJECTORY_EVENTS
@@ -579,6 +894,10 @@ class PostTrainingWorkerReport(PostTrainingClaimRequest):
     artifact: Optional[RelativeOutput] = None
     checkpoint: Optional[RelativeOutput] = None
     error: Optional[str] = InputField(None, max_length=2000)
+    error_category: Optional[TrainingErrorCategory] = None
+    image_digest: Optional[str] = InputField(
+        None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_+.:@/-]+$"
+    )
 
     @field_validator("artifact", "checkpoint")
     @classmethod

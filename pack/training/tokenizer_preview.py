@@ -1,22 +1,52 @@
-"""Run the training image's text preprocessing without model weights."""
+"""Tokenize SFT and DPO sample rows exactly as the ms-swift executor would.
+
+The preview runs on CPU without model weights. It loads only the tokenizer
+through ms-swift's ``get_processor`` and encodes each row with the same
+template, loss scale (``last_round``) and right truncation that
+``swift sft``/``swift rlhf --rlhf_type dpo`` use for training, then reports
+untruncated, retained and trainable token counts per sequence.
+"""
 
 import json
-from dataclasses import replace
+import os
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
 
-from train import (
-    DEFAULT_SEQUENCE_LENGTH,
-    REVISION,
-    TrainingInputError,
-    atomic_json,
-    dpo_target_error,
-    format_row,
-    model_reference,
-)
+from checkpoints import atomic_json
+from errors import TrainingInputError
+from model_sources import TOKENIZER_PATTERNS
+from training_job import REVISION, format_row, model_reference
 
 MAX_INPUT_BYTES = 1024**2
 MAX_ROWS = 10
+MIN_LENGTH = 64
+MAX_LENGTH = 32768
+# Payloads without a top-level ``max_length`` predate unified options; they
+# used 1024 for SFT and the DPO option's value.
+LEGACY_LENGTH = 1024
+TEMPLATE_ERROR = "The selected tokenizer or chat template could not process this row."
+SFT_NO_TARGET = "An SFT row has no trainable answer tokens after truncation."
+DPO_PROMPT_TOO_LONG = "A DPO prompt fills the context before its answers."
+DPO_NO_DISTINCT_TARGET = "A DPO answer pair has no distinct targets after truncation."
+
+
+def _checked_length(value: Any) -> int:
+    if type(value) is not int or not MIN_LENGTH <= value <= MAX_LENGTH:
+        raise TrainingInputError(
+            f"Tokenizer preview max_length must be {MIN_LENGTH} to {MAX_LENGTH}."
+        )
+    return value
+
+
+def preview_length(job: Dict[str, Any]) -> int:
+    """The sequence limit training will apply to these rows."""
+    if job.get("max_length") is not None:
+        return _checked_length(job["max_length"])
+    options = job.get("dpo_options") if job["recipe"] == "dpo" else None
+    if options is not None and not isinstance(options, dict):
+        raise TrainingInputError("DPO options must be an object.")
+    return _checked_length((options or {}).get("max_length", LEGACY_LENGTH))
 
 
 def load_preview_job(path: Path):
@@ -46,181 +76,140 @@ def load_preview_job(path: Path):
     return job, (("train", training), ("validation", validation))
 
 
-def _load_tokenizer(job):
-    from transformers import AutoTokenizer
-
+def _tokenizer_directory(job) -> Tuple[Path, Optional[str]]:
+    """Local directory holding the tokenizer files, and the pinned revision."""
     source = job.get("model_source")
     if source == "modelscope":
         raise TrainingInputError(
             "Tokenizer preview requires a local model or a pinned Hugging Face revision."
         )
     reference = model_reference(job.get("model_id"), source)
-    is_local = reference.startswith("/")
-    revision = None if is_local else job.get("model_revision")
-    if not is_local and (
-        not isinstance(revision, str) or not REVISION.fullmatch(revision)
-    ):
+    if reference.startswith("/"):
+        return Path(reference), None
+    revision = job.get("model_revision")
+    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
         raise TrainingInputError(
             "Tokenizer preview requires a full Hugging Face commit hash."
         )
+    from huggingface_hub import snapshot_download
+
     try:
-        tokenizer = AutoTokenizer.from_pretrained(
-            reference, revision=revision, trust_remote_code=False
+        path = snapshot_download(
+            repo_id=reference,
+            revision=revision,
+            allow_patterns=list(TOKENIZER_PATTERNS),
         )
-    except (OSError, ValueError) as error:
+    except Exception as error:
         raise TrainingInputError(
             "Could not load the selected model's tokenizer."
         ) from error
-    pad_token = tokenizer.pad_token or tokenizer.eos_token
-    if pad_token not in tokenizer.get_vocab():
-        raise TrainingInputError(
-            "The tokenizer needs a valid padding or end-of-sequence token."
+    return Path(path), revision
+
+
+def load_template(job, max_length: int):
+    """Build the ms-swift training template for the job's tokenizer."""
+    from safe_loading import force_safe_model_loading
+
+    directory, revision = _tokenizer_directory(job)
+    os.environ.setdefault("USE_HF", "1")
+    from swift.model import ModelLoader, get_processor
+    from swift.template import get_template
+
+    force_safe_model_loading(ModelLoader)
+    try:
+        processor = get_processor(str(directory), download_model=False, use_hf=True)
+        template = get_template(
+            processor,
+            max_length=max_length,
+            truncation_strategy="right",
+            loss_scale="last_round",
         )
-    tokenizer.pad_token = pad_token
-    return tokenizer, revision
+    except (OSError, ValueError, KeyError, AttributeError) as error:
+        raise TrainingInputError(
+            "Could not load the selected model's tokenizer."
+        ) from error
+    template.set_mode("rlhf" if job["recipe"] == "dpo" else "train")
+    return template, revision
 
 
-def _sequence_counts(input_tokens, retained_tokens, target_tokens):
+def _encode(template, record, max_length: int):
+    """Encode once without and once with the training sequence limit."""
+    template.max_length = None
+    full = template.encode(record)
+    template.max_length = max_length
+    return full, template.encode(record)
+
+
+def _targets(input_ids: List[int], labels: List[int]) -> List[int]:
+    return [token for token, label in zip(input_ids, labels) if label != -100]
+
+
+def _prompt_tokens(labels: List[int]) -> int:
+    return next(
+        (index for index, label in enumerate(labels) if label != -100), len(labels)
+    )
+
+
+def _sequence(full, retained, prefix: str = "") -> Dict[str, int]:
     return {
-        "input_tokens": input_tokens,
-        "retained_tokens": retained_tokens,
-        "target_tokens": target_tokens,
+        "input_tokens": len(full[f"{prefix}input_ids"]),
+        "retained_tokens": len(retained[f"{prefix}input_ids"]),
+        "target_tokens": len(
+            _targets(retained[f"{prefix}input_ids"], retained[f"{prefix}labels"])
+        ),
     }
 
 
-def _sft_preview(tokenizer, output):
-    from trl import SFTConfig, SFTTrainer
+def _sft_counts(template, record, max_length):
+    full, retained = _encode(template, record, max_length)
+    sequence = _sequence(full, retained)
+    error = None if sequence["target_tokens"] else SFT_NO_TARGET
+    return _prompt_tokens(full["labels"]), {"completion": sequence}, error
 
-    config = SFTConfig(
-        output_dir=str(output),
-        use_cpu=True,
-        report_to="none",
-        max_length=DEFAULT_SEQUENCE_LENGTH,
-        completion_only_loss=True,
+
+def _dpo_counts(template, record, max_length):
+    full, retained = _encode(template, record, max_length)
+    prompt_tokens = _prompt_tokens(full["chosen_labels"])
+    sequences = {
+        name: _sequence(full, retained, f"{name}_") for name in ("chosen", "rejected")
+    }
+    chosen, rejected = (
+        _targets(retained[f"{name}_input_ids"], retained[f"{name}_labels"])
+        for name in ("chosen", "rejected")
     )
-    uncapped = replace(config, max_length=None)
-    state = SimpleNamespace(
-        _tokenizer=tokenizer,
-        chat_template=None,
-        completion_only_loss=config.completion_only_loss,
-    )
-
-    def prepare(dataset, args):
-        # TRL's text preparation only reads the tokenizer and these dataset settings.
-        return SFTTrainer._prepare_dataset(
-            state, dataset, tokenizer, args, False, None, "preview"
-        )
-
-    def counts(dataset):
-        encoded = prepare(dataset, uncapped)
-        row = encoded[0]
-        total = len(row["input_ids"])
-        prompt_tokens = next(
-            (index for index, label in enumerate(row["labels"]) if label != -100),
-            total,
-        )
-        retained = prepare(encoded, config) if total > config.max_length else encoded
-        target_tokens = (
-            sum(label != -100 for label in retained[0]["labels"][1:])
-            if len(retained)
-            else 0
-        )
-        error = (
-            None
-            if target_tokens
-            else "An SFT row has no trainable answer tokens after truncation."
-        )
-        return (
-            prompt_tokens,
-            {
-                "completion": _sequence_counts(
-                    total, min(total, config.max_length), target_tokens
-                )
-            },
-            error,
-        )
-
-    return config.max_length, counts
+    error = None
+    if prompt_tokens >= max_length:
+        error = DPO_PROMPT_TOO_LONG
+    elif not chosen or not rejected or chosen == rejected:
+        error = DPO_NO_DISTINCT_TARGET
+    return prompt_tokens, sequences, error
 
 
-def _dpo_preview(tokenizer, output, max_length):
-    from trl import DPOConfig, DPOTrainer
-    from trl.trainer.dpo_trainer import DataCollatorForPreference
-
-    config = DPOConfig(
-        output_dir=str(output), use_cpu=True, report_to="none", max_length=max_length
-    )
-    uncapped = replace(config, max_length=None)
-    state = SimpleNamespace(_tokenizer=tokenizer)
-    collator = DataCollatorForPreference(
-        pad_token_id=tokenizer.pad_token_id,
-        max_length=config.max_length,
-        truncation_mode=config.truncation_mode,
-        pad_to_multiple_of=config.pad_to_multiple_of,
-    )
-
-    def counts(dataset):
-        # Uncapped preparation retains prompts which the Trainer would drop.
-        row = DPOTrainer._prepare_dataset(
-            state, dataset, tokenizer, uncapped, "preview"
-        )[0]
-        batch = collator([row])
-        prompt_tokens = len(row["prompt_ids"])
-        sequences = {
-            name: _sequence_counts(
-                prompt_tokens + len(row[f"{name}_ids"]),
-                int(batch["attention_mask"][index].sum().item()),
-                int(batch["completion_mask"][index][1:].sum().item()),
-            )
-            for index, name in enumerate(("chosen", "rejected"))
-        }
-        return prompt_tokens, sequences, dpo_target_error(row, max_length)
-
-    return config.max_length, counts
-
-
-def _preview_row(row, recipe, counts):
-    from datasets import Dataset
-    from jinja2 import TemplateError
-
+def preview_row(row, recipe: str, template, max_length: int) -> Dict[str, Any]:
     try:
-        row = format_row(row, recipe)
+        record = format_row(row, recipe)
     except ValueError as error:
         return {"prompt_tokens": None, "sequences": {}, "error": str(error)}
+    counts = _sft_counts if recipe == "sft-lora" else _dpo_counts
     try:
-        prompt_tokens, sequences, error = counts(Dataset.from_list([row]))
-    except (ValueError, RuntimeError, TypeError, IndexError, TemplateError):
-        return {
-            "prompt_tokens": None,
-            "sequences": {},
-            "error": "The selected tokenizer or chat template could not process this row.",
-        }
+        prompt_tokens, sequences, error = counts(template, record, max_length)
+    except Exception:
+        # Template failures depend on row content; never echo it.
+        return {"prompt_tokens": None, "sequences": {}, "error": TEMPLATE_ERROR}
     return {"prompt_tokens": prompt_tokens, "sequences": sequences, "error": error}
 
 
-def _dpo_length(job):
-    options = job.get("dpo_options")
-    if options is None:
-        options = {}
-    if not isinstance(options, dict):
-        raise TrainingInputError("DPO options must be an object.")
-    max_length = options.get("max_length", DEFAULT_SEQUENCE_LENGTH)
-    if type(max_length) is not int or not 64 <= max_length <= 4096:
-        raise TrainingInputError("DPO maximum sequence length must be 64 to 4096.")
-    return max_length
-
-
-def _preview(path, output):
+def preview(path: Path) -> Dict[str, Any]:
     job, splits = load_preview_job(path)
     recipe = job["recipe"]
-    max_length = _dpo_length(job) if recipe == "dpo" else DEFAULT_SEQUENCE_LENGTH
-    tokenizer, revision = _load_tokenizer(job)
-    if recipe == "sft-lora":
-        max_length, counts = _sft_preview(tokenizer, output)
-    else:
-        max_length, counts = _dpo_preview(tokenizer, output, max_length)
+    max_length = preview_length(job)
+    template, revision = load_template(job, max_length)
     rows = [
-        {"split": split, "row_number": number, **_preview_row(row, recipe, counts)}
+        {
+            "split": split,
+            "row_number": number,
+            **preview_row(row, recipe, template, max_length),
+        }
         for split, records in splits
         for number, row in enumerate(records, 1)
     ]
@@ -233,13 +222,15 @@ def _preview(path, output):
 
 
 def run_tokenizer_preview(path: Path, output: Path) -> int:
+    """Write ``tokenizer-preview.json``, or ``training-error.txt`` on bad input."""
     report = output / "tokenizer-preview.json"
     error_path = output / "training-error.txt"
     report.unlink(missing_ok=True)
     error_path.unlink(missing_ok=True)
     try:
-        atomic_json(report, _preview(path, output))
+        atomic_json(report, preview(path))
     except TrainingInputError as error:
         error_path.write_text(str(error), encoding="utf-8")
-        raise
+        print(f"Tokenizer preview failed: {error}", file=sys.stderr)
+        return 1
     return 0

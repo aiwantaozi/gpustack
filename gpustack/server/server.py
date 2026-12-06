@@ -52,6 +52,7 @@ from gpustack.server.post_training_eval_tasks import (
     EvaluationTaskController,
     evaluation_tasks_enabled,
 )
+from gpustack.server.post_training_lease import PostTrainingLeaseController
 from gpustack.server.services import provision_bootstrap_admin_orgs
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
@@ -1717,6 +1718,7 @@ class Server:
         self._start_controllers()
         if evaluation_tasks_enabled():
             self._create_async_task(EvaluationTaskController().start())
+            self._create_async_task(PostTrainingLeaseController().start())
 
         # Extension plugins' leader-only tasks (reconcilers that need a
         # single writer). Same lifecycle as the tasks above: started on

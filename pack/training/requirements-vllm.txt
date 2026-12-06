@@ -1,0 +1,25 @@
+# Direct dependencies of the vLLM variant of the training image
+# (Dockerfile.vllm). Same pins as requirements.txt except torch, plus vLLM;
+# keep the shared pins in sync. Regenerate requirements-vllm-lock.txt after
+# changing this file (see README "Dependencies").
+#
+# vLLM 0.26.0 is the newest release that pins torch==2.11.0, the torch of the
+# default image. Its PyPI wheel is built for PyPI's torch 2.11.0, which is the
+# CUDA 13.0 build (no local version suffix), so this image needs a CUDA 13
+# driver (>= 580) while the default image only needs CUDA 12.8.
+torch==2.11.0
+vllm==0.26.0
+ms-swift==4.6.1
+transformers==5.22.2
+trl==0.29.1
+peft==0.20.0
+accelerate==1.16.0
+datasets==4.8.4
+deepspeed==0.19.7
+modelscope==1.38.0
+huggingface-hub==1.33.0
+safetensors==0.8.0
+tokenizers==0.23.3
+# ms-swift 4.6.1 imports msgspec in every RLHF trainer (DPO, GRPO, GKD) but
+# does not declare it in requirements/framework.txt.
+msgspec==0.23.0

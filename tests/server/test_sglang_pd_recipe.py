@@ -184,7 +184,7 @@ def test_sglang_explicit_backend_can_select_a_separate_tagged_router(
 @pytest.mark.parametrize(
     ('mode', 'expected', 'fallback'),
     [
-        ('sglang-mooncake', 'SGLang Model Gateway', 'sgl-router'),
+        ('sglang-mooncake', 'sgl-router', 'SGLang Model Gateway'),
         ('sglang-nixl', 'sgl-router', 'SGLang Model Gateway'),
     ],
 )

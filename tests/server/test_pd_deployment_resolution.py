@@ -2037,7 +2037,7 @@ def test_version_above_closed_upper_bound_falls_back_to_latest_active_revision()
         resolve_pd_deployment,
     )
 
-    # SGLang 0.5.24 against sglang-mooncake sgl-router (closed "0.5.23" requirement).
+    # sgl-router 0.2.0 against sglang-mooncake sgl-router (closed "0.1.0" router requirement).
     sglang_draft = ModelSpecBase.model_validate(
         {
             "name": "sglang-newer",
@@ -2058,11 +2058,11 @@ def test_version_above_closed_upper_bound_falls_back_to_latest_active_revision()
         platform="linux/amd64",
         docker_image="example/sglang:0.5.24",
         image_manifest_digest="sha256:" + "b" * 64,
-        dependencies={"mooncake-transfer-engine": "1.0.0", "sgl-router": "0.1.0"},
+        dependencies={"mooncake-transfer-engine": "1.0.0", "sgl-router": "0.2.0"},
         bundles=[
             {
                 "name": "sgl-router",
-                "version": "0.1.0",
+                "version": "0.2.0",
                 "entrypoint": "/usr/local/bin/sgl-router",
                 "launch_mode": "native_binary",
                 "args": [],
@@ -2079,7 +2079,7 @@ def test_version_above_closed_upper_bound_falls_back_to_latest_active_revision()
     result = resolve_pd_deployment(sglang_draft, {"nvidia"}, {}, {"SGLang": [runner]})
     assert result.status == "needs_confirmation", result.reasons
     assert result.plan is not None
-    assert result.plan.recipe_revision == 1
+    assert result.plan.recipe_revision == 2
     assert resolution_can_commit(result)
     upper_reasons = [
         r for r in result.reasons if r.code == "version_unverified_range"

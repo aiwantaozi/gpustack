@@ -780,12 +780,12 @@ modes:
               router: ">=0.3.2"
       - topology: pd
         router: SGLang Model Gateway
-        default: true
         revisions:
           - revision: 1
             use_published_v1: true
       - topology: pd
         router: sgl-router
+        default: true
         revisions:
           - revision: 1
             use_published_v1: true
@@ -812,6 +812,43 @@ modes:
                 metrics: true
                 models_endpoint: true
               health_path: /readyz
+          - revision: 2
+            requires:
+              prefill: ">=0.5.23"
+              decode: ">=0.5.23"
+              router: "0.1.0"
+            sglang_router: *native_sglang_router
+            features:
+              kv_event_routing: &sglang_kv_event_affinity
+                requires:
+                  roles:
+                    prefill: {capabilities: [kv_events, kv_event_discovery]}
+                    router: {capabilities: [kv_event_routing]}
+                remove:
+                  roles:
+                    router: {connection_args: [--no-tokenizer]}
+                add:
+                  roles:
+                    prefill:
+                      ports:
+                        - { name: kv_events, count: 1, inject_to: args }
+                      args:
+                        - --page-size
+                        - "128"
+                        - --kv-events-config
+                        - '{"publisher":"zmq","endpoint":"tcp://*:{{ports.kv_events}}","topic":""}'
+                    decode:
+                      args: [--page-size, "128"]
+                    router:
+                      connection_args:
+                        - --tokenizer-path
+                        - "{{model_path}}/tokenizer.json"
+                        - --chat-routing
+                        - reorg
+                        - --policy
+                        - cache_aware
+                        - --cache-affinity-min-matched-tokens
+                        - "64"
       - topology: epd
         router: sgl-router
         default: true
@@ -1085,21 +1122,7 @@ modes:
             sglang_router: *native_sglang_router
             note: Enables affinity for one cached page on a short prompt when the Router advertises the tuning flag.
             features:
-              kv_event_routing: &sglang_kv_event_affinity
-                <<: *sglang_kv_event_routing
-                add:
-                  roles:
-                    <<: *sglang_kv_event_roles
-                    router:
-                      connection_args:
-                        - --tokenizer-path
-                        - "{{model_path}}/tokenizer.json"
-                        - --chat-routing
-                        - reorg
-                        - --policy
-                        - cache_aware
-                        - --cache-affinity-min-matched-tokens
-                        - "64"
+              kv_event_routing: *sglang_kv_event_affinity
           - revision: 3
             requires:
               prefill: ">=0.5.23"

@@ -50,8 +50,8 @@ def test_report_compares_one_based_cases_and_keeps_unfiltered_aggregates():
 
 
 def test_protected_loss_blocks_release_even_as_overall_score_rises():
-    baseline = [_result(True)] + [_result(False)] * 19
-    candidate = [_result(False)] + [_result(True)] * 19
+    baseline = [_result(True)] + [_result(False)] * 29
+    candidate = [_result(False)] + [_result(True)] * 29
     state = SimpleNamespace(
         baseline_evidence=dict(
             case_digest="same", results=baseline, critical_cases=[1]
@@ -62,7 +62,7 @@ def test_protected_loss_blocks_release_even_as_overall_score_rises():
     )
     comparison = routes._comparison(state)
     assert comparison["critical_regressions"] == 1 and not comparison["passed"]
-    assert (comparison["baseline_correct"], comparison["candidate_correct"]) == (1, 19)
+    assert (comparison["baseline_correct"], comparison["candidate_correct"]) == (1, 29)
     state.baseline_evidence.pop("critical_cases")
     state.candidate_evidence.pop("critical_cases")
     assert routes._comparison(state)["passed"]

@@ -97,13 +97,17 @@ async def evaluate_tool_case(
     messages: list[dict],
     expected: str,
     facts: dict[str, str],
+    *,
+    max_tokens: int = _MAX_OUTPUT_TOKENS,
 ) -> dict:
     """Score exact, tool-grounded completion from the same initial task context.
 
     The request callback returns one authenticated OpenAI completion choice. Each
     call gets a fresh copy of the message history. The reference answer never
     enters a request, while a successful lookup can reveal its fact value.
+    ``max_tokens`` bounds each turn, never less than the tool-call budget.
     """
+    turn_tokens = max(_MAX_OUTPUT_TOKENS, max_tokens)
     started = perf_counter()
     history = list(messages)
     expected = expected.strip()
@@ -114,7 +118,7 @@ async def evaluate_tool_case(
     stop_reason = "call_limit"
     for step in range(1, _MAX_ACTIONS + 2):
         choice = await complete(
-            history, tools=_TOOLS, tool_choice="auto", max_tokens=_MAX_OUTPUT_TOKENS
+            history, tools=_TOOLS, tool_choice="auto", max_tokens=turn_tokens
         )
         message = choice["message"]
         finish_reason = choice.get("finish_reason")

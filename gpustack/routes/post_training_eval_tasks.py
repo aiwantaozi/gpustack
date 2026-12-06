@@ -343,6 +343,8 @@ def _arm_outcome(
         return passed.as_string().is_not(None) & passed.as_boolean().is_(False)
     error = arm["error"].as_string() != ""
     output = arm["output"].as_string()
+    if outcome == "timeout":
+        return arm["error_kind"].as_string() == "timeout"
     if outcome == "inference_error":
         return error & output.is_(None)
     return error & output.is_not(None)

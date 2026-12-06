@@ -1,6 +1,6 @@
 """Persistence and API contracts for post-training candidate promotion."""
 
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, Field as InputField, FiniteFloat
 from sqlalchemy import Column, JSON
@@ -55,13 +55,46 @@ class CandidateRouteChange(BaseModel):
     route_version: str = InputField(pattern=r"^[a-f0-9]{64}$")
 
 
+class CandidateGateReason(BaseModel):
+    code: str
+    message: str
+    params: dict[str, Union[int, float, str, None]] = InputField(default_factory=dict)
+
+
 class CandidateComparisonPublic(BaseModel):
+    """Paired held-out comparison and the release gate decided from it.
+
+    ``baseline_correct`` and ``candidate_correct`` count the cases scored on
+    both sides; ``b`` counts cases only the baseline answered correctly and
+    ``c`` cases only the candidate answered correctly.
+    """
+
     evaluated: int
     baseline_correct: int
     candidate_correct: int
     minimum_cases: int
     critical_regressions: int = 0
     passed: bool
+    policy: Optional[str] = None
+    paired: Optional[int] = None
+    invalid: int = 0
+    invalid_ratio: Optional[float] = None
+    b: Optional[int] = None
+    c: Optional[int] = None
+    p_value: Optional[float] = None
+    diff: Optional[float] = None
+    ci95: Optional[list[float]] = None
+    alpha: Optional[float] = None
+    max_invalid_ratio: Optional[float] = None
+    critical_incomplete: int = 0
+    reasons: list[CandidateGateReason] = InputField(default_factory=list)
+
+
+class CandidateGateThresholds(BaseModel):
+    policy: str
+    minimum_pairs: int
+    alpha: float
+    max_invalid_ratio: float
 
 
 class CandidatePublic(BaseModel):
@@ -92,6 +125,8 @@ EvaluationOutcome = Literal["all", "regressed", "improved", "failed"]
 class CandidateEvaluationResult(BaseModel):
     output: str
     correct: bool
+    valid: bool = True
+    error: Optional[str] = None
     metrics: dict[str, FiniteFloat] = InputField(default_factory=dict)
     detail: dict = InputField(default_factory=dict)
     latency_ms: Optional[FiniteFloat] = None

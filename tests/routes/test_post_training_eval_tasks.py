@@ -774,13 +774,36 @@ async def test_custom_run_persists_per_case_results_and_request_options(
     assert task.summary["paired_cases"] == 1
     assert task.summary["models"][0]["scores"]["numeric"] == 1
     assert task.summary["models"][1]["error_cases"] == 1
+    evaluated, baseline = task.summary["models"]
+    assert (evaluated["coverage"], baseline["coverage"]) == (1.0, 0.5)
+    assert baseline["error_counts"]["timeout"] == 1
+    # The timed-out case counts as zero in the primary metric only.
+    assert baseline["scores"]["numeric"] == baseline["primary_scores"]["numeric"] == 0
+    assert evaluated["primary_scores"] == {"numeric": 1.0, "text": 1.0}
+    assert task.summary["incomplete"] is True
+    numeric = next(
+        entry
+        for entry in task.summary["comparison"]["metrics"]
+        if entry["metric"] == "numeric"
+    )
+    assert (numeric["paired_cases"], numeric["diff"], numeric["wins"]) == (1, 1.0, 1)
     assert task.system_prompt == "Answer briefly."
     assert report.total == 2
     case = report.items[0]
     assert case.input[0].content == "Answer briefly."
     assert case.results[0].scores["text"] == 1
     assert case.results[1].error and case.results[1].scores == {}
+    assert case.results[1].error_kind == "timeout"
     assert "internal" not in case.results[1].error
+    async with session_factory() as session:
+        timeouts = await routes.get_evaluation_cases(
+            task.id, session, _ctx(), outcome="timeout"
+        )
+        logs = await routes.get_evaluation_logs(task.id, session, _ctx())
+    assert [item.id for item in timeouts.items] == [case.id]
+    finished = logs.items[-1]
+    assert (finished.event, finished.level) == ("finished", "warning")
+    assert finished.details["incomplete"] is True
     assert listing.pagination.total == 1
     assert listing.items[0].id == task.id
 
@@ -928,6 +951,49 @@ async def test_cancel_wins_over_late_results(session_factory, model_runtime):
             claim, cases, [[{"model_id": 10, "output": "0", "scores": {"text": 1}}]]
         )
     assert not await controller.run_next()
+
+
+@pytest.mark.asyncio
+async def test_resumed_task_with_a_legacy_summary_finishes_with_planned_denominators(
+    session_factory, model_runtime, monkeypatch
+):
+    monkeypatch.setattr(service, "complete_case", AsyncMock(side_effect=["0", "x"]))
+    async with session_factory() as session:
+        created = await _create_custom(session, _request(concurrency=1))
+        task = await session.get(PostTrainingEvaluationTask, created.id)
+        legacy_arm = {
+            "model_id": 10,
+            "scored_cases": 0,
+            "error_cases": 0,
+            "available_outputs": 0,
+            "missing_outputs": 0,
+            "scores": {},
+            "score_counts": {},
+        }
+        task.summary = {
+            "models": [dict(legacy_arm)],
+            "suites": [
+                {
+                    "suite": "arithmetic",
+                    "case_count": 2,
+                    "completed_cases": 0,
+                    "models": [dict(legacy_arm)],
+                }
+            ],
+            "paired_cases": 0,
+        }
+        await session.commit()
+
+    assert await service.EvaluationTaskController().run_next()
+
+    async with session_factory() as session:
+        task = await routes.get_evaluation(created.id, session, _ctx())
+    model = task.summary["models"][0]
+    assert task.state == "succeeded"
+    assert (model["planned_cases"], model["scored_cases"]) == (2, 2)
+    assert model["primary_scores"] == {"text": 0.5}
+    assert task.summary["incomplete"] is False
+    assert "comparison" not in task.summary
 
 
 @pytest.mark.asyncio

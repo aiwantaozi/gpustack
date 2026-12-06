@@ -1,11 +1,14 @@
 """Isolated deployment, held-out scoring and explicit route promotion."""
 
+import sys
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 from sqlmodel import col, select
 from starlette.concurrency import run_in_threadpool
+
+from gpustack import envs
 
 from gpustack.api.exceptions import (
     ConflictException,
@@ -42,6 +45,7 @@ from gpustack.schemas.post_training_candidates import (
     CandidateBind,
     CandidateCompare,
     CandidateEvaluationPublic,
+    CandidateGateThresholds,
     EvaluationOutcome,
     CandidatePublic,
     CandidateRouteChange,
@@ -51,14 +55,18 @@ from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.post_training_candidates import (
     CANDIDATE_WORKER_LABEL,
-    MAXIMUM_CASES,
+    GATE_POLICY,
     MINIMUM_CASES,
     ScoringInstance,
+    StagedAdapter,
     adapter_fingerprint,
+    bind_minimum_cases,
     candidate_root,
     case_digest,
     document_digest,
     held_out_cases,
+    maximum_cases,
+    release_gate,
     score_cases,
     stage_adapter,
 )
@@ -121,12 +129,22 @@ _UNSAFE_FLAGS = {
 }
 
 
+def gate_thresholds() -> CandidateGateThresholds:
+    return CandidateGateThresholds(
+        policy=GATE_POLICY,
+        minimum_pairs=envs.POST_TRAINING_GATE_MIN_PAIRS,
+        alpha=envs.POST_TRAINING_GATE_ALPHA,
+        max_invalid_ratio=envs.POST_TRAINING_GATE_MAX_INVALID_RATIO,
+    )
+
+
 @router.get("/candidates/capabilities")
 async def get_candidate_capabilities():
     return {
         "enabled": candidate_root() is not None,
-        "minimum_cases": MINIMUM_CASES,
-        "maximum_cases": MAXIMUM_CASES,
+        "minimum_cases": bind_minimum_cases(),
+        "maximum_cases": maximum_cases(),
+        "gate": gate_thresholds().model_dump(),
     }
 
 
@@ -391,10 +409,16 @@ async def _has_candidate_routes(session: SessionDep, model_id: int) -> bool:
     ).first() is not None
 
 
-async def _cases(session: SessionDep, job: PostTrainingJob):
+async def _cases(
+    session: SessionDep,
+    job: PostTrainingJob,
+    *,
+    minimum: int = MINIMUM_CASES,
+    maximum: int | None = None,
+):
     dataset = await _record(session, PostTrainingDataset, job.dataset_id)
     dataset = _owner(dataset, job.owner_principal_id, "Training dataset")
-    return held_out_cases(dataset, recipe=job.recipe)
+    return held_out_cases(dataset, recipe=job.recipe, minimum=minimum, maximum=maximum)
 
 
 def _assert_version(candidate: PostTrainingCandidate, expected: int) -> None:
@@ -425,6 +449,11 @@ async def _commit_candidate_change(
 
 
 def _comparison(candidate: PostTrainingCandidate) -> dict | None:
+    """The release gate over the stored paired evidence, under current thresholds.
+
+    Stored comparisons are always re-judged, so a record scored before a
+    stricter policy cannot carry an earlier pass forward.
+    """
     first, second = candidate.baseline_evidence, candidate.candidate_evidence
     if first is None or second is None or first["case_digest"] != second["case_digest"]:
         return None
@@ -434,26 +463,14 @@ def _comparison(candidate: PostTrainingCandidate) -> dict | None:
         "critical_cases", []
     ):
         return None
-    baseline_correct = sum(bool(result["correct"]) for result in first_results)
-    candidate_correct = sum(bool(result["correct"]) for result in second_results)
-    count = len(second_results)
-    critical = set(critical_cases)
-    critical_regressions = sum(
-        index in critical and bool(first["correct"]) and not bool(second["correct"])
-        for index, (first, second) in enumerate(
-            zip(first_results, second_results, strict=True), 1
-        )
-    )
-    return dict(
-        evaluated=count,
-        baseline_correct=baseline_correct,
-        candidate_correct=candidate_correct,
-        minimum_cases=MINIMUM_CASES,
-        critical_regressions=critical_regressions,
-        passed=count >= MINIMUM_CASES
-        and candidate_correct >= baseline_correct
-        and candidate_correct > 0
-        and critical_regressions == 0,
+    thresholds = gate_thresholds()
+    return release_gate(
+        first_results,
+        second_results,
+        critical_cases,
+        minimum_pairs=thresholds.minimum_pairs,
+        alpha=thresholds.alpha,
+        max_invalid_ratio=thresholds.max_invalid_ratio,
     )
 
 
@@ -487,7 +504,7 @@ def _publication_blocker(
     if comparison["critical_regressions"]:
         return "The candidate regressed on a protected held-out case"
     if not comparison["passed"]:
-        return "The candidate did not meet the non-regression gate"
+        return _gate_blocker(comparison)
     if candidate.baseline_evidence["model_version"] != _model_version(baseline):
         return "The baseline configuration changed after scoring"
     if candidate.model_version != _model_version(model):
@@ -498,6 +515,11 @@ def _publication_blocker(
     ):
         return "The scored candidate is unavailable or has restarted. Score it again"
     return None
+
+
+def _gate_blocker(comparison: dict) -> str:
+    reasons = "; ".join(reason["message"] for reason in comparison["reasons"])
+    return f"The candidate did not pass the release gate: {reasons}"
 
 
 def _rollback_blocker(candidate, route, target, model, baseline_runtime) -> str | None:
@@ -511,6 +533,64 @@ def _rollback_blocker(candidate, route, target, model, baseline_runtime) -> str 
     if baseline_runtime is None:
         return "Start the original baseline before rolling back"
     return None
+
+
+async def artifact_release_gate(
+    session: SessionDep,
+    job: PostTrainingJob,
+    cluster: Cluster,
+    artifact: StagedAdapter,
+    *,
+    lock: bool = False,
+) -> tuple[PostTrainingCandidate | None, dict | None, str | None]:
+    """Find the passing comparison that lets this artifact serve a model route.
+
+    Only the job's latest stored comparison counts. It must pass the current
+    release gate, belong to the current training attempt, have scored the same
+    artifact digest and still match the frozen held-out set.
+
+    Returns:
+        ``(candidate, comparison, reason)`` where ``reason`` is ``None`` only
+        when routing traffic to the artifact is allowed.
+    """
+    try:
+        candidate = await _candidate(session, job, cluster, lock=lock)
+    except NotFoundException:
+        return (
+            None,
+            None,
+            "Bind this training attempt as a candidate and pass its release gate",
+        )
+    comparison = _comparison(candidate)
+    if (
+        candidate.attempt != job.attempt
+        or candidate.artifact_sha256 != artifact.artifact_sha256
+        or candidate.adapter_sha256 != artifact.adapter_sha256
+    ):
+        return (
+            candidate,
+            comparison,
+            "The candidate was scored on a different artifact than the current attempt",
+        )
+    if candidate.state == "rolled_back":
+        return candidate, comparison, "The candidate was rolled back after release"
+    if comparison is None:
+        return candidate, None, "Complete the candidate's paired held-out comparison"
+    if not comparison["passed"]:
+        return candidate, comparison, _gate_blocker(comparison)
+    try:
+        cases = await _cases(session, job, maximum=sys.maxsize)
+    except (InvalidException, NotFoundException):
+        cases = None
+    if cases is None or candidate.candidate_evidence["case_digest"] != case_digest(
+        cases
+    ):
+        return (
+            candidate,
+            comparison,
+            "The held-out dataset changed. Score the candidate again",
+        )
+    return candidate, comparison, None
 
 
 async def _view(
@@ -586,7 +666,7 @@ async def get_candidate_evaluation(
         _assert_version(candidate, version)
     if _comparison(candidate) is None:
         raise ConflictException(message="Complete the paired held-out comparison")
-    cases = await _cases(session, job)
+    cases = await _cases(session, job, maximum=sys.maxsize)
     baseline = candidate.baseline_evidence
     contender = candidate.candidate_evidence
     if baseline["case_digest"] != case_digest(cases) or len(cases) != len(
@@ -626,7 +706,7 @@ async def bind_candidate(
         pass
     else:
         raise ConflictException(message="This training job already has a candidate")
-    await _cases(session, job)
+    await _cases(session, job, minimum=bind_minimum_cases())
     route, target = await _route_target(
         session, payload.route_target_id, owner, lock=True
     )

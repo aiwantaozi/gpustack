@@ -10,7 +10,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
+from gpustack.api.exceptions import ConflictException, register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes.plugins.capability_policy import CapabilityPolicy
 from gpustack.routes.routes import management_router
@@ -24,8 +24,17 @@ from gpustack.schemas.post_training import PostTrainingDataset, PostTrainingJob
 from gpustack.schemas.post_training_candidates import PostTrainingCandidate
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.routes import model_routes
+from gpustack.schemas.model_routes import ModelRouteTargetUpdateItem
 from gpustack.server.db import get_session
-from gpustack.server.post_training_candidates import CANDIDATE_WORKER_LABEL, file_sha256
+from gpustack.server.lora_model_routes import create_lora_model_routes
+from gpustack.server.post_training_candidates import (
+    CANDIDATE_WORKER_LABEL,
+    case_digest,
+    file_sha256,
+    held_out_cases,
+    stage_adapter,
+)
 
 _PATH = "/v2/post-training/jobs/4/deployment"
 _BASE = "/models/snapshots/trained-base"
@@ -151,11 +160,73 @@ async def deployment(tmp_path, config, monkeypatch, request):
     await engine.dispose()
 
 
+_HELD_OUT = 40
+
+
+async def _bind_candidate(
+    session, mount, archive, *, improved=12, regressed=0, attempt=2, state="evaluated"
+):
+    """Store a candidate for job 4 whose latest comparison has the given pairs."""
+    dataset = await session.get(PostTrainingDataset, 3)
+    dataset.rows = [{"messages": [{"role": "user", "content": "Train"}]}]
+    dataset.evaluation_rows = [
+        {"messages": [{"role": "user", "content": f"Held-out {i}"}], "answer": "2"}
+        for i in range(_HELD_OUT)
+    ]
+    dataset.evaluation_row_count = _HELD_OUT
+    session.add(dataset)
+    digest = case_digest(held_out_cases(dataset, recipe="dpo"))
+    staged = stage_adapter(
+        root=mount, job_id=4, attempt=2, model_id=_BASE, archive=archive, publish=False
+    )
+    unchanged = _HELD_OUT - improved - regressed
+    baseline = [True] * regressed + [False] * improved + [True] * unchanged
+    contender = [False] * regressed + [True] * improved + [True] * unchanged
+
+    def evidence(outcomes):
+        return dict(
+            case_digest=digest,
+            results=[{"correct": ok, "output": ""} for ok in outcomes],
+            critical_cases=[],
+        )
+
+    candidate = PostTrainingCandidate(
+        job_id=4,
+        attempt=attempt,
+        owner_principal_id=9,
+        model_id=90,
+        model_name="post-training-4-2",
+        baseline_model_id=91,
+        route_id=92,
+        route_target_id=93,
+        artifact_sha256=staged.artifact_sha256,
+        adapter_path=str(staged.path),
+        adapter_sha256=staged.adapter_sha256,
+        model_version="0" * 64,
+        version=3,
+        state=state,
+        created_by=7,
+        baseline_evidence=evidence(baseline),
+        candidate_evidence=evidence(contender),
+    )
+    session.add(candidate)
+    await session.commit()
+    return candidate
+
+
+async def _artifact_routes(session, model_id):
+    return (
+        await session.exec(
+            select(ModelRoute).where(ModelRoute.created_model_id == model_id)
+        )
+    ).all()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "backend_version,memory_budget", [(None, None), ("0.19.0", 0.15)]
 )
-async def test_deploys_current_adapter_without_baseline_or_holdout(
+async def test_deploys_current_adapter_in_isolation_without_candidate(
     deployment, backend_version, memory_budget
 ):
     client, session, _, job, _, mount, archive = deployment
@@ -164,7 +235,9 @@ async def test_deploys_current_adapter_without_baseline_or_holdout(
 
     response = await client.get(_PATH)
     assert response.status_code == 200, response.text
-    assert response.json() == dict(
+    readiness = response.json()
+    route_gate = readiness.pop("route_gate")
+    assert readiness == dict(
         deployable=True,
         reason=None,
         default_name="post-training-4-2-trained",
@@ -175,6 +248,8 @@ async def test_deploys_current_adapter_without_baseline_or_holdout(
         attempt=2,
         worker_selector=_LABELS,
     )
+    assert route_gate["passed"] is False and route_gate["comparison"] is None
+    assert "release gate" in route_gate["reason"]
     assert not list(mount.iterdir())
 
     payload = {"name": "fine-tuned"}
@@ -186,9 +261,7 @@ async def test_deploys_current_adapter_without_baseline_or_holdout(
     assert response.status_code == 201, response.text
     (model,) = (await session.exec(select(Model))).all()
     assert response.json() == dict(
-        model_id=model.id,
-        model_name="fine-tuned",
-        route_name="training/fine-tuned:trained",
+        model_id=model.id, model_name="fine-tuned", route_name=None
     )
     assert model.cluster_id == job.cluster_id
     assert model.owner_principal_id == job.owner_principal_id
@@ -202,9 +275,10 @@ async def test_deploys_current_adapter_without_baseline_or_holdout(
     assert model.backend_parameters == expected_parameters
     assert model.worker_selector == _LABELS
     assert model.distributed_inference_across_workers is False
+    assert model.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
     digest = file_sha256(archive)
     assert model.meta["post_training_artifact"] == dict(
-        job_id=4, attempt=2, sha256=digest
+        job_id=4, attempt=2, sha256=digest, isolated=True
     )
     adapter = mount / "4" / f"2-{digest}"
     assert {p.name for p in adapter.iterdir()} == {
@@ -212,6 +286,111 @@ async def test_deploys_current_adapter_without_baseline_or_holdout(
         "adapter_config.json",
     }
     assert model.lora_list[0].local_path == str(adapter)
+    # No primary or LoRA route exists, and reconciliation never adds one.
+    assert not await _artifact_routes(session, model.id)
+    await create_lora_model_routes(
+        session, model, access_policy=model.access_policy, generic_proxy=False
+    )
+    assert not await _artifact_routes(session, model.id)
+    # Nor can an existing route be pointed at the isolated deployment.
+    with pytest.raises(ConflictException) as error:
+        await model_routes.validate_targets(
+            session,
+            [ModelRouteTargetUpdateItem(model_id=model.id, weight=100)],
+            route_owner_principal_id=9,
+        )
+    assert "release gate" in error.value.message
+
+    duplicate = await client.post(_PATH, json=payload)
+    assert duplicate.status_code == 409, duplicate.text
+    assert len((await session.exec(select(Model))).all()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setup,reason",
+    [
+        ("none", "Bind this training attempt"),
+        ("tie", "a tie or a net regression never passes"),
+        ("not-significant", "not significant"),
+        ("stale-attempt", "different artifact"),
+        ("rolled-back", "rolled back"),
+        ("changed-held-out", "held-out dataset changed"),
+    ],
+)
+async def test_model_route_requires_a_passed_release_gate(deployment, setup, reason):
+    client, session, _, _, _, mount, archive = deployment
+    if setup == "tie":
+        await _bind_candidate(session, mount, archive, improved=4, regressed=4)
+    elif setup == "not-significant":
+        await _bind_candidate(session, mount, archive, improved=6, regressed=3)
+    elif setup == "stale-attempt":
+        await _bind_candidate(session, mount, archive, attempt=1)
+    elif setup == "rolled-back":
+        await _bind_candidate(session, mount, archive, state="rolled_back")
+    elif setup == "changed-held-out":
+        await _bind_candidate(session, mount, archive)
+        dataset = await session.get(PostTrainingDataset, 3)
+        dataset.evaluation_rows = [
+            *dataset.evaluation_rows[1:],
+            {"messages": [{"role": "user", "content": "A new prompt"}], "answer": "2"},
+        ]
+        session.add(dataset)
+        await session.commit()
+
+    readiness = (await client.get(_PATH)).json()
+    assert readiness["deployable"] is True
+    assert readiness["route_gate"]["passed"] is False
+    assert reason in readiness["route_gate"]["reason"]
+
+    for payload in (
+        {"name": "fine-tuned", "enable_model_route": True},
+        {"attempt": 2, "deployment": _deployment_form(enable_model_route=True)},
+    ):
+        response = await client.post(_PATH, json=payload)
+        assert response.status_code == 409, response.text
+        assert "release gate" in response.json()["message"]
+        assert reason in response.json()["message"]
+    assert not (await session.exec(select(Model))).all()
+    assert not (await session.exec(select(ModelRoute))).all()
+    assert not list(mount.iterdir())
+
+    # The isolated deployment stays available whatever the gate says.
+    response = await client.post(_PATH, json={"name": "isolated"})
+    assert response.status_code == 201, response.text
+    assert response.json()["route_name"] is None
+
+
+@pytest.mark.asyncio
+async def test_model_route_after_release_gate_references_the_comparison(deployment):
+    client, session, _, _, _, mount, archive = deployment
+    session.add(ModelRoute(name="fine-tuned:trained", owner_principal_id=1))
+    candidate = await _bind_candidate(session, mount, archive)
+
+    readiness = (await client.get(_PATH)).json()
+    gate = readiness["route_gate"]
+    assert gate["passed"] is True and gate["reason"] is None
+    assert (gate["candidate_id"], gate["candidate_version"]) == (candidate.id, 3)
+    assert (gate["comparison"]["b"], gate["comparison"]["c"]) == (0, 12)
+
+    response = await client.post(
+        _PATH, json={"name": "fine-tuned", "enable_model_route": True}
+    )
+    assert response.status_code == 201, response.text
+    (model,) = (await session.exec(select(Model))).all()
+    assert response.json() == dict(
+        model_id=model.id,
+        model_name="fine-tuned",
+        route_name="training/fine-tuned:trained",
+    )
+    record = model.meta["post_training_artifact"]
+    assert record["isolated"] is False
+    assert record["sha256"] == candidate.artifact_sha256
+    assert record["release_gate"]["candidate_id"] == candidate.id
+    assert record["release_gate"]["candidate_version"] == 3
+    assert record["release_gate"]["policy"] == "mcnemar_exact_v1"
+    assert (record["release_gate"]["b"], record["release_gate"]["c"]) == (0, 12)
+    assert record["release_gate"]["p_value"] == pytest.approx(2**-12)
 
     routes = (await session.exec(select(ModelRoute))).all()
     child = next(
@@ -229,10 +408,6 @@ async def test_deploys_current_adapter_without_baseline_or_holdout(
     original = next(r for r in routes if r.owner_principal_id == 1)
     assert original.created_model_id is None
 
-    duplicate = await client.post(_PATH, json=payload)
-    assert duplicate.status_code == 409, duplicate.text
-    assert len((await session.exec(select(Model))).all()) == 1
-
 
 def _deployment_form(**overrides):
     return {
@@ -241,7 +416,7 @@ def _deployment_form(**overrides):
         "source": "local_path",
         "local_path": _BASE,
         "backend": "vLLM",
-        "enable_model_route": True,
+        "enable_model_route": False,
         "distributed_inference_across_workers": False,
         **overrides,
     }
@@ -275,7 +450,7 @@ async def test_deployment_accepts_standard_local_file_options(deployment):
         },
     )
     assert response.status_code == 201, response.text
-    assert response.json()["route_name"] == "training/from-local-file:trained"
+    assert response.json()["route_name"] is None
     model = await Model.one_by_id(session, response.json()["model_id"])
     assert model.description == "Serving a trained model from the deployment form"
     assert model.replicas == 2
@@ -291,7 +466,7 @@ async def test_deployment_accepts_standard_local_file_options(deployment):
     assert model.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
     digest = file_sha256(archive)
     assert model.meta["post_training_artifact"] == dict(
-        job_id=4, attempt=2, sha256=digest
+        job_id=4, attempt=2, sha256=digest, isolated=True
     )
     assert [(item.lora_name, item.local_path) for item in model.lora_list] == [
         ("from-local-file:trained", str(mount / "4" / f"2-{digest}")),
@@ -307,7 +482,6 @@ async def test_deployment_accepts_standard_local_file_options(deployment):
         ({"local_path": "/models/unrelated"}, "training base"),
         ({"backend": "SGLang"}, "vLLM"),
         ({"distributed_inference_across_workers": True}, "single-worker"),
-        ({"enable_model_route": False}, "model route"),
         ({"worker_selector": {CANDIDATE_WORKER_LABEL: "disabled"}}, "shared"),
         ({"image_name": "other:vllm"}, "standard vLLM runtime"),
         ({"run_command": "vllm serve"}, "standard vLLM runtime"),
@@ -414,11 +588,14 @@ async def test_deployment_rejects_changes_to_published_adapter(deployment):
 
 @pytest.mark.asyncio
 async def test_deployment_rolls_back_create_if_child_route_is_taken(deployment):
-    client, session, *_ = deployment
+    client, session, _, _, _, mount, archive = deployment
+    await _bind_candidate(session, mount, archive)
     session.add(ModelRoute(name="fine-tuned:trained", owner_principal_id=9))
     await session.commit()
 
-    response = await client.post(_PATH, json={"name": "fine-tuned"})
+    response = await client.post(
+        _PATH, json={"name": "fine-tuned", "enable_model_route": True}
+    )
     assert response.status_code == 400, response.text
     assert not (await session.exec(select(Model))).all()
     (route,) = (await session.exec(select(ModelRoute))).all()

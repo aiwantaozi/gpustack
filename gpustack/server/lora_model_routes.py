@@ -19,6 +19,7 @@ from gpustack.schemas.model_routes import (
     TargetStateEnum,
 )
 from gpustack.schemas.post_training_candidates import PostTrainingCandidate
+from gpustack.schemas.post_training_deployment import is_isolated_training_deployment
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.services import ModelRouteService
 from gpustack.utils.lora_model_source import (
@@ -59,6 +60,9 @@ async def create_lora_model_routes(
         .limit(1)
     )
     if candidate.first() is not None:
+        return
+    # An artifact deployed without a passed release gate never gets a route.
+    if is_isolated_training_deployment(model):
         return
 
     existing = await ModelRoute.all_by_fields(

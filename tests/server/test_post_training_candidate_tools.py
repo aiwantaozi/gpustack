@@ -166,3 +166,16 @@ async def test_duplicate_tool_call_id_stops_with_an_error_event():
     assert result["detail"]["stop_reason"] == "invalid_tool_call"
     assert result["detail"]["trace"][-1]["ok"] is False
     assert result["metrics"]["tool_errors"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("budget", "expected"), [(None, 128), (512, 512), (16, 128)])
+async def test_tool_eval_turn_budget_never_drops_below_the_tool_call_floor(
+    budget, expected
+):
+    complete, sent = _script(_choice(_EXPECTED))
+    options = {} if budget is None else {"max_tokens": budget}
+
+    await evaluate_tool_case(complete, _MESSAGES, _EXPECTED, _FACTS, **options)
+
+    assert sent[0][1]["max_tokens"] == expected

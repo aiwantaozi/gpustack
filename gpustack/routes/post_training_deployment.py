@@ -17,19 +17,22 @@ from gpustack.routes.post_training import (
     _require_user,
     _visible_job,
 )
-from gpustack.routes.post_training_candidates import _cluster
+from gpustack.routes.post_training_candidates import _cluster, artifact_release_gate
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_routes import (
+    AccessPolicyEnum,
     effective_route_name,
     validate_model_route_name,
 )
 from gpustack.schemas.models import BackendEnum, LoraListEntry, ModelCreate, SourceEnum
 from gpustack.schemas.post_training import PostTrainingJob, _validate_model_reference
 from gpustack.schemas.post_training_deployment import (
+    ARTIFACT_META_KEY,
     PostTrainingDeploymentCreate,
     PostTrainingDeploymentFormCreate,
     PostTrainingDeploymentPublic,
     PostTrainingDeploymentReadiness,
+    PostTrainingRouteGate,
 )
 from gpustack.schemas.principals import Principal, platform_principal_id
 from gpustack.schemas.workers import Worker, WorkerStateEnum
@@ -156,6 +159,26 @@ async def _deployment_artifact(
     return await run_in_threadpool(_stage_deployment_adapter, job, publish=publish)
 
 
+async def _route_gate(
+    session: SessionDep,
+    job: PostTrainingJob,
+    cluster: Cluster,
+    artifact: StagedAdapter,
+    *,
+    lock: bool = False,
+) -> PostTrainingRouteGate:
+    candidate, comparison, reason = await artifact_release_gate(
+        session, job, cluster, artifact, lock=lock
+    )
+    return PostTrainingRouteGate(
+        passed=reason is None,
+        reason=reason,
+        candidate_id=candidate.id if candidate else None,
+        candidate_version=candidate.version if candidate else None,
+        comparison=comparison,
+    )
+
+
 @router.get(_PATH, response_model=PostTrainingDeploymentReadiness)
 async def get_training_deployment(
     job_id: int, session: SessionDep, ctx: TenantContextDep
@@ -163,9 +186,12 @@ async def get_training_deployment(
     job, cluster = await _deployment_job(session, ctx, job_id)
     reason = None
     try:
-        await _deployment_artifact(session, job, cluster, publish=False)
+        artifact = await _deployment_artifact(session, job, cluster, publish=False)
     except ConflictException as exc:
         reason = exc.message
+        route_gate = PostTrainingRouteGate(passed=False, reason=reason)
+    else:
+        route_gate = await _route_gate(session, job, cluster, artifact)
     return PostTrainingDeploymentReadiness(
         deployable=reason is None,
         reason=reason,
@@ -175,6 +201,7 @@ async def get_training_deployment(
         base_model=job.model_id,
         attempt=job.attempt,
         worker_selector=_WORKER_SELECTOR,
+        route_gate=route_gate,
     )
 
 
@@ -195,7 +222,7 @@ def _legacy_spec(
         backend_parameters=parameters,
         worker_selector=_WORKER_SELECTOR,
         distributed_inference_across_workers=False,
-        enable_model_route=True,
+        enable_model_route=payload.enable_model_route,
     )
 
 
@@ -251,10 +278,6 @@ def _native_spec(
         raise BadRequestException(
             message="The training artifact requires single-worker placement per replica."
         )
-    if spec.enable_model_route is False:
-        raise BadRequestException(
-            message="Enable the model route for the trained adapter."
-        )
     try:
         validate_model_route_name(spec.name)
     except ValueError as exc:
@@ -275,7 +298,7 @@ def _native_spec(
             "backend_parameters": _deployment_parameters(spec.backend_parameters),
             "worker_selector": {**worker_selector, **_WORKER_SELECTOR},
             "distributed_inference_across_workers": False,
-            "enable_model_route": True,
+            "enable_model_route": bool(spec.enable_model_route),
         }
     )
 
@@ -293,21 +316,43 @@ async def create_training_deployment(
         if isinstance(payload, PostTrainingDeploymentFormCreate)
         else _legacy_spec(job, payload)
     )
+    routed = bool(spec.enable_model_route)
+    gate = None
+    if routed:
+        # Check the gate before publishing anything to the shared mount.
+        preview = await _deployment_artifact(session, job, cluster, publish=False)
+        gate = await _route_gate(session, job, cluster, preview, lock=True)
+        if not gate.passed:
+            raise ConflictException(
+                message="A model route for a training artifact requires its "
+                f"candidate to pass the release gate: {gate.reason}. Deploy "
+                "without a model route to test the artifact in isolation."
+            )
     artifact = await _deployment_artifact(session, job, cluster, publish=True)
+    if routed and artifact.artifact_sha256 != preview.artifact_sha256:
+        raise ConflictException(
+            message="The training artifact changed while deploying. Try again."
+        )
     platform_org = cluster.owner_principal_id == platform_principal_id()
     owner = (
         None
-        if platform_org
+        if platform_org or not routed
         else await session.get(Principal, cluster.owner_principal_id)
     )
-    spec.meta = {
-        **(spec.meta or {}),
-        "post_training_artifact": {
-            "job_id": job.id,
-            "attempt": job.attempt,
-            "sha256": artifact.artifact_sha256,
-        },
+    record = {
+        "job_id": job.id,
+        "attempt": job.attempt,
+        "sha256": artifact.artifact_sha256,
+        "isolated": not routed,
     }
+    if gate is not None:
+        record["release_gate"] = _gate_reference(gate)
+    else:
+        # No route exists, and the deployment is visible only to principals
+        # granted explicitly.
+        spec.enable_model_route = False
+        spec.access_policy = AccessPolicyEnum.ALLOWED_PRINCIPALS
+    spec.meta = {**(spec.meta or {}), ARTIFACT_META_KEY: record}
     spec.lora_list = [
         LoraListEntry(
             lora_name=_ADAPTER_NAME,
@@ -320,9 +365,29 @@ async def create_training_deployment(
     return PostTrainingDeploymentPublic(
         model_id=model.id,
         model_name=model.name,
-        route_name=effective_route_name(
-            lora_route_name_for(model.name, _ADAPTER_NAME),
-            owner.name if owner else None,
-            platform_org,
+        route_name=(
+            effective_route_name(
+                lora_route_name_for(model.name, _ADAPTER_NAME),
+                owner.name if owner else None,
+                platform_org,
+            )
+            if routed
+            else None
         ),
     )
+
+
+def _gate_reference(gate: PostTrainingRouteGate) -> dict:
+    """The passing comparison a routed deployment was admitted on."""
+    comparison = gate.comparison
+    return {
+        "candidate_id": gate.candidate_id,
+        "candidate_version": gate.candidate_version,
+        "policy": comparison.policy,
+        "paired": comparison.paired,
+        "b": comparison.b,
+        "c": comparison.c,
+        "p_value": comparison.p_value,
+        "diff": comparison.diff,
+        "ci95": comparison.ci95,
+    }

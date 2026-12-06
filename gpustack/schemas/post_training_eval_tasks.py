@@ -18,10 +18,12 @@ EvaluationCaseDownloadFormat = Literal["evidence", "dataset"]
 EvaluationCaseOutcome = Literal[
     "completed",
     "inference_error",
+    "timeout",
     "scoring_error",
     "judge_error",
     "judge_failed",
 ]
+EvaluationErrorKind = Literal["timeout", "inference_error", "unscored"]
 EvaluationLogLevel = Literal["info", "warning", "error"]
 EvaluationLogEvent = Literal[
     "task_submitted",
@@ -269,6 +271,9 @@ class EvaluationCaseResult(BaseModel):
     output: str | None
     scores: dict[str, float]
     error: str | None = None
+    error_kind: EvaluationErrorKind | None = InputField(
+        None, exclude_if=lambda value: value is None
+    )
     judge: EvaluationJudgeResult | None = InputField(
         None, exclude_if=lambda value: value is None
     )

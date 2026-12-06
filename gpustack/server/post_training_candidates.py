@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from hashlib import file_digest, sha256
@@ -17,14 +18,17 @@ from zlib import error as DeflateError
 
 import httpx
 
+from gpustack import envs
 from gpustack.api.exceptions import ConflictException, InvalidException
 from gpustack.gateway.utils import router_header_key
 from gpustack.schemas.post_training import PostTrainingDataset, TrainingRecord
+from gpustack.server.post_training_eval_stats import paired_binary_test
 
 CANDIDATE_WORKER_LABEL = "post-training-candidates"
+# Structural floor for a held-out set. Stored comparisons over this many rows
+# stay readable; binding a new candidate requires ``bind_minimum_cases()``.
 MINIMUM_CASES = 20
-MAXIMUM_CASES = 200
-MAX_OUTPUT_TOKENS = 64
+GATE_POLICY = "mcnemar_exact_v1"
 _NUMERIC_OUTPUT_TOKENS = 256
 _PREFERENCE_OUTPUT_TOKENS = 8
 _ADAPTER_CONFIG = "adapter_config.json"
@@ -221,13 +225,45 @@ def _case_inputs(row: dict, method: str, expected: str, index: int) -> dict:
     return {}
 
 
+def maximum_cases() -> int:
+    """Largest held-out set one synchronous comparison accepts."""
+    return envs.POST_TRAINING_COMPARE_MAX_CASES
+
+
+def bind_minimum_cases() -> int:
+    """Held-out rows a new candidate needs to be able to pass the gate."""
+    return max(MINIMUM_CASES, envs.POST_TRAINING_GATE_MIN_PAIRS)
+
+
 def held_out_cases(
-    dataset: PostTrainingDataset, recipe: str | None = None
+    dataset: PostTrainingDataset,
+    recipe: str | None = None,
+    *,
+    minimum: int = MINIMUM_CASES,
+    maximum: int | None = None,
 ) -> list[HeldOutCase]:
+    """Parse the frozen held-out rows of a dataset.
+
+    Args:
+        dataset: The dataset holding ``evaluation_rows``.
+        recipe: Training recipe, which selects the default grading method.
+        minimum: Fewest rows accepted.
+        maximum: Most rows accepted; defaults to ``maximum_cases()``.
+
+    Returns:
+        One case per held-out row, in row order.
+    """
     rows = dataset.evaluation_rows
-    if not MINIMUM_CASES <= len(rows) <= MAXIMUM_CASES:
+    upper = maximum_cases() if maximum is None else maximum
+    if len(rows) > upper and maximum is None:
         raise InvalidException(
-            message=f"Provide {MINIMUM_CASES} to {MAXIMUM_CASES} held-out evaluation rows"
+            message=f"The held-out set has {len(rows)} rows, but one comparison "
+            f"scores at most {upper}. Reduce the held-out rows or raise "
+            "GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES"
+        )
+    if not minimum <= len(rows) <= upper:
+        raise InvalidException(
+            message=f"Provide {minimum} to {upper} held-out evaluation rows"
         )
     seen = {
         _prompt_fingerprint(_without_completion(row["messages"]))
@@ -449,14 +485,19 @@ async def _grade_case(complete, case: HeldOutCase, method: str) -> dict:
         if case.facts is None:
             raise ValueError("A tool assessment requires facts")
         return await evaluate_tool_case(
-            complete, case.messages, case.expected, case.facts
+            complete,
+            case.messages,
+            case.expected,
+            case.facts,
+            max_tokens=envs.POST_TRAINING_COMPARE_MAX_TOKENS,
         )
     if method == "preference":
         return await _evaluate_preference(complete, case)
+    budget = envs.POST_TRAINING_COMPARE_MAX_TOKENS
     max_tokens = {
-        "text": MAX_OUTPUT_TOKENS,
-        "json": MAX_OUTPUT_TOKENS,
-        "numeric": _NUMERIC_OUTPUT_TOKENS,
+        "text": budget,
+        "json": budget,
+        "numeric": max(_NUMERIC_OUTPUT_TOKENS, budget),
     }[method]
     answer = _completion_text(await complete(case.messages, max_tokens=max_tokens))
     if method == "json":
@@ -469,6 +510,10 @@ async def _grade_case(complete, case: HeldOutCase, method: str) -> dict:
         "metrics": {},
         "detail": {},
     }
+
+
+class ServedModelMismatch(Exception):
+    """The Worker answered for a model other than the one being scored."""
 
 
 async def _predict(
@@ -495,8 +540,10 @@ async def _predict(
         )
         result.raise_for_status()
         body = result.json()
-        if not isinstance(body, dict) or body.get("model") != runtime.served_name:
-            raise ValueError("Worker returned an unexpected served model")
+        if not isinstance(body, dict):
+            raise ValueError("Invalid completion body")
+        if body.get("model") != runtime.served_name:
+            raise ServedModelMismatch()
         choice = body["choices"][0]
         if not isinstance(choice["message"], dict):
             raise ValueError("Invalid completion message")
@@ -510,50 +557,266 @@ async def _predict(
         return choice
 
     method = case.method or _reference_method(case.expected)
-    report = await _grade_case(complete, case, method)
+    try:
+        report = await _grade_case(complete, case, method)
+    except _CASE_ERRORS as exc:
+        # One failed case is recorded as unscored instead of voiding the run;
+        # the release gate bounds how many such cases a comparison may have.
+        return {
+            "output": "",
+            "correct": False,
+            "valid": False,
+            "error": _error_category(exc),
+            "method": method,
+            "latency_ms": round((perf_counter() - start) * 1000, 3),
+            "metrics": usage_totals,
+            "detail": {"error": _error_category(exc)},
+        }
     return {
         **report,
+        "valid": True,
         "method": method,
         "latency_ms": round((perf_counter() - start) * 1000, 3),
         "metrics": {**report["metrics"], **usage_totals},
     }
 
 
+_CASE_ERRORS = (
+    httpx.HTTPError,
+    KeyError,
+    IndexError,
+    TypeError,
+    ValueError,
+    AttributeError,
+)
+
+
+def _error_category(exc: Exception) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.HTTPError):
+        return "request_failed"
+    return "invalid_response"
+
+
 async def score_cases(runtime: ScoringInstance, cases: list[HeldOutCase]) -> list[dict]:
+    """Score every held-out case on one inference deployment.
+
+    A case whose request fails or returns an unusable completion is reported
+    with ``valid: False``. The whole run fails only when the Worker answers
+    for a different model or the total time budget runs out.
+
+    Args:
+        runtime: The deployment to score.
+        cases: Held-out cases, scored in order.
+
+    Returns:
+        One result per case, aligned with ``cases``.
+
+    Raises:
+        ConflictException: The run cannot produce a trustworthy result.
+    """
     headers = {
         "Authorization": f"Bearer {runtime.registration_token}",
         router_header_key: runtime.registry_name,
     }
-    limits = httpx.Limits(max_connections=4, max_keepalive_connections=4)
+    concurrency = envs.POST_TRAINING_COMPARE_CONCURRENCY
+    budget = envs.POST_TRAINING_COMPARE_TIMEOUT_SECONDS
+    limits = httpx.Limits(
+        max_connections=concurrency, max_keepalive_connections=concurrency
+    )
+    semaphore = asyncio.Semaphore(concurrency)
+    completed = 0
+
+    async def predict(client: httpx.AsyncClient, case: HeldOutCase) -> dict:
+        nonlocal completed
+        async with semaphore:
+            report = await _predict(client, runtime, headers, case)
+        completed += 1
+        return report
+
+    tasks: list[asyncio.Task] = []
     try:
         async with (
-            asyncio.timeout(180),
+            asyncio.timeout(budget),
             httpx.AsyncClient(
-                limits=limits, timeout=45, trust_env=False, follow_redirects=False
+                limits=limits,
+                timeout=envs.POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS,
+                trust_env=False,
+                follow_redirects=False,
             ) as client,
         ):
-
-            reports = []
-            for index in range(0, len(cases), 4):
-                tasks = [
-                    asyncio.create_task(_predict(client, runtime, headers, case))
-                    for case in cases[index : index + 4]
-                ]
-                try:
-                    reports.extend(await asyncio.gather(*tasks))
-                finally:
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-            return reports
-    except (
-        httpx.HTTPError,
-        TimeoutError,
-        KeyError,
-        IndexError,
-        TypeError,
-        ValueError,
-    ) as exc:
+            tasks = [asyncio.create_task(predict(client, case)) for case in cases]
+            return list(await asyncio.gather(*tasks))
+    except ServedModelMismatch as exc:
         raise ConflictException(
-            message="Held-out comparison could not complete on the selected inference Worker"
+            message="The inference Worker answered for an unexpected served model"
         ) from exc
+    except TimeoutError as exc:
+        raise ConflictException(
+            message=f"Held-out comparison exceeded its {budget}s limit after "
+            f"scoring {completed} of {len(cases)} cases. Reduce the held-out rows "
+            "or raise GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS"
+        ) from exc
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def result_is_valid(result: dict) -> bool:
+    """Whether a stored per-case result was scored. Legacy results always were."""
+    return result.get("valid", True) is not False
+
+
+def _reason(code: str, message: str, **params) -> dict:
+    return {"code": code, "message": message, "params": params}
+
+
+def _gate_reasons(stats: dict, counts: dict, thresholds: dict) -> list[dict]:
+    reasons = []
+    n, b, c, p_value = stats["n"], stats["b"], stats["c"], stats["p_value"]
+    evaluated, invalid = counts["evaluated"], counts["invalid"]
+    minimum, alpha = thresholds["minimum_pairs"], thresholds["alpha"]
+    max_ratio = thresholds["max_invalid_ratio"]
+    if n < minimum:
+        reasons.append(
+            _reason(
+                "insufficient_pairs",
+                f"Only {n} held-out cases were scored on both sides; "
+                f"at least {minimum} are required",
+                paired=n,
+                minimum=minimum,
+            )
+        )
+    if evaluated == 0 or invalid > max_ratio * evaluated + 1e-9:
+        ratio = invalid / evaluated if evaluated else None
+        reasons.append(
+            _reason(
+                "invalid_ratio",
+                f"{invalid} of {evaluated} held-out cases could not be scored on "
+                f"both sides; at most {max_ratio:.0%} may be unscored",
+                invalid=invalid,
+                evaluated=evaluated,
+                ratio=ratio,
+                max_ratio=max_ratio,
+            )
+        )
+    if c <= b:
+        reasons.append(
+            _reason(
+                "not_better",
+                f"The candidate fixed {c} cases and broke {b}; "
+                "a tie or a net regression never passes",
+                b=b,
+                c=c,
+            )
+        )
+    elif p_value is None or p_value >= alpha:
+        reasons.append(
+            _reason(
+                "not_significant",
+                "The improvement is not significant: one-sided exact McNemar "
+                f"p = {'n/a' if p_value is None else f'{p_value:.4g}'} "
+                f"is not below {alpha:g}",
+                p_value=p_value,
+                alpha=alpha,
+            )
+        )
+    if counts["critical_regressions"]:
+        count = counts["critical_regressions"]
+        reasons.append(
+            _reason(
+                "critical_regression",
+                f"The candidate regressed on {count} protected held-out cases",
+                count=count,
+            )
+        )
+    if counts["critical_incomplete"]:
+        count = counts["critical_incomplete"]
+        reasons.append(
+            _reason(
+                "critical_incomplete",
+                f"{count} protected held-out cases lack a scored result on both sides",
+                count=count,
+            )
+        )
+    return reasons
+
+
+def release_gate(
+    baseline: list[dict],
+    candidate: list[dict],
+    critical_cases: Iterable[int],
+    *,
+    minimum_pairs: int,
+    alpha: float,
+    max_invalid_ratio: float,
+) -> dict:
+    """Decide whether a paired held-out comparison supports a release.
+
+    The comparison uses only cases scored on both sides. It passes when the
+    paired count reaches ``minimum_pairs``, the unscored share stays within
+    ``max_invalid_ratio``, the candidate fixes more cases than it breaks
+    (``c > b``) with a one-sided exact McNemar p-value below ``alpha``, and
+    every protected case was scored on both sides without regressing.
+
+    Args:
+        baseline: Per-case baseline results.
+        candidate: Per-case candidate results, aligned with ``baseline``.
+        critical_cases: One-based indices of protected cases.
+        minimum_pairs: Fewest paired cases accepted.
+        alpha: Significance level of the one-sided test.
+        max_invalid_ratio: Largest accepted share of unscored cases.
+
+    Returns:
+        The paired statistics, thresholds, ``passed`` and the ``reasons``
+        (``code``, ``message``, ``params``) it did not pass.
+    """
+    if len(baseline) != len(candidate):
+        raise ValueError("Each held-out case needs a result from both deployments")
+    critical = set(critical_cases)
+    paired_baseline: list[bool] = []
+    paired_candidate: list[bool] = []
+    counts = dict(
+        evaluated=len(candidate),
+        invalid=0,
+        critical_regressions=0,
+        critical_incomplete=0,
+    )
+    for index, (first, second) in enumerate(zip(baseline, candidate), 1):
+        if not (result_is_valid(first) and result_is_valid(second)):
+            counts["invalid"] += 1
+            counts["critical_incomplete"] += index in critical
+            continue
+        base_ok, cand_ok = bool(first["correct"]), bool(second["correct"])
+        paired_baseline.append(base_ok)
+        paired_candidate.append(cand_ok)
+        counts["critical_regressions"] += index in critical and base_ok and not cand_ok
+    stats = paired_binary_test(paired_baseline, paired_candidate)
+    thresholds = dict(
+        minimum_pairs=minimum_pairs, alpha=alpha, max_invalid_ratio=max_invalid_ratio
+    )
+    reasons = _gate_reasons(stats, counts, thresholds)
+    evaluated = counts["evaluated"]
+    return dict(
+        policy=GATE_POLICY,
+        evaluated=evaluated,
+        paired=stats["n"],
+        invalid=counts["invalid"],
+        invalid_ratio=counts["invalid"] / evaluated if evaluated else None,
+        baseline_correct=sum(paired_baseline),
+        candidate_correct=sum(paired_candidate),
+        b=stats["b"],
+        c=stats["c"],
+        p_value=stats["p_value"],
+        diff=stats["diff"],
+        ci95=stats["ci95"],
+        minimum_cases=minimum_pairs,
+        alpha=alpha,
+        max_invalid_ratio=max_invalid_ratio,
+        critical_regressions=counts["critical_regressions"],
+        critical_incomplete=counts["critical_incomplete"],
+        passed=not reasons,
+        reasons=reasons,
+    )

@@ -780,3 +780,76 @@ POST_TRAINING_EXECUTOR_VERSION = os.getenv(
 POST_TRAINING_VLLM_ROLLOUT = os.getenv(
     "GPUSTACK_POST_TRAINING_VLLM_ROLLOUT", ""
 ).lower() in ("1", "true", "yes")
+
+# Post-training candidate release gate. A candidate passes only when at least
+# ``GATE_MIN_PAIRS`` held-out cases were scored on both sides, the candidate
+# fixes more cases than it breaks with a one-sided exact McNemar p-value below
+# ``GATE_ALPHA``, at most ``GATE_MAX_INVALID_RATIO`` of the cases could not be
+# scored on either side, and no protected case regressed.
+POST_TRAINING_GATE_MIN_PAIRS = max(
+    1, int(os.getenv("GPUSTACK_POST_TRAINING_GATE_MIN_PAIRS", 30))
+)
+POST_TRAINING_GATE_ALPHA = min(
+    0.5, max(1e-6, float(os.getenv("GPUSTACK_POST_TRAINING_GATE_ALPHA", 0.05)))
+)
+POST_TRAINING_GATE_MAX_INVALID_RATIO = min(
+    1.0,
+    max(0.0, float(os.getenv("GPUSTACK_POST_TRAINING_GATE_MAX_INVALID_RATIO", 0.1))),
+)
+# Held-out comparison runs inside the HTTP request: these bound its size and
+# wall-clock time. A run over the total budget fails with an explicit error
+# instead of producing a partial comparison.
+POST_TRAINING_COMPARE_MAX_CASES = max(
+    1, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES", 200))
+)
+POST_TRAINING_COMPARE_TIMEOUT_SECONDS = max(
+    10, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS", 180))
+)  # in seconds
+POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS = max(
+    1, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS", 45))
+)  # in seconds
+POST_TRAINING_COMPARE_CONCURRENCY = max(
+    1, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_CONCURRENCY", 4))
+)
+# Generation budget for free-text and JSON held-out answers.
+POST_TRAINING_COMPARE_MAX_TOKENS = max(
+    16, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_MAX_TOKENS", 512))
+)
+
+# Standalone post-training evaluation inference. Completions stream, so a long
+# chain of thought is bounded by token progress rather than a wall clock: a
+# request fails only when no token arrives for the idle timeout (the first
+# token gets its own, longer budget to absorb prefill and queueing) or when the
+# hard ceiling is reached. Endpoints that cannot stream fall back to a read
+# timeout of BASE + max_tokens * PER_TOKEN seconds, clamped to [MIN, MAX].
+POST_TRAINING_EVAL_STREAM = os.getenv(
+    "GPUSTACK_POST_TRAINING_EVAL_STREAM", "true"
+).lower() in ("1", "true", "yes")
+POST_TRAINING_EVAL_FIRST_TOKEN_TIMEOUT = max(
+    1.0, float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_FIRST_TOKEN_TIMEOUT", 180))
+)
+POST_TRAINING_EVAL_IDLE_TIMEOUT = max(
+    1.0, float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_IDLE_TIMEOUT", 60))
+)
+POST_TRAINING_EVAL_TIMEOUT_BASE = max(
+    0.0, float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_TIMEOUT_BASE", 60))
+)
+POST_TRAINING_EVAL_TIMEOUT_PER_TOKEN = max(
+    0.0, float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_TIMEOUT_PER_TOKEN", 0.1))
+)
+POST_TRAINING_EVAL_TIMEOUT_MIN = max(
+    1.0, float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_TIMEOUT_MIN", 90))
+)
+POST_TRAINING_EVAL_TIMEOUT_MAX = max(
+    POST_TRAINING_EVAL_TIMEOUT_MIN,
+    float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_TIMEOUT_MAX", 1800)),
+)
+# Extra attempts after a timed-out or dropped inference request, clamped to 0-3.
+POST_TRAINING_EVAL_RETRIES = min(
+    3, max(0, int(os.getenv("GPUSTACK_POST_TRAINING_EVAL_RETRIES", 1)))
+)
+# Minimum share of planned samples every model must score for a finished
+# evaluation to count as complete; below it the summary is marked incomplete.
+POST_TRAINING_EVAL_MIN_COVERAGE = min(
+    1.0, max(0.0, float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_MIN_COVERAGE", 0.9)))
+)

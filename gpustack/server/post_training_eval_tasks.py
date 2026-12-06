@@ -4,17 +4,19 @@ import asyncio
 import logging
 import os
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from math import ceil, isfinite
 from time import perf_counter
 from uuid import uuid4
 
 import httpx
 from pydantic import ValidationError
+from sqlalchemy.orm import load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack import envs
 from gpustack.api.exceptions import (
     ConflictException,
     InvalidException,
@@ -47,12 +49,24 @@ from gpustack.server.post_training_candidates import (
     _grade_numeric,
     _without_completion,
 )
-from gpustack.server.post_training_inference import complete_case, resolve_runtime
+from gpustack.server.post_training_eval_stats import (
+    DEFAULT_BOOTSTRAP_SEED,
+    compare_paired_scores,
+)
+from gpustack.server.post_training_inference import (
+    InferenceTimeout,
+    complete_case,
+    resolve_runtime,
+)
 from gpustack.server.post_training_judge import JudgeError, judge_case
 
 logger = logging.getLogger(__name__)
 _POLL_INTERVAL = 1
 _JUDGE_DEPLOYMENT_UNAVAILABLE = "Pinned judge deployment changed or is unavailable"
+# Causes of a case an arm could not score. Their counts add up to error_cases.
+_ERROR_KINDS = ("timeout", "inference_error", "unscored", "judge_error")
+# Instruction-weighted metrics do not decompose into per-prompt pairs.
+_INSTRUCTION_PREFIX = "instruction_level_"
 
 
 def record_evaluation_log(
@@ -176,6 +190,9 @@ def _saved_output(model_id: int, by_model: dict[int, dict]) -> dict:
     arm = {"model_id": model_id, "output": output, "scores": {}}
     if output is None:
         arm["error"] = saved.get("error") or "Source response is missing"
+        arm["error_kind"] = (
+            "timeout" if saved.get("error_kind") == "timeout" else "inference_error"
+        )
     return arm
 
 
@@ -204,9 +221,7 @@ async def preview_judge(
     async with async_session() as session:
         runtime = await resolve_runtime(session, model_id, ctx=ctx)
     try:
-        async with httpx.AsyncClient(
-            timeout=45, trust_env=False, follow_redirects=False
-        ) as client:
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
             result = await judge_case(client, runtime, payload.judge, payload.sample)
     except JudgeError as exc:
         raise InvalidException(message=str(exc)) from exc
@@ -222,16 +237,63 @@ def _model_summaries(targets: list[dict], *, has_judge: bool) -> list[dict]:
     return [
         {
             "model_id": target["model_id"],
+            "planned_cases": 0,
             "scored_cases": 0,
             "error_cases": 0,
+            "error_counts": dict.fromkeys(_ERROR_KINDS, 0),
+            "coverage": 0.0,
             "available_outputs": 0,
             "missing_outputs": 0,
+            "primary_scores": {},
             "scores": {},
             "score_counts": {},
+            "planned_counts": {},
+            "metric_coverage": {},
         }
         | judge_counts
         for target in targets
     ]
+
+
+def _instruction_count(metadata: dict) -> int:
+    return len(metadata.get("instruction_ids", [])) or 1
+
+
+def _new_summary(targets: list[dict], cases: list[dict], *, has_judge: bool) -> dict:
+    """Build an empty report whose denominators are the planned cases."""
+    planned: dict[str, list[int]] = {}
+    for case in cases:
+        counts = planned.setdefault(case["suite"], [0, 0])
+        counts[0] += 1
+        counts[1] += _instruction_count(case["metadata"])
+    judge_counts = {"judge_paired_cases": 0} if has_judge else {}
+    return {
+        "models": _model_summaries(targets, has_judge=has_judge),
+        "suites": [
+            {
+                "suite": suite,
+                "case_count": count,
+                "instruction_count": instructions,
+                "completed_cases": 0,
+                "models": _model_summaries(targets, has_judge=has_judge),
+            }
+            | judge_counts
+            for suite, (count, instructions) in sorted(planned.items())
+        ],
+        "planned_cases": len(cases),
+        "paired_cases": 0,
+        "coverage_threshold": envs.POST_TRAINING_EVAL_MIN_COVERAGE,
+    } | judge_counts
+
+
+def _expected_metrics(config: dict) -> list[str]:
+    """Metrics every planned case of a custom run is expected to report."""
+    if config.get("mode") != "custom":
+        return []
+    metrics = list(config.get("scorers") or [])
+    if config.get("judge") is not None:
+        metrics += ["judge_score", "judge_pass"]
+    return metrics
 
 
 def add_cases(
@@ -262,30 +324,16 @@ def add_cases(
             for index, case in enumerate(cases)
         ]
     )
-    counts = Counter(case["suite"] for case in cases)
     has_judge = task.config.get("judge") is not None
-    judge_counts = {"judge_paired_cases": 0} if has_judge else {}
     task.case_count = len(cases)
-    task.summary = {
-        "models": _model_summaries(task.targets, has_judge=has_judge),
-        "suites": [
-            {
-                "suite": suite,
-                "case_count": count,
-                "completed_cases": 0,
-                "models": _model_summaries(task.targets, has_judge=has_judge),
-            }
-            | judge_counts
-            for suite, count in sorted(counts.items())
-        ],
-        "paired_cases": 0,
-    } | judge_counts
+    task.summary = _new_summary(task.targets, cases, has_judge=has_judge)
     if reuse:
         task.summary["generation_calls"] = 0
         suites = {suite["suite"]: suite for suite in task.summary["suites"]}
         for case in cases:
             _count_outputs(task.summary["models"], case["results"])
             _count_outputs(suites[case["suite"]]["models"], case["results"])
+    _derive_summary(task.summary, _expected_metrics(task.config))
 
 
 def _count_outputs(summaries: list[dict], results: list[dict]) -> None:
@@ -297,6 +345,15 @@ def _count_outputs(summaries: list[dict], results: list[dict]) -> None:
             summary[field] += 1
 
 
+def _error_kind(result: dict) -> str:
+    kind = result.get("error_kind")
+    if kind in _ERROR_KINDS:
+        return kind
+    if not result.get("error") and result.get("judge_error"):
+        return "judge_error"
+    return "inference_error" if result.get("output") is None else "unscored"
+
+
 def _update_arm_summaries(
     summaries: list[dict], results: list[dict], instruction_count: int
 ) -> None:
@@ -305,10 +362,13 @@ def _update_arm_summaries(
             summary["judge_error_cases"] += 1
         if result.get("error") or not result["scores"]:
             summary["error_cases"] += 1
+            counts = summary.setdefault("error_counts", dict.fromkeys(_ERROR_KINDS, 0))
+            kind = _error_kind(result)
+            counts[kind] = counts.get(kind, 0) + 1
             continue
         summary["scored_cases"] += 1
         for name, score in result["scores"].items():
-            weight = instruction_count if name.startswith("instruction_level_") else 1
+            weight = instruction_count if name.startswith(_INSTRUCTION_PREFIX) else 1
             count = summary["score_counts"].get(name, 0) + weight
             previous = summary["scores"].get(name, 0.0)
             summary["score_counts"][name] = count
@@ -319,6 +379,174 @@ def _update_arm_summaries(
                 if isfinite(delta)
                 else previous * (1 - fraction) + score * fraction
             )
+
+
+def _derive_arm(arm: dict, planned_cases: int, planned: dict[str, int]) -> None:
+    """Fill planned-denominator fields from an arm's valid-sample aggregates.
+
+    ``scores`` stays the mean over validly scored samples; ``primary_scores``
+    divides the same score total by the planned weight, so every sample the
+    arm failed to score counts as zero.
+    """
+    counts = arm["score_counts"]
+    arm["planned_cases"] = planned_cases
+    arm["coverage"] = (
+        round(arm["scored_cases"] / planned_cases, 6) if planned_cases else 0.0
+    )
+    arm["planned_counts"] = dict(sorted(planned.items()))
+    arm["primary_scores"] = {
+        name: round(arm["scores"].get(name, 0.0) * counts.get(name, 0) / weight, 10)
+        for name, weight in sorted(planned.items())
+        if weight
+    }
+    arm["metric_coverage"] = {
+        name: round(counts.get(name, 0) / weight, 6)
+        for name, weight in sorted(planned.items())
+        if weight
+    }
+
+
+def _derive_summary(summary: dict, expected_metrics: list[str]) -> None:
+    """Recompute coverage and planned-denominator scores for every scope.
+
+    A suite plans each metric that its cases are expected to report or that
+    any arm reported in it; instruction-level metrics are weighted by the
+    suite's planned instruction count.
+    """
+    overall: Counter = Counter()
+    for suite in summary["suites"]:
+        metrics = set(expected_metrics).union(
+            *(arm["score_counts"] for arm in suite["models"])
+        )
+        planned = {
+            name: (
+                suite.get("instruction_count", suite["case_count"])
+                if name.startswith(_INSTRUCTION_PREFIX)
+                else suite["case_count"]
+            )
+            for name in metrics
+        }
+        overall.update(planned)
+        for arm in suite["models"]:
+            _derive_arm(arm, suite["case_count"], planned)
+    planned_cases = sum(suite["case_count"] for suite in summary["suites"])
+    summary["planned_cases"] = planned_cases
+    for arm in summary["models"]:
+        _derive_arm(arm, planned_cases, dict(overall))
+
+
+def _apply_case(
+    summary: dict,
+    suites: dict[str, dict],
+    case_suite: str,
+    metadata: dict,
+    arms: list[dict],
+    *,
+    count_outputs: bool,
+) -> None:
+    suite = suites[case_suite]
+    suite["completed_cases"] += 1
+    instruction_count = _instruction_count(metadata)
+    for scope in (suite, summary):
+        _update_arm_summaries(scope["models"], arms, instruction_count)
+        if count_outputs:
+            _count_outputs(scope["models"], arms)
+    if len(arms) == 2 and all(arm["scores"] for arm in arms):
+        summary["paired_cases"] += 1
+    if len(arms) == 2 and all(arm.get("judge") for arm in arms):
+        summary["judge_paired_cases"] += 1
+        suite["judge_paired_cases"] += 1
+
+
+def _paired_comparison(
+    targets: list[dict], cases: list[dict], expected_metrics: list[str]
+) -> dict:
+    """Compare the evaluated model with the baseline on jointly scored cases.
+
+    A metric enters a case's pair only when both arms scored that case
+    without an error and both reported the metric, so one-sided failures
+    shrink the paired sample instead of counting as a loss.
+    """
+
+    def buckets():
+        return defaultdict(lambda: ([], []))
+
+    overall = buckets()
+    for name in expected_metrics:
+        overall.setdefault(name, ([], []))
+    by_suite: dict[str, dict] = defaultdict(buckets)
+    for case in cases:
+        arms = case["results"] or []
+        if len(arms) != 2 or any(arm.get("error") for arm in arms):
+            continue
+        candidate, baseline = (arm["scores"] for arm in arms)
+        for name in candidate.keys() & baseline.keys():
+            if name.startswith(_INSTRUCTION_PREFIX):
+                continue
+            for pair in (overall[name], by_suite[case["suite"]][name]):
+                pair[0].append(baseline[name])
+                pair[1].append(candidate[name])
+
+    def compare(metrics: dict) -> list[dict]:
+        return [
+            {"metric": name}
+            | compare_paired_scores(base, cand, seed=DEFAULT_BOOTSTRAP_SEED)
+            for name, (base, cand) in sorted(metrics.items())
+        ]
+
+    return {
+        "candidate_model_id": targets[0]["model_id"],
+        "baseline_model_id": targets[1]["model_id"],
+        "seed": DEFAULT_BOOTSTRAP_SEED,
+        "metrics": compare(overall),
+        "suites": [
+            {"suite": suite, "metrics": compare(metrics)}
+            for suite, metrics in sorted(by_suite.items())
+        ],
+    }
+
+
+def summarize_results(
+    targets: list[dict], config: dict, cases: list[dict], *, threshold: float
+) -> dict:
+    """Rebuild a finished run's report from its committed case evidence.
+
+    Args:
+        targets: Pinned targets; the first is evaluated, the second is the
+            baseline.
+        config: Stored task configuration.
+        cases: Every planned case as ``suite``, ``metadata`` and ``results``.
+        threshold: Minimum coverage every arm and metric needs for the run to
+            count as complete.
+
+    Returns:
+        The summary with planned denominators, coverage, error causes, the
+        ``incomplete`` flag and, for two targets, the paired comparison.
+    """
+    has_judge = config.get("judge") is not None
+    expected = _expected_metrics(config)
+    summary = _new_summary(targets, cases, has_judge=has_judge)
+    summary["coverage_threshold"] = threshold
+    suites = {suite["suite"]: suite for suite in summary["suites"]}
+    for case in cases:
+        if case["results"] is not None:
+            _apply_case(
+                summary,
+                suites,
+                case["suite"],
+                case["metadata"],
+                case["results"],
+                count_outputs=True,
+            )
+    _derive_summary(summary, expected)
+    summary["incomplete"] = any(
+        arm["coverage"] < threshold
+        or any(value < threshold for value in arm["metric_coverage"].values())
+        for arm in summary["models"]
+    )
+    if len(targets) == 2:
+        summary["comparison"] = _paired_comparison(targets, cases, expected)
+    return summary
 
 
 def _custom_scores(output: str, reference: str, scorers: list[str]) -> dict[str, float]:
@@ -334,11 +562,16 @@ def _custom_scores(output: str, reference: str, scorers: list[str]) -> dict[str,
 
 
 async def _complete_with_retry(client, runtime, messages, config) -> str:
-    try:
-        return await complete_case(client, runtime, messages, config)
-    except (TimeoutError, httpx.TimeoutException):
-        # A ready model may still compile its first generation request.
-        return await complete_case(client, runtime, messages, config)
+    retries = envs.POST_TRAINING_EVAL_RETRIES
+    for attempt in range(retries + 1):
+        try:
+            return await complete_case(client, runtime, messages, config)
+        except (TimeoutError, httpx.TransportError):
+            # A ready model may still compile its first generation request, and
+            # a worker proxy may drop a long-lived stream.
+            if attempt >= retries:
+                raise
+    raise AssertionError("unreachable")
 
 
 async def _evaluate_target(client, config, case, target, runtime) -> dict:
@@ -347,12 +580,20 @@ async def _evaluate_target(client, config, case, target, runtime) -> dict:
         result["output"] = await _complete_with_retry(
             client, runtime, case.messages, config
         )
+    except InferenceTimeout as exc:
+        return result | {"error": str(exc), "error_kind": "timeout"}
     except (TimeoutError, httpx.TimeoutException):
-        return result | {"error": "Inference timed out"}
+        return result | {"error": "Inference timed out", "error_kind": "timeout"}
     except httpx.HTTPStatusError as exc:
-        return result | {"error": f"Inference returned HTTP {exc.response.status_code}"}
+        return result | {
+            "error": f"Inference returned HTTP {exc.response.status_code}",
+            "error_kind": "inference_error",
+        }
     except (httpx.HTTPError, IndexError, KeyError, TypeError, ValueError):
-        return result | {"error": "Inference failed or returned an invalid response"}
+        return result | {
+            "error": "Inference failed or returned an invalid response",
+            "error_kind": "inference_error",
+        }
 
     return await _score_output(config, case, result)
 
@@ -382,7 +623,10 @@ async def _score_output(config, case, result) -> dict:
         logger.warning(
             "Scoring failed for evaluation case %s (%s)", case.id, type(exc).__name__
         )
-        return result | {"error": "Scorer failed for this case"}
+        return result | {
+            "error": "Scorer failed for this case",
+            "error_kind": "unscored",
+        }
     return result | {"scores": scores}
 
 
@@ -420,6 +664,20 @@ def _discard_judge_results(results: list[list[dict]]) -> None:
             if arm.pop("judge", None) is not None:
                 del arm["scores"]["judge_score"], arm["scores"]["judge_pass"]
                 arm["judge_error"] = _JUDGE_DEPLOYMENT_UNAVAILABLE
+
+
+def _outcome(arm: dict) -> dict:
+    """Keep only what aggregation reads from one arm's evidence."""
+    outcome = {
+        key: arm[key]
+        for key in ("model_id", "error", "error_kind", "judge_error")
+        if arm.get(key) is not None
+    }
+    return outcome | {
+        "output": None if arm.get("output") is None else "",
+        "scores": dict(arm.get("scores") or {}),
+        "judge": bool(arm.get("judge")),
+    }
 
 
 class EvaluationInterrupted(Exception):
@@ -537,8 +795,9 @@ class EvaluationTaskController:
             else "inference_started"
         )
         limits = httpx.Limits(max_connections=config.concurrency)
+        # Each completion sets its own token-progress timeouts.
         async with httpx.AsyncClient(
-            limits=limits, timeout=45, trust_env=False, follow_redirects=False
+            limits=limits, trust_env=False, follow_redirects=False
         ) as client:
             while cases := await self._pending_cases(task, config.concurrency):
                 runtimes, judge_runtime = await self._runtimes(task)
@@ -690,21 +949,15 @@ class EvaluationTaskController:
             for case, arms in zip(cases, results, strict=True):
                 case.results = arms
                 session.add(case)
-                suite = suites[case.suite]
-                suite["completed_cases"] += 1
-                instruction_count = (
-                    len(case.case_metadata.get("instruction_ids", [])) or 1
+                _apply_case(
+                    summary,
+                    suites,
+                    case.suite,
+                    case.case_metadata,
+                    arms,
+                    count_outputs=not reuse,
                 )
-                _update_arm_summaries(suite["models"], arms, instruction_count)
-                _update_arm_summaries(summary["models"], arms, instruction_count)
-                if not reuse:
-                    _count_outputs(suite["models"], arms)
-                    _count_outputs(summary["models"], arms)
-                if len(arms) == 2 and all(arm["scores"] for arm in arms):
-                    summary["paired_cases"] += 1
-                if len(arms) == 2 and all(arm.get("judge") for arm in arms):
-                    summary["judge_paired_cases"] += 1
-                    suite["judge_paired_cases"] += 1
+            _derive_summary(summary, _expected_metrics(task.config))
             task.completed_cases += len(cases)
             flag_modified(task, "summary")
             arms = [arm for outcomes in results for arm in outcomes]
@@ -723,6 +976,7 @@ class EvaluationTaskController:
                 completed=task.completed_cases,
                 total=task.case_count,
                 inference_errors=0 if reuse else missing,
+                timeouts=sum(arm.get("error_kind") == "timeout" for arm in arms),
                 scoring_errors=sum(
                     bool(arm.get("error")) and arm.get("output") is not None
                     for arm in arms
@@ -735,11 +989,59 @@ class EvaluationTaskController:
             await session.commit()
             claim.completed_cases = task.completed_cases
 
+    async def _case_outcomes(self, claim) -> list[dict]:
+        """Load the committed evidence needed to rebuild the report."""
+        async with async_session() as session:
+            await self._active_task(session, claim)
+            rows = await session.stream_scalars(
+                select(PostTrainingEvaluationCase)
+                .options(
+                    load_only(
+                        PostTrainingEvaluationCase.position,
+                        PostTrainingEvaluationCase.suite,
+                        PostTrainingEvaluationCase.case_metadata,
+                        PostTrainingEvaluationCase.results,
+                    )
+                )
+                .where(PostTrainingEvaluationCase.task_id == claim.id)
+                .order_by(col(PostTrainingEvaluationCase.position))
+                .execution_options(yield_per=64)
+            )
+            cases = []
+            try:
+                async for row in rows:
+                    cases.append(
+                        {
+                            "suite": row.suite,
+                            "metadata": row.case_metadata,
+                            "results": (
+                                None
+                                if row.results is None
+                                else [_outcome(arm) for arm in row.results]
+                            ),
+                        }
+                    )
+            finally:
+                await rows.close()
+            return cases
+
     async def _finish(self, claim) -> None:
+        cases = await self._case_outcomes(claim)
+        threshold = envs.POST_TRAINING_EVAL_MIN_COVERAGE
+        summary = await asyncio.to_thread(
+            summarize_results,
+            claim.targets,
+            claim.config,
+            cases,
+            threshold=threshold,
+        )
         async with async_session() as session:
             task = await self._active_task(session, claim, lock=True)
-            if task.completed_cases != task.case_count:
+            if task.completed_cases != task.case_count or len(cases) != task.case_count:
                 raise ConflictException(message="Evaluation is missing case evidence")
+            if "generation_calls" in task.summary:
+                summary["generation_calls"] = task.summary["generation_calls"]
+            task.summary = summary
             unscored = [
                 str(arm["model_id"])
                 for arm in task.summary["models"]
@@ -762,8 +1064,15 @@ class EvaluationTaskController:
                     session,
                     task.id,
                     "finished",
+                    level="warning" if summary["incomplete"] else "info",
                     completed=task.completed_cases,
                     total=task.case_count,
+                    incomplete=summary["incomplete"],
+                    coverage={
+                        str(arm["model_id"]): arm["coverage"]
+                        for arm in summary["models"]
+                    },
+                    coverage_threshold=threshold,
                 )
             await session.commit()
 

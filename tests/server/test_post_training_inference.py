@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -5,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
+from gpustack import envs
 from gpustack.api.exceptions import ConflictException
 from gpustack.gateway.utils import router_header_key
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
@@ -19,6 +21,8 @@ from gpustack.schemas.post_training_eval_tasks import EvaluationTaskCreate
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server.post_training_candidates import ScoringInstance
 from gpustack.server.post_training_inference import (
+    InferenceTimeout,
+    buffered_read_timeout,
     complete_case,
     resolve_runtime,
     worker_scoring_endpoint,
@@ -154,7 +158,10 @@ async def test_pins_the_registered_worker_endpoint_and_refuses_a_new_process(art
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response_model", ["served", "different"])
-async def test_completion_uses_pinned_target_and_validates_served_model(response_model):
+async def test_completion_uses_pinned_target_and_validates_served_model(
+    response_model, monkeypatch
+):
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_STREAM", False)
     config = EvaluationTaskCreate(
         name="Task",
         mode="custom",
@@ -201,3 +208,162 @@ async def test_completion_uses_pinned_target_and_validates_served_model(response
         else:
             with pytest.raises(ValueError, match="Unexpected response model"):
                 await complete_case(client, runtime, messages, config)
+
+
+_RUNTIME = ScoringInstance(
+    httpx.URL("http://worker.invalid/v1/chat/completions"),
+    "model-4-6.dns",
+    "token",
+    "served",
+    "generation",
+)
+_CONFIG = EvaluationTaskCreate(
+    name="Task", mode="custom", model_id=4, dataset_id=1, max_tokens=4096
+)
+_MESSAGES = [{"role": "user", "content": "Hello"}]
+
+
+def _sse(*deltas, model="served"):
+    return [
+        b"data: "
+        + json.dumps({"model": model, "choices": [{"delta": delta}]}).encode()
+        + b"\n\n"
+        for delta in deltas
+    ]
+
+
+def _streaming(events, delay=0.0, *, hang_after=None):
+    async def body():
+        for index, event in enumerate(events):
+            if hang_after is not None and index == hang_after:
+                await asyncio.sleep(60)
+            await asyncio.sleep(delay)
+            # Split events across reads so the parser must reassemble lines.
+            yield event[:7]
+            yield event[7:]
+        yield b"data: [DONE]\n\n"
+
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body()
+    )
+
+
+@pytest.fixture
+def fast_timeouts(monkeypatch):
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_STREAM", True)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_FIRST_TOKEN_TIMEOUT", 0.3)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_IDLE_TIMEOUT", 0.15)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_MAX", 5.0)
+
+
+async def _complete(handler):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        return await complete_case(client, _RUNTIME, _MESSAGES, _CONFIG)
+
+
+@pytest.mark.asyncio
+async def test_streamed_generation_outlives_the_idle_timeout_while_tokens_flow(
+    fast_timeouts,
+):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        # Twelve tokens 0.05s apart outlast both the 0.15s idle and the 0.3s
+        # first-token budget, but no gap between tokens exceeds the idle one.
+        thinking = [{"reasoning_content": "step "}] * 10
+        return _streaming(_sse(*thinking, {"content": "An"}, {"content": "swer"}), 0.05)
+
+    assert await _complete(handler) == "Answer"
+    assert requests[0]["stream"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hang_after, message",
+    [(0, "no tokens within 0.3s"), (2, "no new tokens for 0.15s")],
+)
+async def test_streamed_generation_fails_when_tokens_stop(
+    fast_timeouts, hang_after, message
+):
+    def handler(_request):
+        return _streaming(
+            _sse({"content": "a"}, {"content": "b"}, {"content": "c"}),
+            hang_after=hang_after,
+        )
+
+    with pytest.raises(InferenceTimeout, match=message):
+        await _complete(handler)
+
+
+@pytest.mark.asyncio
+async def test_streamed_generation_is_capped_by_the_hard_ceiling(
+    fast_timeouts, monkeypatch
+):
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_MAX", 0.2)
+
+    def handler(_request):
+        return _streaming(_sse(*[{"content": "x"}] * 20), 0.05)
+
+    with pytest.raises(InferenceTimeout, match="0.2s time budget"):
+        await _complete(handler)
+
+
+@pytest.mark.asyncio
+async def test_streamed_chunks_must_come_from_the_pinned_model(fast_timeouts):
+    def handler(_request):
+        return _streaming(_sse({"content": "a"}, model="other"))
+
+    with pytest.raises(ValueError, match="Unexpected response model"):
+        await _complete(handler)
+
+
+@pytest.mark.asyncio
+async def test_rejected_stream_falls_back_to_a_max_tokens_read_timeout(
+    fast_timeouts, monkeypatch
+):
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_BASE", 60)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_PER_TOKEN", 0.1)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_MIN", 90)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_MAX", 1800)
+    seen = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        seen.append((payload["stream"], request.extensions["timeout"]["read"]))
+        if payload["stream"]:
+            return httpx.Response(400, json={"error": "stream unsupported"})
+        return httpx.Response(
+            200,
+            json={"model": "served", "choices": [{"message": {"content": "ok"}}]},
+        )
+
+    assert await _complete(handler) == "ok"
+    assert seen[0][0] is True
+    assert seen[1] == (False, 60 + 4096 * 0.1)
+
+
+@pytest.mark.asyncio
+async def test_endpoint_ignoring_the_stream_flag_still_returns_its_body(
+    fast_timeouts,
+):
+    def handler(_request):
+        return httpx.Response(
+            200,
+            json={"model": "served", "choices": [{"message": {"content": "ok"}}]},
+        )
+
+    assert await _complete(handler) == "ok"
+
+
+@pytest.mark.parametrize(
+    "max_tokens, expected", [(1, 90), (1024, 162.4), (8192, 879.2), (100000, 1800)]
+)
+def test_buffered_read_timeout_scales_with_max_tokens_within_bounds(
+    monkeypatch, max_tokens, expected
+):
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_BASE", 60)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_PER_TOKEN", 0.1)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_MIN", 90)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_MAX", 1800)
+    assert buffered_read_timeout(max_tokens) == pytest.approx(expected)

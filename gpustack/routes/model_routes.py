@@ -36,6 +36,7 @@ from gpustack.schemas.principals import platform_principal_id
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.models import DECISION_IMAGE_INPUT_ASSETS, Model
+from gpustack.schemas.post_training_deployment import is_isolated_training_deployment
 from gpustack.server.controllers import notify_model_ai_proxy_change
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
@@ -50,6 +51,7 @@ from gpustack.api.tenant import (
 from gpustack.schemas.users import User
 from gpustack.api.exceptions import (
     AlreadyExistsException,
+    ConflictException,
     InternalServerErrorException,
     NotFoundException,
     InvalidException,
@@ -1515,6 +1517,12 @@ async def validate_targets(
             model = await Model.one_by_id(session=session, id=target.model_id)
             if model is None or model.deleted_at is not None:
                 raise NotFoundException(f"Model with id '{target.model_id}' not found.")
+            if is_isolated_training_deployment(model):
+                raise ConflictException(
+                    message=f"Model '{model.name}' serves a training artifact "
+                    "deployed in isolation. Pass the candidate release gate "
+                    "before routing traffic to it."
+                )
             declared_by_models.add(model_decision_image_input(model))
             _assert_target_tenant_aligned(
                 route_owner_principal_id,

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from contextlib import aclosing
 from dataclasses import asdict, dataclass
 from pathlib import PurePosixPath
 
@@ -10,6 +11,7 @@ import httpx
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack import envs
 from gpustack.api.exceptions import ConflictException, NotFoundException
 from gpustack.api.tenant import TenantContext, tenant_list_conditions
 from gpustack.gateway.utils import router_header_key
@@ -230,49 +232,207 @@ def _available_worker_endpoint(
     return worker_scoring_endpoint(worker)
 
 
+_MAX_LINE_BYTES = 1024**2
+_MAX_OUTPUT_CHARS = 32 * 1024
+_CONNECT_TIMEOUT = 30.0
+
+
+class InferenceTimeout(TimeoutError):
+    """A completion stalled or exceeded its time budget."""
+
+
+def buffered_read_timeout(max_tokens: int) -> float:
+    """Time budget for a completion that cannot report token progress.
+
+    Args:
+        max_tokens: The request's generation limit.
+
+    Returns:
+        ``BASE + max_tokens * PER_TOKEN`` seconds clamped to the configured
+        minimum and maximum.
+    """
+    budget = (
+        envs.POST_TRAINING_EVAL_TIMEOUT_BASE
+        + max_tokens * envs.POST_TRAINING_EVAL_TIMEOUT_PER_TOKEN
+    )
+    return min(
+        envs.POST_TRAINING_EVAL_TIMEOUT_MAX,
+        max(envs.POST_TRAINING_EVAL_TIMEOUT_MIN, budget),
+    )
+
+
 async def complete_case(
     client: httpx.AsyncClient,
     runtime: ScoringInstance,
     messages: list[dict],
     config: EvaluationTaskCreate | ChatCompletionOptions,
 ) -> str:
-    """Execute one bounded chat completion on the selected worker instance."""
+    """Execute one bounded chat completion on the selected worker instance.
+
+    The completion streams so that a long generation is limited by token
+    progress instead of a fixed wall clock. An endpoint that rejects streaming
+    is retried once without it under a ``max_tokens``-scaled read timeout.
+
+    Raises:
+        InferenceTimeout: No token arrived within the idle budget, or the
+            request exceeded its overall budget.
+    """
     payload = {
         "model": runtime.served_name,
         "messages": messages,
         "temperature": config.temperature,
         "max_tokens": config.max_tokens,
         "seed": config.seed,
-        "stream": False,
+        "stream": envs.POST_TRAINING_EVAL_STREAM,
     }
     if isinstance(config, ChatCompletionOptions) and config.response_format is not None:
         payload["response_format"] = config.response_format
-    async with (
-        asyncio.timeout(90),
-        client.stream(
-            "POST",
-            runtime.endpoint,
-            headers={
-                "Authorization": f"Bearer {runtime.registration_token}",
-                router_header_key: runtime.registry_name,
-            },
-            json=payload,
-        ) as response,
-    ):
-        response.raise_for_status()
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            if len(body) + len(chunk) > 1024**2:
-                raise ValueError("Completion exceeded 1 MiB")
-            body.extend(chunk)
+    if payload["stream"]:
+        try:
+            return await _streamed_completion(client, runtime, payload)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (400, 422):
+                raise
+        payload["stream"] = False
+    return await _buffered_completion(client, runtime, payload)
+
+
+def _request(client: httpx.AsyncClient, runtime: ScoringInstance, payload, timeout):
+    return client.stream(
+        "POST",
+        runtime.endpoint,
+        headers={
+            "Authorization": f"Bearer {runtime.registration_token}",
+            router_header_key: runtime.registry_name,
+        },
+        json=payload,
+        timeout=httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT),
+    )
+
+
+async def _buffered_completion(
+    client: httpx.AsyncClient, runtime: ScoringInstance, payload: dict
+) -> str:
+    budget = buffered_read_timeout(payload["max_tokens"])
+    try:
+        async with (
+            asyncio.timeout(budget),
+            _request(client, runtime, payload, budget) as response,
+        ):
+            response.raise_for_status()
+            body = await _read_body(response)
+    except TimeoutError as exc:
+        raise InferenceTimeout(
+            f"Inference exceeded the {budget:g}s time budget"
+        ) from exc
+    return _completion_content(body, runtime)
+
+
+async def _streamed_completion(
+    client: httpx.AsyncClient, runtime: ScoringInstance, payload: dict
+) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + envs.POST_TRAINING_EVAL_TIMEOUT_MAX
+    idle = envs.POST_TRAINING_EVAL_IDLE_TIMEOUT
+    first = envs.POST_TRAINING_EVAL_FIRST_TOKEN_TIMEOUT
+    socket_timeout = max(first, idle)
+    progressed = False
+    try:
+        async with asyncio.timeout_at(min(loop.time() + first, deadline)) as budget:
+            async with _request(client, runtime, payload, socket_timeout) as response:
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "")
+                if not content_type.startswith("text/event-stream"):
+                    # The endpoint ignored the stream flag and sent one body.
+                    return _completion_content(await _read_body(response), runtime)
+                parts: list[str] = []
+                size = 0
+                received = False
+                async with aclosing(_sse_data(response)) as events:
+                    async for data in events:
+                        if data == "[DONE]":
+                            break
+                        text, active = _stream_delta(json.loads(data), runtime)
+                        received = True
+                        if text:
+                            size += len(text)
+                            if size > _MAX_OUTPUT_CHARS:
+                                raise ValueError("Invalid completion content")
+                            parts.append(text)
+                        if active:
+                            progressed = True
+                            budget.reschedule(min(loop.time() + idle, deadline))
+    except TimeoutError as exc:
+        if loop.time() >= deadline:
+            message = (
+                "Inference exceeded the "
+                f"{envs.POST_TRAINING_EVAL_TIMEOUT_MAX:g}s time budget"
+            )
+        elif progressed:
+            message = f"Inference stalled: no new tokens for {idle:g}s"
+        else:
+            message = f"Inference produced no tokens within {first:g}s"
+        raise InferenceTimeout(message) from exc
+    if not received:
+        raise ValueError("Completion stream was empty")
+    return _validated_output("".join(parts))
+
+
+def _stream_delta(chunk, runtime: ScoringInstance) -> tuple[str, bool]:
+    """Return the chunk's answer text and whether it carried any new tokens."""
+    if not isinstance(chunk, dict) or chunk.get("model") != runtime.served_name:
+        raise ValueError("Unexpected response model")
+    if chunk.get("error"):
+        raise ValueError("Completion stream reported an error")
+    choices = chunk.get("choices") or []
+    if not choices:
+        return "", False
+    delta = choices[0].get("delta") or {}
+    text = delta.get("content") or ""
+    if not isinstance(text, str):
+        raise ValueError("Invalid completion content")
+    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+    return text, bool(text or reasoning)
+
+
+async def _sse_data(response: httpx.Response):
+    """Yield the ``data`` field of each server-sent event line."""
+    buffer = bytearray()
+    async for chunk in response.aiter_bytes():
+        buffer.extend(chunk)
+        while (end := buffer.find(b"\n")) >= 0:
+            line = bytes(buffer[:end]).rstrip(b"\r")
+            del buffer[: end + 1]
+            if line.startswith(b"data:"):
+                yield line[5:].strip().decode("utf-8")
+        if len(buffer) > _MAX_LINE_BYTES:
+            raise ValueError("Completion stream line exceeded 1 MiB")
+    line = bytes(buffer).strip()
+    if line.startswith(b"data:"):
+        yield line[5:].strip().decode("utf-8")
+
+
+async def _read_body(response: httpx.Response) -> bytes:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > 1024**2:
+            raise ValueError("Completion exceeded 1 MiB")
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _completion_content(body: bytes, runtime: ScoringInstance) -> str:
     completion = json.loads(body)
     if (
         not isinstance(completion, dict)
         or completion.get("model") != runtime.served_name
     ):
         raise ValueError("Unexpected response model")
-    output = completion["choices"][0]["message"]["content"]
-    if not isinstance(output, str) or len(output) > 32 * 1024:
+    return _validated_output(completion["choices"][0]["message"]["content"])
+
+
+def _validated_output(output) -> str:
+    if not isinstance(output, str) or len(output) > _MAX_OUTPUT_CHARS:
         raise ValueError("Invalid completion content")
     output.encode("utf-8")
     return output

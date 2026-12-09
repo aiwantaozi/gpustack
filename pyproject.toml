@@ -68,6 +68,8 @@ dependencies = [
     "gpustack-higress-plugins==0.5.5",
     "websockets==16.0",
     "py-radix>=1.1.0",
+    # S3-compatible object storage for post-training datasets.
+    "boto3==1.44.8",
     # Usage export, xlsx path only (CSV needs nothing beyond the stdlib).
     # Pure Python, no build step.
     "xlsxwriter>=3.2.9",

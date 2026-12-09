@@ -53,6 +53,7 @@ async def measure_training_prompts(
     workers: list[Worker],
     *,
     model_revision: str | None = None,
+    total_rows: int | None = None,
 ) -> dict | None:
     if recipe not in ("grpo", "agentic-grpo", "opd"):
         return None
@@ -114,7 +115,9 @@ async def measure_training_prompts(
         "max_tokens": counts[-1],
         "p95_tokens": counts[math.ceil(len(counts) * 0.95) - 1],
         "sampled_rows": len(counts),
-        "total_rows": len(rows) + len(validation_rows),
+        "total_rows": (
+            len(rows) + len(validation_rows) if total_rows is None else total_rows
+        ),
         "method": "runner_tokenizer",
         "model_revision": request.model_revision,
     }

@@ -223,6 +223,8 @@ class EvaluationLogPage(BaseModel):
 class EvaluationTaskPublic(EvaluationTaskCreate):
     id: int
     model_id: int = InputField(gt=0)
+    # Dataset version whose held-out rows were sampled into the cases.
+    dataset_version_id: int | None = None
     state: EvaluationState
     case_count: int
     completed_cases: int

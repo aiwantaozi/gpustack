@@ -12,7 +12,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from agentic_rl import TOOLS_JSON, validated_facts
 from errors import TrainingInputError
@@ -26,6 +26,13 @@ DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 DEFAULT_MAX_STEPS = 5
 MAX_GPUS = 8
 TARGET_MODULE = re.compile(r"^[A-Za-z0-9_.]+$")
+SHA256 = re.compile(r"[a-f0-9]{64}")
+HASH_CHUNK_BYTES = 1024 * 1024
+# Training splits and the inline row lists that carry them in older payloads.
+INLINE_SPLIT_KEYS = {"train": "rows", "validation": "validation_rows"}
+# Resolved split files, kept beside the parsed job and outside ``dataset`` so
+# the input identity does not depend on the attempt's input directory.
+SPLIT_FILES_KEY = "_dataset_split_files"
 
 
 @dataclass(frozen=True)
@@ -340,27 +347,118 @@ def format_row(row, recipe: str, options: Optional[Dict[str, Any]] = None):
     return format_opd(row, lmbda)
 
 
-def dataset_records(job, options, split_key, split_name):
-    """Convert one split, naming the failing row without echoing its content."""
-    rows = job["dataset"].get(split_key) or []
-    records = []
-    for index, row in enumerate(rows):
+def _split_rows(job, split_key: str, split_name: str) -> Iterator[Tuple[str, Any]]:
+    """Yield ``(location, row)`` for one split, from its file or inline rows.
+
+    The location names the row (inline) or the line (file) for error messages.
+    """
+    files = job.get(SPLIT_FILES_KEY)
+    if files is None:
+        for index, row in enumerate(job["dataset"].get(split_key) or []):
+            yield f"row {index + 1}", row
+        return
+    path = files.get(split_name)
+    if path is None:
+        return
+    expected = job["dataset"]["splits"][split_name]["sha256"]
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for number, line in enumerate(stream, 1):
+            digest.update(line)
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                raise TrainingInputError(
+                    f"Dataset {split_name} line {number} is not valid JSON."
+                ) from None
+            yield f"line {number}", row
+    # The file was verified before validation; this catches a change since.
+    if digest.hexdigest() != expected:
+        raise TrainingInputError(
+            f"Dataset {split_name} file does not match its checksum."
+        )
+
+
+def iter_dataset_records(
+    job, options, split_name: str, split_key: Optional[str] = None
+) -> Iterator[Dict[str, Any]]:
+    """Convert one split row by row, naming a failing row without its content."""
+    split_key = split_key or INLINE_SPLIT_KEYS[split_name]
+    for index, (location, row) in enumerate(_split_rows(job, split_key, split_name)):
         try:
             record = format_row(row, job["recipe"], options)
         except ValueError as error:
             raise TrainingInputError(
-                f"Dataset {split_name} row {index + 1}: {error}"
+                f"Dataset {split_name} {location}: {error}"
             ) from None
         if job["recipe"] == "agentic-grpo":
             record["task_id"] = f"{split_name}:{index}"
-        records.append(record)
-    return records
+        yield record
 
 
-def write_jsonl(path: Path, records: List[Dict[str, Any]]) -> None:
+def dataset_records(job, options, split_key, split_name):
+    """Convert one split, naming the failing row without echoing its content."""
+    return list(iter_dataset_records(job, options, split_name, split_key))
+
+
+def write_jsonl(path: Path, records: Iterable[Dict[str, Any]]) -> int:
+    """Write records one per line and return how many were written."""
+    count = 0
     with path.open("w", encoding="utf-8") as stream:
         for record in records:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            count += 1
+    return count
+
+
+def _file_digest(path: Path) -> Tuple[str, int]:
+    digest, size = hashlib.sha256(), 0
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def _split_file(root: Path, name: str, meta: Any) -> Path:
+    """Resolve and verify one split file named relative to the job file."""
+    if not isinstance(meta, dict):
+        raise TrainingInputError(f"Dataset split {name} must be an object.")
+    digest, size, value = meta.get("sha256"), meta.get("size_bytes"), meta.get("path")
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise TrainingInputError(f"Dataset split {name} needs a SHA-256 digest.")
+    if size is not None and (type(size) is not int or size < 0):
+        raise TrainingInputError(f"Dataset split {name} has an invalid size.")
+    relative = Path(value) if isinstance(value, str) and value else None
+    if relative is None or relative.is_absolute() or ".." in relative.parts:
+        raise TrainingInputError(
+            f"Dataset split {name} must name a file inside the job directory."
+        )
+    path = root / relative
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise TrainingInputError(
+            f"Dataset split {name} must name a file inside the job directory."
+        )
+    if path.is_symlink() or not path.is_file():
+        raise TrainingInputError(f"Dataset split {name} file is missing.")
+    actual, actual_size = _file_digest(path)
+    if actual != digest or (size is not None and actual_size != size):
+        raise TrainingInputError(f"Dataset {name} file does not match its checksum.")
+    return path
+
+
+def _check_split_files(job, root: Path) -> None:
+    splits = job["dataset"]["splits"]
+    if not isinstance(splits, dict) or "train" not in splits:
+        raise TrainingInputError("The dataset version has no train split.")
+    # Only training splits are read; the held-out evaluation split never is.
+    job[SPLIT_FILES_KEY] = {
+        name: str(_split_file(root, name, splits[name]))
+        for name in INLINE_SPLIT_KEYS
+        if name in splits
+    }
 
 
 def model_reference(value, source=None):
@@ -399,17 +497,23 @@ def validate_model_selection(job, role, fallback=None):
     job[key] = value if source == "local_path" else resolved
 
 
-def _check_rows(job, options):
+def _check_dataset(job, options, root: Path) -> None:
     dataset = job.get("dataset")
     if not isinstance(dataset, dict):
         raise TrainingInputError("The job needs a dataset object.")
-    if not isinstance(dataset.get("rows"), list) or not dataset["rows"]:
+    if dataset.get("splits") is not None:
+        _check_split_files(job, root)
+    elif not isinstance(dataset.get("rows"), list) or not dataset["rows"]:
         raise TrainingInputError("The training dataset is empty.")
-    validation = dataset.get("validation_rows")
-    if validation is not None and not isinstance(validation, list):
-        raise TrainingInputError("Dataset validation_rows must be a list.")
-    dataset_records(job, options, "rows", "train")
-    dataset_records(job, options, "validation_rows", "validation")
+    else:
+        validation = dataset.get("validation_rows")
+        if validation is not None and not isinstance(validation, list):
+            raise TrainingInputError("Dataset validation_rows must be a list.")
+    # Validate every row now, streaming, so bad data fails before model loading.
+    if not sum(1 for _ in iter_dataset_records(job, options, "train")):
+        raise TrainingInputError("The training dataset is empty.")
+    for _ in iter_dataset_records(job, options, "validation"):
+        pass
 
 
 def load_job(path: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -443,7 +547,7 @@ def load_job(path: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     job_gpu_count(job)
     options = resolve_options(job)
     training_length(job, options)
-    _check_rows(job, options)
+    _check_dataset(job, options, path.parent)
     return job, options
 
 

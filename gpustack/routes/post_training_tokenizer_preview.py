@@ -17,7 +17,6 @@ from gpustack.routes.post_training import (
     _resolve_training_model,
     _saved,
     _target_cluster,
-    _validate_job_dataset,
     _worker,
     _WorkerPrincipal,
     require_active_training_dataset,
@@ -41,6 +40,12 @@ from gpustack.schemas.post_training_tokenizer_preview import (
 from gpustack.schemas.principals import Principal, platform_principal_id
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.post_training_dataset_store import (
+    DatasetVersionView,
+    check_recipe,
+    read_rows,
+    resolve_version,
+)
 from gpustack.utils.post_training import is_tokenizer_preview_worker
 
 _PATH = "/tokenizer-previews"
@@ -134,8 +139,9 @@ async def create_tokenizer_preview(
 ):
     model_id = _selected_local_model(payload)
     dataset = await require_active_training_dataset(session, ctx, payload.dataset_id)
-    _validate_job_dataset(payload.recipe, dataset.rows, dataset.validation_rows)
-    _sample_dataset(dataset)
+    view = await resolve_version(session, dataset.id, None, dataset=dataset)
+    check_recipe(view, payload.recipe)
+    await _sample_view(view)
     owner = ctx.current_principal_id or dataset.owner_principal_id
     cluster = await _target_cluster(session, ctx, payload.cluster_id, owner)
     owner = owner or cluster.owner_principal_id or platform_principal_id()
@@ -197,17 +203,29 @@ async def get_tokenizer_preview(
     return preview
 
 
-def _sample_dataset(dataset: PostTrainingDataset) -> PostTrainingDatasetInput:
-    validation_count = min(
-        len(dataset.validation_rows), MAX_TOKENIZER_PREVIEW_ROWS // 2
+async def _sample_dataset(
+    session: SessionDep, dataset_id: int
+) -> PostTrainingDatasetInput:
+    """The leading rows of the dataset's newest version, sent inline."""
+    dataset = await session.get(PostTrainingDataset, dataset_id)
+    return await _sample_view(
+        await resolve_version(session, dataset_id, None, dataset=dataset)
     )
-    rows = dataset.rows[: MAX_TOKENIZER_PREVIEW_ROWS - validation_count]
+
+
+async def _sample_view(view: DatasetVersionView) -> PostTrainingDatasetInput:
+    validation_count = min(
+        view.row_count("validation"), MAX_TOKENIZER_PREVIEW_ROWS // 2
+    )
+    rows = await read_rows(
+        view, "train", limit=MAX_TOKENIZER_PREVIEW_ROWS - validation_count
+    )
     sample = PostTrainingDatasetInput(
-        id=dataset.id,
+        id=view.dataset_id,
         rows=rows,
-        validation_rows=dataset.validation_rows[
-            : MAX_TOKENIZER_PREVIEW_ROWS - len(rows)
-        ],
+        validation_rows=await read_rows(
+            view, "validation", limit=MAX_TOKENIZER_PREVIEW_ROWS - len(rows)
+        ),
     )
     while len(sample.model_dump_json().encode("utf-8")) > _DATASET_BYTE_LIMIT:
         if len(sample.rows) > max(1, len(sample.validation_rows)):
@@ -230,7 +248,6 @@ def _preview_length(preview: PostTrainingTokenizerPreview) -> int:
 async def _claim_payload(
     session: SessionDep, preview: PostTrainingTokenizerPreview
 ) -> TokenizerPreviewClaim:
-    dataset = await session.get(PostTrainingDataset, preview.dataset_id)
     return TokenizerPreviewClaim(
         id=preview.id,
         recipe=preview.recipe,
@@ -238,7 +255,7 @@ async def _claim_payload(
         dpo_options=preview.dpo_options if preview.recipe == "dpo" else None,
         max_length=_preview_length(preview),
         expires_at=preview.expires_at,
-        dataset=_sample_dataset(dataset),
+        dataset=await _sample_dataset(session, preview.dataset_id),
     )
 
 
@@ -308,7 +325,7 @@ async def _check_result(
         raise InvalidException(
             message="The tokenizer result does not match the request"
         )
-    sample = _sample_dataset(await session.get(PostTrainingDataset, preview.dataset_id))
+    sample = await _sample_dataset(session, preview.dataset_id)
     expected = [
         (split, number)
         for split, rows in (

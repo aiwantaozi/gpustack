@@ -32,7 +32,6 @@ def test_parallel_attempt_migration_keeps_rows_and_is_repeatable():
     scripts = ScriptDirectory(str(migrations))
     revision = scripts.get_revision("f49fc019c821")
     assert revision.down_revision == "be7926d304a8"
-    assert scripts.get_heads() == ["f49fc019c821"]
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as connection:

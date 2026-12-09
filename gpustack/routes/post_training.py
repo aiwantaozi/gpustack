@@ -12,7 +12,12 @@ from zipfile import is_zipfile
 
 import aiofiles
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy import func
 from sqlalchemy.orm import load_only
@@ -32,6 +37,8 @@ from gpustack.config.config import get_global_config
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import ModelInstance
 from gpustack.schemas.post_training import (
+    COLUMN_SPLITS,
+    SPLIT_COLUMNS,
     MAX_TRAJECTORY_LINE_BYTES,
     DatasetFileRequest,
     DatasetPreview,
@@ -53,9 +60,9 @@ from gpustack.schemas.post_training import (
     PostTrainingClaimsRequest,
     PostTrainingDataset,
     PostTrainingDatasetCreate,
-    PostTrainingDatasetInput,
     PostTrainingDatasetPublic,
     PostTrainingDatasetUpdate,
+    PostTrainingDatasetVersion,
     PostTrainingJob,
     PostTrainingJobClaimRequest,
     PostTrainingJobCreate,
@@ -87,6 +94,27 @@ from gpustack.server.post_training_calibration import (
     PEAK_RESERVED_METRIC,
     oom_floor_gib,
 )
+from gpustack.server.object_store import get_object_store
+from gpustack.server.post_training_dataset_store import (
+    check_recipe,
+    dataset_public,
+    dataset_publics,
+    job_version_numbers,
+    read_rows,
+    resolve_version,
+    sizing_rows,
+    split_bytes,
+    training_dataset_payload,
+    validate_job_dataset,
+)
+from gpustack.server.post_training_dataset_versions import (
+    add_version,
+    ingest_upload,
+    make_upload_dir,
+    remove_upload_dir,
+    store_ingested,
+    write_inline_splits,
+)
 from gpustack.server.post_training_lease import ACTIVE_STATES, WORKER_LOST_ERROR
 from gpustack.server.post_training_sizing import compute_job_estimate
 from gpustack.utils.gpu import compare_compute_capability
@@ -98,6 +126,8 @@ from gpustack.utils.post_training import (
 )
 
 _ACTIVE = ACTIVE_STATES
+# Recipe rules live with the dataset store; keep the route-level name.
+_validate_job_dataset = validate_job_dataset
 EXECUTOR_NAME = TRAINING_EXECUTOR_NAME
 _TERMINAL = ("succeeded", "failed", "cancelled")
 _RECIPE_NAMES = {
@@ -184,57 +214,6 @@ def _enabled_recipes() -> dict[str, str]:
 
 def _training_worker(worker: Worker) -> bool:
     return (worker.labels or {}).get("post-training") == "enabled"
-
-
-def _validate_job_dataset(
-    recipe: str, rows: list[dict], validation_rows: list[dict]
-) -> None:
-    for split, records in (("train", rows), ("validation", validation_rows)):
-        for idx, row in enumerate(records, 1):
-            last_role = row["messages"][-1]["role"]
-            if recipe == "sft-lora" and last_role != "assistant":
-                raise InvalidException(
-                    message=f"SFT {split} record {idx} must end with an assistant message"
-                )
-            if recipe in ("grpo", "agentic-grpo", "opd", "dpo") and last_role != "user":
-                raise InvalidException(
-                    message=f"{recipe.upper()} {split} record {idx} must end "
-                    "with a user message"
-                )
-            if (
-                recipe in ("grpo", "agentic-grpo")
-                and not (row.get("answer") or "").strip()
-            ):
-                raise InvalidException(
-                    message=f"{recipe.upper()} {split} record {idx} needs a reference answer"
-                )
-            if recipe == "agentic-grpo":
-                _validate_agentic_record(row, split, idx)
-            if recipe == "dpo":
-                chosen = (row.get("chosen") or "").strip()
-                rejected = (row.get("rejected") or "").strip()
-                if not chosen or not rejected or chosen == rejected:
-                    raise InvalidException(
-                        message=(
-                            f"DPO {split} record {idx} needs distinct "
-                            "chosen and rejected responses"
-                        )
-                    )
-
-
-def _validate_agentic_record(row: dict, split: str, index: int) -> None:
-    answer = row["answer"].strip()
-    facts = row.get("facts") or {}
-    if not facts:
-        raise InvalidException(
-            message=f"Agentic GRPO {split} record {index} needs tool facts"
-        )
-    if len(row["answer"]) > 4096 or not any(
-        text.strip() == answer for text in facts.values()
-    ):
-        raise InvalidException(
-            message=f"Agentic GRPO {split} record {index} needs the reference in a fact"
-        )
 
 
 async def _saved(session: SessionDep, obj):
@@ -389,6 +368,7 @@ async def list_training_datasets(
                 PostTrainingDataset.created_at,
                 PostTrainingDataset.archived_at,
                 PostTrainingDataset.sources,
+                PostTrainingDataset.latest_version_id,
             )
         )
         .order_by(col(PostTrainingDataset.id).desc())
@@ -399,7 +379,7 @@ async def list_training_datasets(
         statement = statement.where(col(PostTrainingDataset.archived_at).is_(None))
     elif status == "archived":
         statement = statement.where(col(PostTrainingDataset.archived_at).is_not(None))
-    return (await session.exec(statement)).all()
+    return await dataset_publics(session, list((await session.exec(statement)).all()))
 
 
 @router.post("/datasets/sources/search", response_model=list[str])
@@ -447,6 +427,7 @@ async def _visible_training_dataset(
     *,
     columns: tuple = (),
     lock: bool = False,
+    refresh: bool = False,
 ) -> PostTrainingDataset:
     statement = select(PostTrainingDataset).where(
         PostTrainingDataset.id == dataset_id,
@@ -458,9 +439,9 @@ async def _visible_training_dataset(
             load_only(PostTrainingDataset.owner_principal_id, *columns)
         )
     if lock:
-        statement = statement.with_for_update().execution_options(
-            populate_existing=True
-        )
+        statement = statement.with_for_update()
+    if lock or refresh:
+        statement = statement.execution_options(populate_existing=True)
     dataset = (await session.exec(statement)).first()
     assert_resource_visible(
         ctx, dataset, not_found_message="Training dataset not found"
@@ -491,8 +472,23 @@ async def preview_training_dataset(
         session,
         ctx,
         dataset_id,
-        columns=(PostTrainingDataset.sources, getattr(PostTrainingDataset, split)),
+        columns=(
+            PostTrainingDataset.sources,
+            PostTrainingDataset.latest_version_id,
+            getattr(PostTrainingDataset, split),
+        ),
     )
+    if dataset.latest_version_id is not None:
+        dataset = await _visible_training_dataset(
+            session, ctx, dataset_id, refresh=True
+        )
+        view = await resolve_version(session, dataset_id, None, dataset=dataset)
+        name = COLUMN_SPLITS[split]
+        return DatasetPreview(
+            total=view.row_count(name),
+            rows=await read_rows(view, name, offset=offset, limit=limit),
+            source=(view.source or {}).get(split),
+        )
     rows = getattr(dataset, split)
     return DatasetPreview(
         total=len(rows),
@@ -509,17 +505,39 @@ async def download_training_dataset(
     split: DatasetSplit = "rows",
 ) -> Response:
     dataset = await _visible_training_dataset(
-        session, ctx, dataset_id, columns=(getattr(PostTrainingDataset, split),)
+        session,
+        ctx,
+        dataset_id,
+        columns=(
+            PostTrainingDataset.latest_version_id,
+            getattr(PostTrainingDataset, split),
+        ),
     )
-    rows = getattr(dataset, split)
-    if not rows:
-        raise NotFoundException(message="Training dataset split is empty")
     split_name = {
         "rows": "training",
         "validation_rows": "validation",
         "evaluation_rows": "evaluation",
     }[split]
     filename = f"dataset-{dataset_id}-{split_name}.jsonl"
+    if dataset.latest_version_id is not None:
+        dataset = await _visible_training_dataset(
+            session, ctx, dataset_id, refresh=True
+        )
+        view = await resolve_version(session, dataset_id, None, dataset=dataset)
+        if not view.row_count(COLUMN_SPLITS[split]):
+            raise NotFoundException(message="Training dataset split is empty")
+        await session.rollback()
+        return StreamingResponse(
+            split_bytes(view, COLUMN_SPLITS[split]),
+            media_type="application/x-ndjson",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "private, no-store",
+            },
+        )
+    rows = getattr(dataset, split)
+    if not rows:
+        raise NotFoundException(message="Training dataset split is empty")
     return Response(
         content="".join(
             json.dumps(
@@ -584,6 +602,8 @@ async def create_training_dataset(
             message="A dataset source must belong to a non-empty split"
         )
     _check_dataset_source_overlap(payload)
+    if get_object_store() is not None:
+        return await _create_stored_dataset(payload, name, session, ctx)
     dataset = PostTrainingDataset(
         **payload.model_dump(mode="json", exclude={"name"}),
         name=name,
@@ -593,6 +613,49 @@ async def create_training_dataset(
         evaluation_row_count=len(payload.evaluation_rows),
     )
     return await _saved(session, dataset)
+
+
+async def _create_stored_dataset(
+    payload: PostTrainingDatasetCreate,
+    name: str,
+    session: SessionDep,
+    ctx: TenantContextDep,
+) -> PostTrainingDatasetPublic:
+    """Store submitted rows (including Hub imports) as version 1 in S3."""
+    document = payload.model_dump(mode="json", exclude={"name"})
+    work_dir = await run_in_threadpool(make_upload_dir)
+    try:
+        raw = await run_in_threadpool(
+            write_inline_splits,
+            {split: document[column] for split, column in SPLIT_COLUMNS.items()},
+            work_dir,
+        )
+        result = await ingest_upload(raw, work_dir)
+        dataset = PostTrainingDataset(
+            name=name,
+            owner_principal_id=ctx.current_principal_id,
+            row_count=0,
+            validation_row_count=0,
+            evaluation_row_count=0,
+            rows=[],
+            validation_rows=[],
+            evaluation_rows=[],
+        )
+        session.add(dataset)
+        await session.flush()
+        version = await add_version(
+            session,
+            dataset,
+            await store_ingested(dataset.id, result),
+            result.facts,
+            source=document.get("sources"),
+            created_by=ctx.current_principal_id,
+        )
+        await _saved(session, dataset)
+        await session.refresh(version)
+        return dataset_public(dataset, version)
+    finally:
+        await remove_upload_dir(work_dir)
 
 
 @router.patch("/datasets/{dataset_id}", response_model=PostTrainingDatasetPublic)
@@ -609,7 +672,10 @@ async def update_training_dataset(
         dataset.archived_at = datetime.now(timezone.utc)
     elif payload.archived is False:
         dataset.archived_at = None
-    return await _saved(session, dataset)
+    dataset = await _saved(session, dataset)
+    if dataset.latest_version_id is None:
+        return dataset
+    return (await dataset_publics(session, [dataset]))[0]
 
 
 @router.get("/jobs", response_model=list[PostTrainingJobPublic])
@@ -634,11 +700,23 @@ async def list_training_jobs(
     statement = (
         statement.order_by(col(PostTrainingJob.id).desc()).offset(offset).limit(limit)
     )
-    return (await session.exec(statement)).all()
+    return await _job_publics(session, list((await session.exec(statement)).all()))
+
+
+async def _job_publics(
+    session: SessionDep, jobs: list[PostTrainingJob]
+) -> list[PostTrainingJobPublic]:
+    numbers = await job_version_numbers(session, jobs)
+    publics = []
+    for job in jobs:
+        public = PostTrainingJobPublic.model_validate(job, from_attributes=True)
+        public.dataset_version = numbers.get(job.id)
+        publics.append(public)
+    return publics
 
 
 async def _job_resource_estimate(
-    session, ctx, cluster_id, payload, model, teacher, options, dataset, owner
+    session, ctx, cluster_id, payload, model, teacher, options, view, owner
 ):
     workers = []
     if payload.recipe in {"grpo", "agentic-grpo", "opd"} or model.startswith("/"):
@@ -654,11 +732,11 @@ async def _job_resource_estimate(
                 .order_by(Worker.id)
             )
         ).all()
-    rows, validation_rows = dataset.rows, dataset.validation_rows or []
     # Release the read transaction before Hub requests or CPU tokenizer work.
     for worker in workers:
         session.expunge(worker)
     await session.commit()
+    rows, validation_rows, total_rows = await sizing_rows(view)
     estimate = await compute_job_estimate(
         session,
         payload=payload,
@@ -668,6 +746,7 @@ async def _job_resource_estimate(
         workers=workers,
         rows=rows,
         validation_rows=validation_rows,
+        total_rows=total_rows,
         owner_id=owner,
         cluster_id=cluster_id,
     )
@@ -727,7 +806,10 @@ async def create_training_job(
     dataset = await require_active_training_dataset(
         session, ctx, payload.dataset_id, lock=not automatic
     )
-    _validate_job_dataset(payload.recipe, dataset.rows, dataset.validation_rows)
+    view = await resolve_version(
+        session, dataset.id, payload.dataset_version_id, dataset=dataset
+    )
+    check_recipe(view, payload.recipe)
     owner = ctx.current_principal_id or dataset.owner_principal_id
     cluster = await _target_cluster(session, ctx, payload.cluster_id, owner)
     name = payload.name.strip()
@@ -753,7 +835,7 @@ async def create_training_job(
             model,
             teacher,
             training_options,
-            dataset,
+            view,
             owner,
         )
         if payload.gpu_count > 1 and estimate.get("method") != "static_v1":
@@ -771,6 +853,7 @@ async def create_training_job(
         PostTrainingJob(
             name=name,
             dataset_id=payload.dataset_id,
+            dataset_version_id=view.version_id,
             cluster_id=cluster_id,
             owner_principal_id=owner,
             recipe=payload.recipe,
@@ -791,12 +874,16 @@ async def create_training_job(
 @router.get("/jobs/{job_id}", response_model=PostTrainingJobPublic)
 async def get_training_job(job_id: int, session: SessionDep, ctx: TenantContextDep):
     job = await _visible_job(session, ctx, job_id)
-    count = await session.scalar(
-        select(PostTrainingDataset.evaluation_row_count).where(
-            PostTrainingDataset.id == job.dataset_id
+    if job.dataset_version_id is None:
+        count = await session.scalar(
+            select(PostTrainingDataset.evaluation_row_count).where(
+                PostTrainingDataset.id == job.dataset_id
+            )
         )
-    )
-    public = PostTrainingJobPublic.model_validate(job, from_attributes=True)
+    else:
+        version = await session.get(PostTrainingDatasetVersion, job.dataset_version_id)
+        count = ((version.splits or {}).get("evaluation") or {}).get("row_count", 0)
+    public = (await _job_publics(session, [job]))[0]
     public.evaluation_row_count = count
     if job.state == "queued":
         public.queue_reason = await _queue_reason(session, job)
@@ -873,6 +960,12 @@ async def resume_training_job(job_id: int, session: SessionDep, ctx: TenantConte
         raise ConflictException(
             message="A stopped job with a committed checkpoint is required"
         )
+    if job.dataset_version_id is not None:
+        version = await session.get(PostTrainingDatasetVersion, job.dataset_version_id)
+        if version is None or version.state != "ready":
+            raise ConflictException(
+                message="The job's dataset version was deleted; it cannot resume"
+            )
     job.state = "queued"
     job.error = None
     job.error_category = None
@@ -1023,7 +1116,6 @@ def _job_assignments(job: PostTrainingJob) -> list[dict]:
 
 
 async def _claim_payload(session: SessionDep, job: PostTrainingJob) -> dict:
-    dataset = await session.get(PostTrainingDataset, job.dataset_id)
     assignments = _job_assignments(job)
     floors = [
         assignment["required_memory_gib"]
@@ -1038,11 +1130,9 @@ async def _claim_payload(session: SessionDep, job: PostTrainingJob) -> dict:
         "teacher_model_revision": _planned_revision(job, "teacher_weights"),
         # The Worker/runner contract enforces the frozen per-GPU floor.
         "min_gpu_memory_gib": job.min_gpu_memory_gib or max(floors, default=None),
-        "dataset": PostTrainingDatasetInput(
-            id=dataset.id,
-            rows=dataset.rows,
-            validation_rows=dataset.validation_rows,
-        ),
+        "dataset_version": (await job_version_numbers(session, [job])).get(job.id),
+        # Presigned URLs are signed again for every claim response.
+        "dataset": await training_dataset_payload(session, job),
     }
 
 

@@ -64,11 +64,14 @@ from gpustack.server.post_training_candidates import (
     candidate_root,
     case_digest,
     document_digest,
-    held_out_cases,
     maximum_cases,
     release_gate,
     score_cases,
     stage_adapter,
+)
+from gpustack.server.post_training_dataset_store import (
+    held_out_cases_for,
+    resolve_job_version,
 )
 from gpustack.server.post_training_evaluation import evaluation_page
 from gpustack.server.post_training_inference import worker_scoring_endpoint
@@ -418,7 +421,10 @@ async def _cases(
 ):
     dataset = await _record(session, PostTrainingDataset, job.dataset_id)
     dataset = _owner(dataset, job.owner_principal_id, "Training dataset")
-    return held_out_cases(dataset, recipe=job.recipe, minimum=minimum, maximum=maximum)
+    view = await resolve_job_version(session, job, dataset=dataset)
+    return await held_out_cases_for(
+        view, recipe=job.recipe, minimum=minimum, maximum=maximum
+    )
 
 
 def _assert_version(candidate: PostTrainingCandidate, expected: int) -> None:

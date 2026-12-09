@@ -668,6 +668,8 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
             default=get_gpustack_env('BENCHMARK_ARCHIVE_' + name.upper()),
         )
 
+    _add_post_training_storage_options(server_group)
+
     worker_group = parser_server.add_argument_group("Worker settings")
     worker_group.add_argument(
         "-s",
@@ -897,6 +899,93 @@ def load_config_from_yaml(yaml_file: str) -> Dict[str, Any]:
         return yaml.safe_load(file)
 
 
+def _flag_value(value: str) -> bool:
+    lowered = value.strip().lower()
+    if lowered in ("true", "1", "yes"):
+        return True
+    if lowered in ("false", "0", "no"):
+        return False
+    raise argparse.ArgumentTypeError("expected true or false")
+
+
+def _add_post_training_storage_options(group) -> None:
+    """Register the S3-compatible storage used by post-training dataset versions."""
+    group.add_argument(
+        "--post-training-s3-endpoint",
+        type=str,
+        help="S3-compatible endpoint URL (AWS S3, MinIO, SeaweedFS, ...) that stores "
+        "post-training dataset versions. Datasets stay inline in the database, "
+        "limited to 1 MiB, when unset.",
+        default=get_gpustack_env("POST_TRAINING_S3_ENDPOINT"),
+    )
+    group.add_argument(
+        "--post-training-s3-bucket",
+        type=str,
+        help="Bucket for post-training datasets. Required with "
+        "--post-training-s3-endpoint.",
+        default=get_gpustack_env("POST_TRAINING_S3_BUCKET"),
+    )
+    group.add_argument(
+        "--post-training-s3-region",
+        type=str,
+        help="Region used to sign S3 requests. The default is 'us-east-1'.",
+        default=get_gpustack_env("POST_TRAINING_S3_REGION"),
+    )
+    group.add_argument(
+        "--post-training-s3-access-key",
+        type=str,
+        help="S3 access key ID for post-training datasets.",
+        default=get_gpustack_env("POST_TRAINING_S3_ACCESS_KEY"),
+    )
+    group.add_argument(
+        "--post-training-s3-secret-key",
+        type=str,
+        help="S3 secret access key for post-training datasets. Prefer the "
+        "GPUSTACK_POST_TRAINING_S3_SECRET_KEY environment variable or the config "
+        "file: command lines are visible to other local users.",
+        default=get_gpustack_env("POST_TRAINING_S3_SECRET_KEY"),
+    )
+    group.add_argument(
+        "--post-training-s3-prefix",
+        type=str,
+        help="Key prefix for every post-training object. The default is "
+        "'gpustack/post-training'.",
+        default=get_gpustack_env("POST_TRAINING_S3_PREFIX"),
+    )
+    group.add_argument(
+        "--post-training-s3-addressing-style",
+        type=str,
+        choices=["path", "virtual"],
+        help="S3 addressing style. The default is 'path', which most "
+        "self-hosted S3-compatible stores require.",
+        default=get_gpustack_env("POST_TRAINING_S3_ADDRESSING_STYLE"),
+    )
+    group.add_argument(
+        "--post-training-s3-verify-tls",
+        nargs="?",
+        const=True,
+        type=_flag_value,
+        metavar="true|false",
+        help="Verify the S3 endpoint's TLS certificate. Enabled by default; pass "
+        "'false' only for a store with a self-signed certificate.",
+        default=get_gpustack_env_bool("POST_TRAINING_S3_VERIFY_TLS"),
+    )
+    group.add_argument(
+        "--post-training-s3-presign-expires-seconds",
+        type=int,
+        help="Lifetime in seconds of the presigned dataset URLs handed to "
+        "training Workers. The default is 3600.",
+        default=get_gpustack_env("POST_TRAINING_S3_PRESIGN_EXPIRES_SECONDS"),
+    )
+    group.add_argument(
+        "--post-training-dataset-max-bytes",
+        type=int,
+        help="Largest uploaded post-training dataset split in bytes when S3 "
+        "storage is enabled. The default is 1073741824 (1 GiB).",
+        default=get_gpustack_env("POST_TRAINING_DATASET_MAX_BYTES"),
+    )
+
+
 def parse_args(args: argparse.Namespace) -> Config:
     config_data = {}
     if args.config_file:
@@ -957,7 +1046,7 @@ def set_common_options(args, config_data: dict):
 
 def set_server_options(args, config_data: dict):
     for option in Config.model_fields:
-        if option.startswith('benchmark_archive_'):
+        if option.startswith(('benchmark_archive_', 'post_training_')):
             set_config_option(args, config_data, option)
     options = [
         "metrics_port",

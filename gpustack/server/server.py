@@ -53,6 +53,7 @@ from gpustack.server.post_training_eval_tasks import (
     evaluation_tasks_enabled,
 )
 from gpustack.server.post_training_lease import PostTrainingLeaseController
+from gpustack.server.object_store import check_object_store
 from gpustack.server.services import provision_bootstrap_admin_orgs
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
@@ -300,6 +301,8 @@ class Server:
 
         self._run_migrations()
         await self._prepare_data()
+        # Only warns, in the background: startup never waits on object storage.
+        self._create_async_task(check_object_store())
 
         self._validate_configured_model_catalog()
         # Validate the PD-mode catalog here rather than on first lookup: a

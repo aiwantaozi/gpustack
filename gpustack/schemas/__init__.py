@@ -103,6 +103,7 @@ from gpustack.schemas.resource_events import (  # noqa: F401  table registration
 from gpustack.schemas.common import PaginatedList
 from gpustack.schemas.post_training import (  # noqa: F401 table registration
     PostTrainingDataset,
+    PostTrainingDatasetVersion,
     PostTrainingJob,
     PostTrainingMetric,
 )

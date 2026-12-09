@@ -1,6 +1,6 @@
 import math
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Annotated, Literal, Optional
 
@@ -279,6 +279,110 @@ class PostTrainingDataset(SQLModel, BaseModelMixin, table=True):
     rows: list[dict] = Field(sa_column=Column(JSON, nullable=False))
     validation_rows: list[dict] = Field(sa_column=Column(JSON, nullable=False))
     evaluation_rows: list[dict] = Field(sa_column=Column(JSON, nullable=False))
+    # Newest ready version; ``None`` for an inline dataset read as virtual v1.
+    latest_version_id: Optional[int] = None
+
+
+DatasetStorage = Literal["s3", "inline"]
+DatasetVersionState = Literal["ready", "deleted"]
+DatasetVersionSplit = Literal["train", "validation", "evaluation"]
+DatasetTrainingSplit = Literal["train", "validation"]
+DATASET_VERSION_SPLITS: tuple[DatasetVersionSplit, ...] = (
+    "train",
+    "validation",
+    "evaluation",
+)
+# Version split names and the inline columns holding the same rows.
+SPLIT_COLUMNS: dict[str, DatasetSplit] = {
+    "train": "rows",
+    "validation": "validation_rows",
+    "evaluation": "evaluation_rows",
+}
+COLUMN_SPLITS: dict[str, DatasetVersionSplit] = {
+    column: split for split, column in SPLIT_COLUMNS.items()
+}
+
+
+class PostTrainingDatasetVersion(SQLModel, table=True):
+    """One immutable snapshot of a dataset's splits.
+
+    ``splits`` maps a split name to ``{"key", "sha256", "size_bytes",
+    "row_count"}``; an inline version has no ``key`` and reads the dataset's
+    row columns. ``facts`` holds per-recipe validation computed at upload.
+    """
+
+    __tablename__ = "post_training_dataset_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "dataset_id", "version", name="uq_post_training_dataset_version"
+        ),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    dataset_id: int = Field(foreign_key="post_training_datasets.id", index=True)
+    version: int
+    storage: str = Field(sa_column=Column(String(16), nullable=False))
+    state: str = Field(
+        default="ready", sa_column=Column(String(16), nullable=False, index=True)
+    )
+    splits: dict = Field(sa_column=Column(JSON, nullable=False))
+    facts: Optional[dict] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    source: Optional[dict] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    created_by: Optional[int] = Field(
+        default=None, foreign_key="principals.id", ondelete="SET NULL"
+    )
+    created_at: Optional[datetime] = Field(
+        default_factory=lambda: datetime.now(timezone.utc), sa_type=UTCDateTime
+    )
+
+
+class DatasetSplitPublic(BaseModel):
+    row_count: int
+    size_bytes: Optional[int] = None
+    sha256: Optional[str] = None
+
+
+class DatasetRecipeFact(BaseModel):
+    ok: bool
+    error: Optional[str] = InputField(None, exclude_if=lambda v: v is None)
+
+
+class DatasetVersionFacts(BaseModel):
+    recipes: dict[RecipeName, DatasetRecipeFact] = InputField(default_factory=dict)
+    max_chars: int = 0
+
+
+class PostTrainingDatasetVersionPublic(BaseModel):
+    # ``None`` for the virtual v1 of an inline dataset that has no version rows.
+    id: Optional[int] = None
+    dataset_id: int
+    version: int
+    storage: DatasetStorage
+    state: DatasetVersionState
+    splits: dict[DatasetVersionSplit, DatasetSplitPublic]
+    facts: Optional[DatasetVersionFacts] = None
+    source: Optional[dict] = None
+    created_by: Optional[int] = None
+    created_at: Optional[datetime] = None
+    latest: bool = False
+    # Training jobs pinned to this version, and those not yet finished.
+    job_count: int = 0
+    active_job_count: int = 0
+
+
+class DatasetVersionPreview(DatasetPreview):
+    version: int
+    split: DatasetVersionSplit
+    offset: int
+
+
+class PostTrainingStorage(BaseModel):
+    backend: DatasetStorage
+    max_bytes: int
 
 
 class PostTrainingDatasetPublic(BaseModel):
@@ -291,12 +395,53 @@ class PostTrainingDatasetPublic(BaseModel):
     archived_at: Optional[datetime] = None
 
     sources: Optional[dict[DatasetSplit, DatasetSource]] = None
+    latest_version_id: Optional[int] = None
+    latest_version: int = 1
+    storage: DatasetStorage = "inline"
+    splits: dict[DatasetVersionSplit, DatasetSplitPublic] = InputField(
+        default_factory=dict
+    )
+
+    @model_validator(mode="after")
+    def fill_inline_splits(self):
+        """Describe an inline dataset's splits from its stored row counts."""
+        if not self.splits and self.storage == "inline":
+            counts = (
+                ("train", self.row_count),
+                ("validation", self.validation_row_count),
+                ("evaluation", self.evaluation_row_count),
+            )
+            self.splits = {
+                split: DatasetSplitPublic(row_count=count)
+                for split, count in counts
+                if count
+            }
+        return self
 
 
 class PostTrainingDatasetInput(BaseModel):
     id: int
     rows: list[TrainingRecord]
     validation_rows: list[TrainingRecord]
+
+
+class DatasetSplitObject(BaseModel):
+    url: str
+    sha256: str
+    size_bytes: int
+    row_count: int
+
+
+class PostTrainingDatasetObjects(BaseModel):
+    """Training splits a Worker downloads from object storage before it starts.
+
+    The held-out evaluation split is never part of a training payload.
+    """
+
+    id: int
+    version: int
+    storage: Literal["s3"] = "s3"
+    splits: dict[DatasetTrainingSplit, DatasetSplitObject]
 
 
 class LoraTrainingOptions(BaseModel):
@@ -530,6 +675,8 @@ MAX_OOM_RETRY_LIMIT = 3
 class PostTrainingJobCreate(BaseModel):
     name: str = InputField(min_length=1, max_length=120)
     dataset_id: int = InputField(gt=0)
+    # Defaults to the dataset's newest ready version.
+    dataset_version_id: Optional[int] = InputField(None, gt=0)
     recipe: RecipeName
     model_id: Optional[str] = InputField(None, min_length=1, max_length=512)
     model_source: Optional[TrainingModelSource] = None
@@ -638,6 +785,10 @@ class PostTrainingJob(SQLModel, BaseModelMixin, table=True):
         default=None, foreign_key="clusters.id", ondelete="SET NULL", index=True
     )
     dataset_id: int = Field(foreign_key="post_training_datasets.id")
+    # Frozen dataset version; ``None`` reads the dataset's inline rows (v1).
+    dataset_version_id: Optional[int] = Field(
+        default=None, foreign_key="post_training_dataset_versions.id", index=True
+    )
     worker_id: Optional[int] = Field(
         default=None, foreign_key="workers.id", ondelete="SET NULL", index=True
     )
@@ -738,6 +889,9 @@ class PostTrainingJobPublic(BaseModel):
     id: int
     name: str
     dataset_id: int
+    dataset_version_id: Optional[int] = None
+    # Version number of the frozen dataset; inline rows are version 1.
+    dataset_version: Optional[int] = None
     evaluation_row_count: Optional[int] = None
     queue_reason: Optional[TrainingQueueReason] = None
     cluster_id: Optional[int]
@@ -831,7 +985,7 @@ class PostTrainingJobPublic(BaseModel):
 class PostTrainingClaim(PostTrainingJobPublic):
     model_revision: Optional[str] = None
     teacher_model_revision: Optional[str] = None
-    dataset: PostTrainingDatasetInput
+    dataset: PostTrainingDatasetObjects | PostTrainingDatasetInput
 
 
 class PostTrainingClaimRequest(BaseModel):

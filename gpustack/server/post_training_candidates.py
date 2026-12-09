@@ -254,21 +254,52 @@ def held_out_cases(
         One case per held-out row, in row order.
     """
     rows = dataset.evaluation_rows
-    upper = maximum_cases() if maximum is None else maximum
-    if len(rows) > upper and maximum is None:
-        raise InvalidException(
-            message=f"The held-out set has {len(rows)} rows, but one comparison "
-            f"scores at most {upper}. Reduce the held-out rows or raise "
-            "GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES"
-        )
-    if not minimum <= len(rows) <= upper:
-        raise InvalidException(
-            message=f"Provide {minimum} to {upper} held-out evaluation rows"
-        )
+    check_held_out_count(len(rows), minimum=minimum, maximum=maximum)
     seen = {
         _prompt_fingerprint(_without_completion(row["messages"]))
         for row in dataset.rows + dataset.validation_rows
     }
+    return parse_held_out_cases(rows, recipe, seen=seen)
+
+
+def check_held_out_count(
+    count: int, *, minimum: int = MINIMUM_CASES, maximum: int | None = None
+) -> int:
+    """Raise unless a held-out set's size fits one comparison; return the cap."""
+    upper = maximum_cases() if maximum is None else maximum
+    if count > upper and maximum is None:
+        raise InvalidException(
+            message=f"The held-out set has {count} rows, but one comparison "
+            f"scores at most {upper}. Reduce the held-out rows or raise "
+            "GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES"
+        )
+    if not minimum <= count <= upper:
+        raise InvalidException(
+            message=f"Provide {minimum} to {upper} held-out evaluation rows"
+        )
+    return upper
+
+
+def parse_held_out_cases(
+    rows: list[dict],
+    recipe: str | None = None,
+    *,
+    seen: set[str] | None = None,
+    repeated_row: int | None = None,
+) -> list[HeldOutCase]:
+    """Parse held-out rows whose count was already checked.
+
+    Args:
+        rows: Held-out rows in order.
+        recipe: Training recipe, which selects the default grading method.
+        seen: Prompt fingerprints of the training and validation rows.
+        repeated_row: 1-based held-out row known to repeat an earlier prompt,
+            as recorded when an object-stored version was uploaded.
+
+    Returns:
+        One case per held-out row, in row order.
+    """
+    seen = set(seen or ())
     cases = []
     for index, value in enumerate(rows, 1):
         row = TrainingRecord.model_validate(value).model_dump()
@@ -282,7 +313,7 @@ def held_out_cases(
                 message=f"Evaluation row {index} needs a user prompt"
             )
         fingerprint = _prompt_fingerprint(messages)
-        if fingerprint in seen:
+        if fingerprint in seen or index == repeated_row:
             raise InvalidException(
                 message=f"Evaluation row {index} repeats a prompt in one of the dataset splits"
             )

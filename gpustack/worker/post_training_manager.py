@@ -1,12 +1,15 @@
 """Run training attempts as short-lived workloads on an opted-in worker."""
 
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+import threading
+import time
+from dataclasses import dataclass, field
 from zipfile import ZIP_STORED, ZipFile
 from pathlib import Path
 
@@ -94,6 +97,182 @@ REPORT_STATE_FILE = "report-state.json"
 ERROR_FILE_LIMIT = 4096
 WORKLOAD_NAME = re.compile(r"^gpustack-training-(\d+)-(\d+)-(\d+)$")
 ATTEMPT_DIRECTORY = re.compile(r"^(?:attempt|scratch)-(\d+)$")
+JOB_FILE = "job.json"
+# Only these splits reach the trainer; the held-out evaluation split never does.
+DATASET_SPLITS = ("train", "validation")
+DATASET_SPLIT_FIELDS = ("sha256", "size_bytes", "row_count")
+DATASET_SHA256 = re.compile(r"^[a-f0-9]{64}$")
+DATASET_CHUNK_BYTES = 1024 * 1024
+DATASET_DOWNLOAD_TRIES = 3
+DATASET_RETRY_DELAY_SECONDS = 10
+DATASET_TIMEOUT_SECONDS = 60.0
+
+
+class DatasetInputError(ValueError):
+    """The dataset in the claim, or a downloaded split, is not usable."""
+
+
+class _DownloadCancelled(Exception):
+    """The attempt ended while its dataset was downloading."""
+
+
+@dataclass
+class _DatasetDownload:
+    """Download progress of one attempt's dataset splits.
+
+    Kept in memory: a Worker restart forgets the failure count, so an attempt
+    gets at most three more tries per restart, and files already verified on
+    disk are reused rather than downloaded again.
+    """
+
+    cancel: threading.Event = field(default_factory=threading.Event)
+    thread: threading.Thread | None = None
+    failures: int = 0
+    retry_at: float = 0.0
+    ready: bool = False
+    # (error_category, message) once the attempt must fail.
+    error: tuple[str, str] | None = None
+
+
+def _dataset_file(split: str) -> str:
+    return f"dataset-{split}.jsonl"
+
+
+def _dataset_timeout() -> float:
+    value = os.getenv("GPUSTACK_POST_TRAINING_DATASET_TIMEOUT_SECONDS")
+    try:
+        return max(1.0, float(value)) if value else DATASET_TIMEOUT_SECONDS
+    except ValueError:
+        return DATASET_TIMEOUT_SECONDS
+
+
+def _valid_split(meta) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    url, digest, size = meta.get("url"), meta.get("sha256"), meta.get("size_bytes")
+    return (
+        isinstance(url, str)
+        and url.startswith(("https://", "http://"))
+        and isinstance(digest, str)
+        and DATASET_SHA256.match(digest) is not None
+        and type(size) is int
+        and size >= 0
+    )
+
+
+def _dataset_splits(job, warn: bool = False) -> dict | None:
+    """Return the training splits to download, or None for inline rows."""
+    dataset = job.get("dataset")
+    splits = dataset.get("splits") if isinstance(dataset, dict) else None
+    if splits is None:
+        return None
+    if not isinstance(splits, dict) or "train" not in splits:
+        raise DatasetInputError("The dataset version has no train split.")
+    selected = {}
+    for name, meta in splits.items():
+        if name not in DATASET_SPLITS:
+            if warn:
+                logger.warning(
+                    "Ignoring the %s dataset split of training job %s; only "
+                    "training splits are downloaded",
+                    name,
+                    job.get("id"),
+                )
+            continue
+        if not _valid_split(meta):
+            raise DatasetInputError(f"The dataset {name} split is malformed.")
+        selected[name] = meta
+    return selected
+
+
+def _job_document(job, splits: dict | None) -> dict:
+    """The job as the trainer reads it: split files by path, never by URL.
+
+    The presigned URL is a credential and changes with every claim, so it is
+    neither written to disk nor part of the runner's input identity.
+    """
+    if splits is None:
+        return job
+    return {
+        **job,
+        "dataset": {
+            **job["dataset"],
+            "splits": {
+                name: {
+                    **{key: meta[key] for key in DATASET_SPLIT_FIELDS if key in meta},
+                    "path": _dataset_file(name),
+                }
+                for name, meta in splits.items()
+            },
+        },
+    }
+
+
+def _file_matches(path: Path, size: int, digest: str) -> bool:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+        return False
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(DATASET_CHUNK_BYTES), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest() == digest
+
+
+def _download_split(http, name: str, meta: dict, inputs: Path, cancel) -> None:
+    """Stream one split to ``inputs``, bounded by and verified against ``meta``.
+
+    Raises:
+        DatasetInputError: The content exceeds or does not match the metadata.
+        _DownloadCancelled: The attempt ended meanwhile.
+    """
+    target = inputs / _dataset_file(name)
+    size, digest = meta["size_bytes"], meta["sha256"]
+    if _file_matches(target, size, digest):
+        logger.info("Reusing the verified %s dataset split (%d bytes)", name, size)
+        return
+    started = time.monotonic()
+    partial = inputs / f".{target.name}.part"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    hasher, received = hashlib.sha256(), 0
+    try:
+        with (
+            os.fdopen(os.open(partial, flags, 0o600), "wb") as stream,
+            http.stream("GET", meta["url"]) as response,
+        ):
+            response.raise_for_status()
+            for chunk in response.iter_bytes(DATASET_CHUNK_BYTES):
+                if cancel.is_set():
+                    raise _DownloadCancelled()
+                received += len(chunk)
+                if received > size:
+                    raise DatasetInputError(
+                        f"The dataset {name} split is larger than its recorded size."
+                    )
+                hasher.update(chunk)
+                stream.write(chunk)
+        if received != size or hasher.hexdigest() != digest:
+            raise DatasetInputError(
+                f"The dataset {name} split does not match its checksum."
+            )
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
+    logger.info(
+        "Downloaded the %s dataset split (%d bytes) in %.1fs",
+        name,
+        size,
+        time.monotonic() - started,
+    )
+
+
+def _download_reason(exc: Exception) -> str:
+    """Describe a download failure without the URL that httpx messages carry."""
+    response = getattr(exc, "response", None)
+    if isinstance(exc, httpx.HTTPStatusError) and response is not None:
+        return f"HTTP {response.status_code}"
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return type(exc).__name__
 
 
 class TrainingDeviceError(RuntimeError):
@@ -368,6 +547,8 @@ class PostTrainingManager:
             "GPUSTACK_POST_TRAINING_IMAGE_VLLM", ""
         ).lower() in ("1", "true", "yes")
         self._directory = Path(config.data_dir) / "post-training"
+        # Dataset downloads by workload name; only the sync thread mutates it.
+        self._downloads: dict[str, _DatasetDownload] = {}
         self._tokenizer_preview = (
             TrainingTokenizerPreview(config, self._image, self._directory)
             if self._image
@@ -470,14 +651,23 @@ class PostTrainingManager:
             logger.exception("Could not delete training workload %s", paths.name)
         self._remove_attempt_files(paths)
 
-    @staticmethod
-    def _remove_attempt_files(paths: _AttemptPaths) -> None:
+    def _remove_attempt_files(self, paths: _AttemptPaths) -> None:
+        self._forget_download(paths.name)
         for directory in (paths.inputs, paths.scratch):
             if directory.is_dir() and not directory.is_symlink():
                 shutil.rmtree(directory, ignore_errors=True)
 
+    def _forget_download(self, name: str) -> None:
+        download = self._downloads.pop(name, None)
+        if download is not None:
+            download.cancel.set()
+
     def _remove_inactive(self, worker_id: int, attempts: list[dict]) -> None:
         active = {(int(job["id"]), int(job["attempt"])) for job in attempts}
+        for name in list(self._downloads):
+            match = WORKLOAD_NAME.match(name)
+            if match and (int(match.group(2)), int(match.group(3))) not in active:
+                self._forget_download(name)
         for workload in list_workloads(labels={"type": "post-training"}) or []:
             if (workload.labels or {}).get("type") != "post-training":
                 continue
@@ -515,7 +705,8 @@ class PostTrainingManager:
             self._report(client, worker.id, job, "cancelled", paths.output, logs=logs)
             return
         if workload is None:
-            if paths.inputs.exists():
+            # Inputs may hold dataset downloads; job.json marks a launch.
+            if (paths.inputs / JOB_FILE).exists():
                 self._report(
                     client,
                     worker.id,
@@ -526,8 +717,11 @@ class PostTrainingManager:
                     error_category="unknown",
                 )
                 return
+            splits = self._prepared_datasets(client, worker, job, paths)
+            if splits is False:
+                return
             try:
-                self._launch(worker, job, paths)
+                self._launch(worker, job, paths, splits)
             except Exception as exc:
                 logger.exception("Training workload launch failed")
                 # A timed-out creation request might still have started a container.
@@ -545,6 +739,8 @@ class PostTrainingManager:
                             else "executor"
                         ),
                     )
+            finally:
+                self._downloads.pop(paths.name, None)
             return
         if workload.state not in TERMINAL_WORKLOAD_STATES:
             self._report(
@@ -558,7 +754,95 @@ class PostTrainingManager:
             return
         self._finish(client, worker.id, job, workload, paths.name, paths.output)
 
-    def _launch(self, worker, job, paths: _AttemptPaths):
+    def _prepared_datasets(self, client, worker, job, paths: _AttemptPaths):
+        """Download the attempt's split files without blocking the sync loop.
+
+        Returns:
+            The verified splits, None for an inline dataset, or False while the
+            download is pending, will be retried, or has failed the attempt.
+        """
+        try:
+            splits = _dataset_splits(job, warn=paths.name not in self._downloads)
+        except DatasetInputError as exc:
+            self._report(
+                client,
+                worker.id,
+                job,
+                "failed",
+                paths.output,
+                error=str(exc),
+                error_category="input",
+            )
+            return False
+        if splits is None:
+            return None
+        download = self._downloads.setdefault(paths.name, _DatasetDownload())
+        if download.thread is not None and download.thread.is_alive():
+            return False
+        if download.ready:
+            return splits
+        if download.error is not None:
+            category, message = download.error
+            self._report(
+                client,
+                worker.id,
+                job,
+                "failed",
+                paths.output,
+                error=message,
+                error_category=category,
+            )
+            return False
+        if time.monotonic() < download.retry_at:
+            return False
+        paths.inputs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Each try uses this claim's URLs; a later claim renews expired ones.
+        download.thread = threading.Thread(
+            target=self._download_datasets,
+            args=(download, job, splits, paths.inputs),
+            name=f"{paths.name}-dataset",
+            daemon=True,
+        )
+        download.thread.start()
+        return False
+
+    @staticmethod
+    def _download_datasets(download: _DatasetDownload, job, splits, inputs) -> None:
+        attempt = f"attempt {job.get('attempt')} of training job {job.get('id')}"
+        try:
+            with httpx.Client(timeout=_dataset_timeout()) as http:
+                for name, meta in splits.items():
+                    if download.cancel.is_set():
+                        return
+                    _download_split(http, name, meta, inputs, download.cancel)
+            download.ready = not download.cancel.is_set()
+        except _DownloadCancelled:
+            return
+        except DatasetInputError as exc:
+            logger.warning("The dataset of %s is invalid: %s", attempt, exc)
+            download.error = ("input", str(exc))
+        except Exception as exc:
+            # Never log the exception itself: httpx messages include the URL.
+            download.failures += 1
+            reason = _download_reason(exc)
+            logger.warning(
+                "Could not download the dataset of %s (%s), try %d of %d",
+                attempt,
+                reason,
+                download.failures,
+                DATASET_DOWNLOAD_TRIES,
+            )
+            if download.failures >= DATASET_DOWNLOAD_TRIES:
+                category = "executor" if isinstance(exc, OSError) else "network"
+                download.error = (
+                    category,
+                    f"The training dataset could not be downloaded after "
+                    f"{download.failures} tries ({reason}).",
+                )
+            else:
+                download.retry_at = time.monotonic() + DATASET_RETRY_DELAY_SECONDS
+
+    def _launch(self, worker, job, paths: _AttemptPaths, splits=None):
         inputs, scratch, output = paths.inputs, paths.scratch, paths.output
         devices = _training_gpus(worker, job)
         pinned = bool(_gpu_assignments(job))
@@ -569,7 +853,7 @@ class PostTrainingManager:
             signature = calibration_device_signature(devices[0], image_digest)
             if signature:
                 job = {**job, "calibration_device_signature": signature}
-        inputs.mkdir(parents=True, mode=0o700)
+        inputs.mkdir(parents=True, exist_ok=True, mode=0o700)
         scratch.mkdir(exist_ok=True, mode=0o700)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
         for stale in (
@@ -579,8 +863,8 @@ class PostTrainingManager:
             "training.log",
         ):
             (output / stale).unlink(missing_ok=True)
-        config = inputs / "job.json"
-        config.write_text(json.dumps(job), encoding="utf-8")
+        config = inputs / JOB_FILE
+        config.write_text(json.dumps(_job_document(job, splits)), encoding="utf-8")
         config.chmod(0o600)
         cache = self._directory / "model-cache"
         cache.mkdir(exist_ok=True, mode=0o700)

@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
     field_validator,
     model_validator,
 )
@@ -180,6 +181,16 @@ class Config(WorkerConfig, BaseSettings):
         bin_dir: Directory to store additional binaries, e.g., versioned backend executables.
         benchmark_dir: Directory to store benchmark results.
         benchmark_max_duration_seconds: Max duration for a benchmark before timeout. Disabled when unset.
+        post_training_s3_endpoint: S3-compatible endpoint URL for post-training dataset versions. Datasets stay inline in the database when unset.
+        post_training_s3_bucket: Bucket for post-training datasets. Required with post_training_s3_endpoint.
+        post_training_s3_region: Region used to sign S3 requests.
+        post_training_s3_access_key: S3 access key ID.
+        post_training_s3_secret_key: S3 secret access key. Prefer GPUSTACK_POST_TRAINING_S3_SECRET_KEY or the config file over the command line.
+        post_training_s3_prefix: Key prefix for every post-training object.
+        post_training_s3_addressing_style: S3 addressing style, 'path' or 'virtual'.
+        post_training_s3_verify_tls: Verify the S3 endpoint's TLS certificate.
+        post_training_s3_presign_expires_seconds: Lifetime of presigned dataset URLs handed to training Workers.
+        post_training_dataset_max_bytes: Largest uploaded dataset split in bytes when S3 storage is enabled.
         pipx_path: Path to the pipx executable, used to install versioned backends.
         system_reserved: Reserved system resources.
         tools_download_base_url: Base URL to download dependency tools.
@@ -384,6 +395,22 @@ class Config(WorkerConfig, BaseSettings):
     benchmark_archive_max_concurrency: int = Field(default=2, ge=1, le=32)
     benchmark_archive_max_run_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
 
+    # S3-compatible object storage for post-training dataset versions. Without an
+    # endpoint, datasets stay inline in the database under the 1 MiB limit.
+    post_training_s3_endpoint: Optional[str] = None
+    post_training_s3_bucket: Optional[str] = None
+    post_training_s3_region: str = "us-east-1"
+    post_training_s3_access_key: Optional[str] = None
+    # Masked in repr and logs; read it only through ``get_secret_value``.
+    post_training_s3_secret_key: Optional[SecretStr] = None
+    post_training_s3_prefix: str = "gpustack/post-training"
+    post_training_s3_addressing_style: Literal["path", "virtual"] = "path"
+    post_training_s3_verify_tls: bool = True
+    post_training_s3_presign_expires_seconds: int = Field(
+        default=3600, ge=60, le=7 * 24 * 3600
+    )
+    post_training_dataset_max_bytes: int = Field(default=1024**3, ge=1)
+
     # Server-wide default for the GPUStack Operator image. Cluster-level
     # ``k8s_options.operator_image`` overrides this when set.
     operator_image: str = f"gpustack/gpustack-operator:{__operator_version__}"
@@ -523,6 +550,24 @@ class Config(WorkerConfig, BaseSettings):
                     f'Invalid CIDR network "{cidr}" in trusted_proxy_cidrs.'
                 )
         return value
+
+    @model_validator(mode="after")
+    def check_post_training_s3(self):
+        if self.post_training_s3_endpoint is not None:
+            self.post_training_s3_endpoint = self.post_training_s3_endpoint.strip()
+            if not self.post_training_s3_endpoint:
+                self.post_training_s3_endpoint = None
+        if self.post_training_s3_endpoint is None:
+            return self
+        if validators.url(self.post_training_s3_endpoint) is not True:
+            raise ValueError("post_training_s3_endpoint must be an http(s) URL")
+        if not (self.post_training_s3_bucket or "").strip():
+            raise ValueError(
+                "post_training_s3_bucket is required with post_training_s3_endpoint"
+            )
+        self.post_training_s3_bucket = self.post_training_s3_bucket.strip()
+        self.post_training_s3_prefix = self.post_training_s3_prefix.strip("/")
+        return self
 
     @model_validator(mode="after")
     def check_all(self):  # noqa: C901

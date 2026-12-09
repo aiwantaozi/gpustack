@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import pytest
@@ -9,6 +10,7 @@ from training_job import (
     dataset_records,
     format_row,
     input_key,
+    iter_dataset_records,
     job_gpu_count,
     load_job,
     resolve_options,
@@ -319,3 +321,136 @@ def test_input_key_ignores_gpu_count_but_not_options():
     assert input_key(base, options) == input_key(moved, resolve_options(moved))
     changed = job(training_options={"seed": 2})
     assert input_key(base, options) != input_key(changed, resolve_options(changed))
+
+
+def split_job(tmp_path, rows, recipe="sft-lora", name="train", **meta):
+    """Write ``rows`` as a JSONL split file beside a job that names it."""
+    lines = [row if isinstance(row, str) else json.dumps(row) for row in rows]
+    data = ("\n".join(lines) + "\n").encode("utf-8")
+    (tmp_path / f"dataset-{name}.jsonl").write_bytes(data)
+    split = {
+        "path": f"dataset-{name}.jsonl",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+        "row_count": len(rows),
+        **meta,
+    }
+    document = job(recipe)
+    document["dataset"] = {
+        "id": 3,
+        "version": 2,
+        "storage": "s3",
+        "splits": {name: split},
+    }
+    return document
+
+
+def test_split_files_are_read_and_converted(tmp_path):
+    document = split_job(tmp_path, [SFT_ROW, "", SFT_ROW])
+    validation = split_job(tmp_path, [SFT_ROW], name="validation")
+    document["dataset"]["splits"]["validation"] = validation["dataset"]["splits"][
+        "validation"
+    ]
+    loaded, options = load_job(write_job(tmp_path, document))
+    train = list(iter_dataset_records(loaded, options, "train"))
+    assert train == [{"messages": SFT_ROW["messages"]}] * 2
+    assert len(list(iter_dataset_records(loaded, options, "validation"))) == 1
+    # The resolved location stays out of the input identity.
+    moved = tmp_path / "attempt-2"
+    moved.mkdir()
+    for name in ("dataset-train.jsonl", "dataset-validation.jsonl"):
+        (moved / name).write_bytes((tmp_path / name).read_bytes())
+    again, _ = load_job(write_job(moved, document))
+    assert input_key(loaded, options) == input_key(again, options)
+
+
+def test_split_file_checksum_is_verified(tmp_path):
+    document = split_job(tmp_path, [SFT_ROW])
+    (tmp_path / "dataset-train.jsonl").write_text(
+        json.dumps({**SFT_ROW, "x": 1}) + "\n"
+    )
+    with pytest.raises(TrainingInputError, match="checksum"):
+        load_job(write_job(tmp_path, document))
+
+
+def test_split_file_change_after_validation_is_detected(tmp_path):
+    loaded, options = load_job(write_job(tmp_path, split_job(tmp_path, [SFT_ROW])))
+    (tmp_path / "dataset-train.jsonl").write_text(json.dumps(SFT_ROW) + "\n\n")
+    with pytest.raises(TrainingInputError, match="checksum"):
+        list(iter_dataset_records(loaded, options, "train"))
+
+
+@pytest.mark.parametrize(
+    "value", ["../dataset-train.jsonl", "/etc/passwd", "", "sub/../../x", None]
+)
+def test_split_path_must_stay_inside_the_job_directory(tmp_path, value):
+    inner = tmp_path / "inputs"
+    inner.mkdir()
+    document = split_job(tmp_path, [SFT_ROW])
+    document["dataset"]["splits"]["train"]["path"] = value
+    with pytest.raises(TrainingInputError, match="inside the job directory"):
+        load_job(write_job(inner, document))
+
+
+def test_split_symlink_out_of_the_job_directory_is_rejected(tmp_path):
+    inner = tmp_path / "inputs"
+    inner.mkdir()
+    document = split_job(tmp_path, [SFT_ROW])
+    (inner / "dataset-train.jsonl").symlink_to(tmp_path / "dataset-train.jsonl")
+    with pytest.raises(TrainingInputError, match="inside the job directory"):
+        load_job(write_job(inner, document))
+
+
+@pytest.mark.parametrize(
+    "line, message",
+    [
+        ('{"messages": "SECRET-LINE"', "line 2 is not valid JSON"),
+        (
+            json.dumps({"messages": [{"role": "user", "content": "SECRET-LINE"}]}),
+            "line 2: SFT requires a user prompt",
+        ),
+    ],
+)
+def test_bad_split_lines_name_the_line_without_content(tmp_path, line, message):
+    document = split_job(tmp_path, [SFT_ROW, line])
+    with pytest.raises(TrainingInputError) as raised:
+        load_job(write_job(tmp_path, document))
+    assert f"Dataset train {message}" in str(raised.value)
+    assert "SECRET-LINE" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "dataset, message",
+    [
+        ({"splits": {"validation": {}}}, "no train split"),
+        ({"splits": []}, "no train split"),
+        ({}, "dataset is empty"),
+    ],
+)
+def test_dataset_needs_splits_or_rows(tmp_path, dataset, message):
+    document = job()
+    document["dataset"] = dataset
+    with pytest.raises(TrainingInputError, match=message):
+        load_job(write_job(tmp_path, document))
+
+
+def test_empty_split_file_is_an_empty_dataset(tmp_path):
+    document = split_job(tmp_path, [""])
+    with pytest.raises(TrainingInputError, match="dataset is empty"):
+        load_job(write_job(tmp_path, document))
+
+
+def test_evaluation_split_is_never_read(tmp_path):
+    document = split_job(tmp_path, [SFT_ROW])
+    document["dataset"]["splits"]["evaluation"] = {"path": "../held-out.jsonl"}
+    loaded, options = load_job(write_job(tmp_path, document))
+    assert len(list(iter_dataset_records(loaded, options, "train"))) == 1
+
+
+def test_agentic_split_records_carry_row_task_ids(tmp_path):
+    row = {**PROMPT_ROW, "facts": {"sum": "4"}}
+    loaded, options = load_job(
+        write_job(tmp_path, split_job(tmp_path, [row, "", row], "agentic-grpo"))
+    )
+    records = iter_dataset_records(loaded, options, "train")
+    assert [record["task_id"] for record in records] == ["train:0", "train:1"]

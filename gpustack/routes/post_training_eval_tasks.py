@@ -45,6 +45,7 @@ from gpustack.schemas.post_training_eval_tasks import (
     PostTrainingEvaluationTask,
 )
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.post_training_dataset_store import require_ready, resolve_version
 from gpustack.server import post_training_eval_tasks as evaluations
 from gpustack.server.post_training_eval_tasks import (
     add_cases,
@@ -132,7 +133,7 @@ async def create_evaluation(
         targets = source.targets
         ctx = replace(ctx, current_principal_id=source.owner_principal_id)
     else:
-        cases = await _custom_cases(payload, session, ctx)
+        cases = await _custom_cases(payload, session, ctx, config)
         targets = []
         for model_id in (payload.model_id, payload.baseline_model_id):
             if model_id is not None:
@@ -165,13 +166,20 @@ async def create_evaluation(
 
 
 async def _custom_cases(
-    payload: EvaluationTaskCreate, session: SessionDep, ctx: TenantContextDep
+    payload: EvaluationTaskCreate,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    config: dict,
 ):
     if payload.dataset_id is not None:
         dataset = await require_active_training_dataset(
             session, ctx, payload.dataset_id
         )
-        return custom_cases(dataset, payload)
+        view = await resolve_version(session, dataset.id, None, dataset=dataset)
+        require_ready(view)
+        # Recorded so deleting this version waits for the evaluation.
+        config["dataset_version_id"] = view.version_id
+        return await custom_cases(view, payload)
     return None
 
 
@@ -360,6 +368,7 @@ async def _stream_case_evidence(
         "task_id": task.id,
         "source_task_id": task.config.get("source_task_id"),
         "dataset_id": dataset_id,
+        "dataset_version_id": task.config.get("dataset_version_id"),
         "dataset_split": "evaluation_rows" if dataset_id is not None else None,
     }
     rows = await session.stream(

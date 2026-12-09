@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import random
+from contextlib import aclosing
 from collections import Counter, defaultdict
 from math import ceil, isfinite
 from time import perf_counter
@@ -23,7 +24,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
 )
 from gpustack.api.tenant import TenantContext
-from gpustack.schemas.post_training import PostTrainingDataset, TrainingRecord
+from gpustack.schemas.post_training import TrainingRecord
 from gpustack.schemas.post_training_eval_tasks import (
     EvaluationJudge,
     EvaluationJudgePreview,
@@ -49,6 +50,7 @@ from gpustack.server.post_training_candidates import (
     _grade_numeric,
     _without_completion,
 )
+from gpustack.server.post_training_dataset_store import DatasetVersionView, iter_rows
 from gpustack.server.post_training_eval_stats import (
     DEFAULT_BOOTSTRAP_SEED,
     compare_paired_scores,
@@ -67,6 +69,8 @@ _JUDGE_DEPLOYMENT_UNAVAILABLE = "Pinned judge deployment changed or is unavailab
 _ERROR_KINDS = ("timeout", "inference_error", "unscored", "judge_error")
 # Instruction-weighted metrics do not decompose into per-prompt pairs.
 _INSTRUCTION_PREFIX = "instruction_level_"
+# Held-out rows one custom evaluation may sample.
+MAX_CUSTOM_CASES = 1000
 
 
 def record_evaluation_log(
@@ -104,14 +108,38 @@ def selected_benchmark_versions(benchmark_ids: list[str]) -> dict[str, str]:
     return {suite: catalog[suite] for suite in benchmark_ids}
 
 
-def custom_cases(
-    dataset: PostTrainingDataset, config: EvaluationTaskCreate
+async def _selected_rows(view: DatasetVersionView, selected: list[int]) -> dict:
+    wanted, rows = set(selected), {}
+    async with aclosing(iter_rows(view, "evaluation")) as stream:
+        index = 0
+        async for row in stream:
+            if index in wanted:
+                rows[index] = row
+            index += 1
+            if index > selected[-1]:
+                break
+    return rows
+
+
+async def custom_cases(
+    view: DatasetVersionView, config: EvaluationTaskCreate
 ) -> list[dict]:
-    if not dataset.evaluation_rows:
+    """Sample a version's held-out rows into evaluation cases.
+
+    Only the sampled rows are kept while the split streams by, and a sample
+    larger than ``MAX_CUSTOM_CASES`` rows is refused.
+    """
+    total = view.row_count("evaluation")
+    if not total:
         raise InvalidException(message="The dataset has no held-out evaluation rows")
-    rows = dataset.evaluation_rows
-    count = ceil(len(rows) * config.sample_percent / 100)
-    selected = sorted(random.Random(config.seed).sample(range(len(rows)), count))
+    count = ceil(total * config.sample_percent / 100)
+    if count > MAX_CUSTOM_CASES:
+        raise InvalidException(
+            message=f"One evaluation samples at most {MAX_CUSTOM_CASES} held-out "
+            "rows; lower sample_percent"
+        )
+    selected = sorted(random.Random(config.seed).sample(range(total), count))
+    rows = await _selected_rows(view, selected)
     cases = []
     for index in selected:
         row = TrainingRecord.model_validate(rows[index])
@@ -128,7 +156,7 @@ def custom_cases(
             _case_inputs({}, scorer, expected, index + 1)
         cases.append(
             {
-                "id": f"dataset-{dataset.id}:{index + 1}",
+                "id": f"dataset-{view.dataset_id}:{index + 1}",
                 "suite": row.group or "custom",
                 "messages": messages,
                 "reference": expected,

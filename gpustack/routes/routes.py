@@ -57,6 +57,7 @@ from gpustack.routes import (
     prometheus,
     post_training,
     post_training_candidates,
+    post_training_datasets,
     post_training_deployment,
     post_training_eval_tasks,
     post_training_tokenizer_preview,
@@ -466,6 +467,11 @@ worker_client_router.include_router(
 admin_routers = [
     {
         "router": post_training.router,
+        "prefix": "/post-training",
+        "tags": ["Post-training"],
+    },
+    {
+        "router": post_training_datasets.router,
         "prefix": "/post-training",
         "tags": ["Post-training"],
     },

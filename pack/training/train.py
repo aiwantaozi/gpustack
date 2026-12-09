@@ -46,8 +46,8 @@ from swift_command import (
 )
 from training_job import (
     assigned_gpus,
-    dataset_records,
     input_key,
+    iter_dataset_records,
     job_gpu_count,
     load_job,
     normalized_uuid,
@@ -291,12 +291,13 @@ def load_manifest(output: Path, job, options) -> Dict[str, Any]:
 def write_datasets(job, options, directory: Path) -> Tuple[Path, Optional[Path]]:
     directory.mkdir(parents=True, exist_ok=True)
     train = directory / "train.jsonl"
-    write_jsonl(train, dataset_records(job, options, "rows", "train"))
-    validation_records = dataset_records(job, options, "validation_rows", "validation")
-    if not validation_records:
-        return train, None
+    # Records stream from the split file or rows straight to disk, so a large
+    # dataset never sits in memory whole.
+    write_jsonl(train, iter_dataset_records(job, options, "train"))
     validation = directory / "validation.jsonl"
-    write_jsonl(validation, validation_records)
+    if not write_jsonl(validation, iter_dataset_records(job, options, "validation")):
+        validation.unlink()
+        return train, None
     return train, validation
 
 

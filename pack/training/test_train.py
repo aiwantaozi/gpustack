@@ -504,3 +504,30 @@ def test_runner_errors_keep_their_category():
     error = TrainingInputError("bad option")
     assert error.category == "input"
     assert RunnerError("x", "network").category == "network"
+
+
+def test_split_file_job_streams_records_to_the_executor(harness):
+    import hashlib
+
+    row = sft_job()["dataset"]["rows"][0]
+    data = (json.dumps(row) + "\n").encode() * 3
+    (harness.root / "dataset-train.jsonl").write_bytes(data)
+    split = {
+        "path": "dataset-train.jsonl",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+        "row_count": 3,
+    }
+    seen = {}
+
+    def capture(executor):
+        command = harness.calls[0].command
+        dataset = Path(command[command.index("--dataset") + 1])
+        seen["train"] = dataset.read_text(encoding="utf-8").splitlines()
+        seen["validation"] = (dataset.parent / "validation.jsonl").exists()
+
+    harness.on_run = capture
+    job = sft_job(dataset={"storage": "s3", "splits": {"train": split}})
+    assert harness.main(job) == 0
+    assert [json.loads(line) for line in seen["train"]] == [row] * 3
+    assert seen["validation"] is False

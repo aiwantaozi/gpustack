@@ -142,11 +142,14 @@ async def compute_job_estimate(
     validation_rows,
     owner_id,
     cluster_id,
+    total_rows=None,
 ):
     """Estimate the per-GPU memory floor of a job, or explain why it cannot.
 
     A missing or incompatible estimator, or options outside its profile,
     produce an ``unavailable`` estimate instead of blocking job creation.
+    ``rows`` and ``validation_rows`` may be a sample of a larger dataset whose
+    size is ``total_rows``.
     """
     try:
         calculate = estimator_api()
@@ -177,6 +180,7 @@ async def compute_job_estimate(
         validation_rows,
         workers,
         model_revision=revision,
+        total_rows=total_rows,
     )
     observations = await collect_training_observations(
         session,

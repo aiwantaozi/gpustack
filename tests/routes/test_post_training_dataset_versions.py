@@ -28,6 +28,7 @@ from gpustack.schemas.post_training import (
     PostTrainingDatasetVersion,
     PostTrainingJob,
     PostTrainingJobCreate,
+    PostTrainingOutput,
 )
 from gpustack.schemas.post_training_eval_tasks import (
     EvaluationTaskCreate,
@@ -48,6 +49,7 @@ _TABLES = [
     PostTrainingDataset.__table__,
     PostTrainingDatasetVersion.__table__,
     PostTrainingJob.__table__,
+    PostTrainingOutput.__table__,
     PostTrainingEvaluationTask.__table__,
 ]
 

@@ -228,6 +228,26 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_BENCHMARK_DATASET_SHAREGPT_PATH` | `dataset_name` が `ShareGPT` の場合、ベンチマークコンテナーが使用する ShareGPT データセットのパス。デフォルトのイメージに同梱されています。 | `/workspace/benchmark-runner/sharegpt_data/ShareGPT_V3_unfiltered_cleaned_split.json` | ワーカー |
 | `GPUSTACK_BENCHMARK_REQUEST_TIMEOUT`       | 各ベンチマークリクエストのタイムアウト（秒）。 | `3600`                                                                                | ワーカー |
 
+### 事後学習の評価と候補モデルの比較 { #post-training-evaluation-and-candidate-comparison }
+
+これらの変数は各サーバーレプリカで設定します。事後学習を有効にすると、各レプリカで評価ランナーが起動し、評価キューと候補モデル比較キューを共有します。
+
+| 変数 | 説明 | デフォルト |
+| -------- | ----------- | ------- |
+| `GPUSTACK_POST_TRAINING_EVAL_RUNNER_SLOTS` | ランナーごとに同時に実行する評価と比較の数。 | `4` |
+| `GPUSTACK_POST_TRAINING_EVAL_MAX_RUNNING_PER_OWNER` | 全レプリカを通じて、所有者ごとに同時に実行できる評価と比較の数。`0` に設定すると無制限になります。 | `2` |
+| `GPUSTACK_POST_TRAINING_EVAL_LEASE_SECONDS` | リースの有効期間（秒）。最小値は 30 です。 | `120` |
+| `GPUSTACK_POST_TRAINING_EVAL_RUNNER_POLL_SECONDS` | ランナーに空きスロットがある場合にキューをポーリングする間隔（秒）。 | `2` |
+| `GPUSTACK_POST_TRAINING_SCORER_PROCESSES` | ランナーごとの採点プロセス数。 | CPU コア数（上限は `2`、取得できない場合は `1`） |
+| `GPUSTACK_POST_TRAINING_SCORER_MEMORY_MB` | Linux での採点プロセスごとのアドレス空間上限（MiB）。 | `2048` |
+| `GPUSTACK_POST_TRAINING_SCORER_TIMEOUT_SECONDS` | 採点リクエストを割り当ててからの制限時間（秒）。 | `10` |
+| `GPUSTACK_POST_TRAINING_SCORER_MAX_CALLS` | 採点プロセスを置き換えるまでに処理する呼び出し数。 | `1000` |
+| `GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES` | 1 回の比較に使用するホールドアウトケース数の上限。 | `1000` |
+| `GPUSTACK_POST_TRAINING_COMPARE_CONCURRENCY` | 1 回の比較で同時に処理できるリクエスト数の上限。 | `4` |
+| `GPUSTACK_POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS` | リクエストごとの最小読み取りタイムアウト（秒）。生成トークンの上限が高い場合は延長されます。 | `45` |
+
+`GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS` は非推奨であり、設定しても無視されます。候補モデル比較は非同期で実行され、リクエストごとにタイムアウトが適用されます。
+
 ### モデルデプロイ設定 { #model-deployment-configuration }
 
 !!! note

@@ -796,15 +796,11 @@ POST_TRAINING_GATE_MAX_INVALID_RATIO = min(
     1.0,
     max(0.0, float(os.getenv("GPUSTACK_POST_TRAINING_GATE_MAX_INVALID_RATIO", 0.1))),
 )
-# Held-out comparison runs inside the HTTP request: these bound its size and
-# wall-clock time. A run over the total budget fails with an explicit error
-# instead of producing a partial comparison.
+# Held-out comparisons run in batches. GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS
+# is deprecated and ignored.
 POST_TRAINING_COMPARE_MAX_CASES = max(
-    1, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES", 200))
+    1, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES", 1000))
 )
-POST_TRAINING_COMPARE_TIMEOUT_SECONDS = max(
-    10, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS", 180))
-)  # in seconds
 POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS = max(
     1, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS", 45))
 )  # in seconds
@@ -814,6 +810,20 @@ POST_TRAINING_COMPARE_CONCURRENCY = max(
 # Generation budget for free-text and JSON held-out answers.
 POST_TRAINING_COMPARE_MAX_TOKENS = max(
     16, int(os.getenv("GPUSTACK_POST_TRAINING_COMPARE_MAX_TOKENS", 512))
+)
+
+# Shared evaluation and candidate comparison queues.
+POST_TRAINING_EVAL_RUNNER_SLOTS = max(
+    1, int(os.getenv("GPUSTACK_POST_TRAINING_EVAL_RUNNER_SLOTS", 4))
+)
+POST_TRAINING_EVAL_MAX_RUNNING_PER_OWNER = max(
+    0, int(os.getenv("GPUSTACK_POST_TRAINING_EVAL_MAX_RUNNING_PER_OWNER", 2))
+)
+POST_TRAINING_EVAL_LEASE_SECONDS = max(
+    30, int(os.getenv("GPUSTACK_POST_TRAINING_EVAL_LEASE_SECONDS", 120))
+)
+POST_TRAINING_EVAL_RUNNER_POLL_SECONDS = max(
+    0.1, float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_RUNNER_POLL_SECONDS", 2))
 )
 
 # Standalone post-training evaluation inference. Completions stream, so a long
@@ -852,4 +862,24 @@ POST_TRAINING_EVAL_RETRIES = min(
 # evaluation to count as complete; below it the summary is marked incomplete.
 POST_TRAINING_EVAL_MIN_COVERAGE = min(
     1.0, max(0.0, float(os.getenv("GPUSTACK_POST_TRAINING_EVAL_MIN_COVERAGE", 0.9)))
+)
+
+# Per-runner scoring pool and per-process resource budgets. Symbolic scoring
+# needs a deadline of at least four seconds.
+POST_TRAINING_SCORER_PROCESSES = max(
+    1,
+    int(
+        os.getenv(
+            "GPUSTACK_POST_TRAINING_SCORER_PROCESSES", min(2, os.cpu_count() or 1)
+        )
+    ),
+)
+POST_TRAINING_SCORER_MEMORY_MB = max(
+    1, int(os.getenv("GPUSTACK_POST_TRAINING_SCORER_MEMORY_MB", 2048))
+)
+POST_TRAINING_SCORER_TIMEOUT_SECONDS = max(
+    4.0, float(os.getenv("GPUSTACK_POST_TRAINING_SCORER_TIMEOUT_SECONDS", 10))
+)
+POST_TRAINING_SCORER_MAX_CALLS = max(
+    1, int(os.getenv("GPUSTACK_POST_TRAINING_SCORER_MAX_CALLS", 1000))
 )

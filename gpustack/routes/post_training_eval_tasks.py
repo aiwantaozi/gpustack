@@ -227,6 +227,8 @@ async def cancel_evaluation(task_id: int, session: SessionDep, ctx: TenantContex
         )
     task.state = "cancelled"
     task.run_token = None
+    task.runner_id = None
+    task.lease_expires_at = None
     record_evaluation_log(
         session,
         task.id,

@@ -1,5 +1,7 @@
 """Create a dedicated vLLM deployment from a completed training attempt."""
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends
 from sqlmodel import col, select
 from starlette.concurrency import run_in_threadpool
@@ -12,7 +14,6 @@ from gpustack.api.exceptions import (
 from gpustack.policies.worker_filters.label_matching_filter import label_matching
 from gpustack.routes import models
 from gpustack.routes.post_training import (
-    _archive_path,
     _require_enabled,
     _require_user,
     _visible_job,
@@ -43,6 +44,7 @@ from gpustack.server.post_training_candidates import (
     candidate_root,
     stage_adapter,
 )
+from gpustack.server.post_training_outputs import training_artifact_archive
 from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.lora_model_source import lora_route_name_for
 
@@ -103,13 +105,19 @@ def _require_mounted_base(job: PostTrainingJob) -> None:
         ) from exc
 
 
-def _stage_deployment_adapter(job: PostTrainingJob, *, publish: bool) -> StagedAdapter:
+def _adapter_root() -> Path:
     root = candidate_root()
     if root is None or not root.is_dir():
         raise ConflictException(
             message="Configure the shared adapter mount on the Server before deploying."
         )
-    archive = _archive_path(job)
+    return root
+
+
+def _stage_deployment_adapter(
+    job: PostTrainingJob, archive: Path, *, publish: bool
+) -> StagedAdapter:
+    root = _adapter_root()
     if archive.is_symlink() or not archive.is_file():
         raise ConflictException(
             message="The current attempt's artifact archive is missing."
@@ -156,7 +164,12 @@ async def _deployment_artifact(
             message="The training cluster has no ready Worker labeled "
             f"{CANDIDATE_WORKER_LABEL}=enabled for the shared model and adapter mounts."
         )
-    return await run_in_threadpool(_stage_deployment_adapter, job, publish=publish)
+    await run_in_threadpool(_adapter_root)
+    # Reads the stored artifact into the server cache when it is not there yet.
+    archive = await training_artifact_archive(session, job)
+    return await run_in_threadpool(
+        _stage_deployment_adapter, job, archive, publish=publish
+    )
 
 
 async def _route_gate(

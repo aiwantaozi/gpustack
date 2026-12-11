@@ -13,6 +13,7 @@ from pydantic import (
     model_validator,
 )
 from sqlalchemy import (
+    BigInteger,
     Column,
     Double,
     Index,
@@ -885,6 +886,150 @@ class PostTrainingMetric(SQLModel, table=True):
     value: float = Field(sa_column=Column(Double, nullable=False))
 
 
+OutputKind = Literal["checkpoint", "artifact"]
+OutputState = Literal["uploading", "ready"]
+OUTPUT_FILE_LIMIT = 1000
+OUTPUT_PATH_LENGTH = 512
+# S3 allows at most 10000 parts in one multipart upload.
+OUTPUT_MAX_PARTS = 10000
+
+
+class PostTrainingOutput(SQLModel, table=True):
+    """A checkpoint or trained artifact a Worker stored in S3-compatible storage.
+
+    ``files`` lists ``{"path", "size_bytes", "sha256"}`` relative to
+    ``key_prefix``; the object key of a file is ``{key_prefix}/{path}``.
+    ``multipart`` maps a path to the upload id of a multipart upload that is
+    still in flight. Only ``ready`` rows are read by consumers.
+    """
+
+    __tablename__ = "post_training_outputs"
+    __table_args__ = (
+        Index("ix_post_training_outputs_job_kind_state", "job_id", "kind", "state"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    job_id: int = Field(
+        foreign_key="post_training_jobs.id", ondelete="CASCADE", index=True
+    )
+    attempt: int
+    # The uploading Worker; kept after the Worker is deleted, so no foreign key.
+    worker_id: Optional[int] = None
+    kind: str = Field(sa_column=Column(String(16), nullable=False))
+    name: str = Field(sa_column=Column(String(256), nullable=False))
+    step: Optional[int] = None
+    state: str = Field(
+        default="uploading", sa_column=Column(String(16), nullable=False)
+    )
+    storage: str = Field(default="s3", sa_column=Column(String(16), nullable=False))
+    key_prefix: str = Field(default="", sa_column=Column(String(512), nullable=False))
+    files: list[dict] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    multipart: Optional[dict] = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True))
+    )
+    size_bytes: int = Field(default=0, sa_column=Column(BigInteger, nullable=False))
+    manifest_sha256: Optional[str] = Field(default=None, sa_column=Column(String(64)))
+    created_at: Optional[datetime] = Field(
+        default_factory=lambda: datetime.now(timezone.utc), sa_type=UTCDateTime
+    )
+    completed_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+
+
+class OutputFileManifest(BaseModel):
+    path: str = InputField(min_length=1, max_length=OUTPUT_PATH_LENGTH)
+    size_bytes: int = InputField(ge=0)
+    sha256: str = InputField(pattern=r"^[0-9a-f]{64}$")
+
+
+class PostTrainingOutputRegister(BaseModel):
+    worker_id: int = InputField(gt=0)
+    job_id: int = InputField(gt=0)
+    attempt: int = InputField(gt=0)
+    kind: OutputKind
+    name: str = InputField(min_length=1, max_length=256)
+    step: Optional[int] = InputField(None, ge=1)
+    files: list[OutputFileManifest] = InputField(
+        min_length=1, max_length=OUTPUT_FILE_LIMIT
+    )
+
+
+class OutputUploadPart(BaseModel):
+    number: int
+    url: str
+
+
+class OutputFileUpload(BaseModel):
+    """How a Worker uploads one file: one presigned PUT, or presigned parts.
+
+    The URLs are credentials: never log or persist them.
+    """
+
+    path: str
+    method: Literal["PUT", "MULTIPART"]
+    url: Optional[str] = InputField(None, exclude_if=lambda value: value is None)
+    part_size: Optional[int] = InputField(None, exclude_if=lambda value: value is None)
+    parts: Optional[list[OutputUploadPart]] = InputField(
+        None, exclude_if=lambda value: value is None
+    )
+
+
+class PostTrainingOutputUploads(BaseModel):
+    id: int
+    uploads: list[OutputFileUpload]
+
+
+class OutputPartEtags(BaseModel):
+    path: str = InputField(min_length=1, max_length=OUTPUT_PATH_LENGTH)
+    etags: list[Annotated[str, InputField(min_length=1, max_length=256)]] = InputField(
+        min_length=1, max_length=OUTPUT_MAX_PARTS
+    )
+
+
+class PostTrainingOutputComplete(BaseModel):
+    worker_id: int = InputField(gt=0)
+    job_id: int = InputField(gt=0)
+    attempt: int = InputField(gt=0)
+    parts: list[OutputPartEtags] = InputField(
+        default_factory=list, max_length=OUTPUT_FILE_LIMIT
+    )
+
+
+class PostTrainingOutputPublic(BaseModel):
+    id: int
+    attempt: int
+    kind: OutputKind
+    name: str
+    step: Optional[int] = None
+    state: OutputState
+    storage: Literal["s3"] = "s3"
+    size_bytes: int
+    file_count: int
+    manifest_sha256: Optional[str] = None
+    # The job's resume checkpoint, or the artifact of its succeeded attempt.
+    current: bool = False
+    created_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+
+
+class CheckpointSourceFile(OutputFileManifest):
+    url: str
+
+
+class PostTrainingCheckpointSource(BaseModel):
+    """The stored checkpoint a claimed attempt resumes from.
+
+    URLs are presigned again for every claim and must never be persisted.
+    """
+
+    output_id: int
+    name: str
+    step: Optional[int] = None
+    manifest_sha256: Optional[str] = None
+    files: list[CheckpointSourceFile]
+
+
 class PostTrainingJobPublic(BaseModel):
     id: int
     name: str
@@ -986,6 +1131,9 @@ class PostTrainingClaim(PostTrainingJobPublic):
     model_revision: Optional[str] = None
     teacher_model_revision: Optional[str] = None
     dataset: PostTrainingDatasetObjects | PostTrainingDatasetInput
+    # "s3" when checkpoints and the artifact go to shared object storage.
+    output_storage: Optional[Literal["s3"]] = None
+    checkpoint_source: Optional[PostTrainingCheckpointSource] = None
 
 
 class PostTrainingClaimRequest(BaseModel):

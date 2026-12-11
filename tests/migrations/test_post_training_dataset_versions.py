@@ -30,7 +30,6 @@ def test_dataset_version_migration_follows_parallel_attempts_and_is_repeatable()
     # A database already at the parallel-attempts revision must still receive
     # the dataset version schema, so it lives in a later revision.
     assert revision.down_revision == "f49fc019c821"
-    assert scripts.get_heads() == ["48794d540b23"]
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as connection:

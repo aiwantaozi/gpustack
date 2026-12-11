@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zipfile import ZipFile
@@ -7,6 +8,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -16,8 +18,9 @@ from gpustack.api.exceptions import (
     ConflictException,
     InvalidException,
     NotFoundException,
+    register_handlers,
 )
-from gpustack.api.tenant import TenantContext
+from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.gateway.utils import router_header_key
 from gpustack.routes import post_training_candidates as routes
 from gpustack.schemas.clusters import Cluster
@@ -29,12 +32,17 @@ from gpustack.schemas.post_training import PostTrainingDataset, PostTrainingJob
 from gpustack.schemas.post_training_candidates import (
     CandidateBind,
     CandidateCompare,
+    CandidateComparisonCancel,
     CandidateComparisonPublic,
     CandidateRouteChange,
     PostTrainingCandidate,
+    PostTrainingCandidateComparison,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.server import post_training_candidates as service
+from gpustack.server import post_training_outputs as outputs
+from gpustack.server import post_training_candidate_comparisons as comparisons
+from gpustack.server.db import get_session
 from gpustack.server.lora_model_routes import create_lora_model_routes
 from gpustack.server.post_training_candidates import (
     MINIMUM_CASES,
@@ -42,6 +50,11 @@ from gpustack.server.post_training_candidates import (
     held_out_cases,
     matches_reference,
     stage_adapter,
+)
+from gpustack.server.post_training_eval_lease import (
+    ClaimableWork,
+    EvaluationInterrupted,
+    claim_lease,
 )
 
 _SNAPSHOT = "/models/fixture"
@@ -125,7 +138,7 @@ def test_exact_and_json_scoring():
 
 @pytest_asyncio.fixture
 async def workflow(tmp_path, monkeypatch):
-    engine = create_async_engine("sqlite+aiosqlite://")
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'candidate.db'}")
     tables = (
         Principal,
         Cluster,
@@ -137,6 +150,7 @@ async def workflow(tmp_path, monkeypatch):
         ModelRouteTarget,
         ModelProvider,
         PostTrainingCandidate,
+        PostTrainingCandidateComparison,
     )
     async with engine.begin() as conn:
         for table in tables:
@@ -153,18 +167,22 @@ async def workflow(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "GPUSTACK_POST_TRAINING_CANDIDATE_ROOT", str(tmp_path / "shared")
     )
-    monkeypatch.setattr(routes, "_archive_path", lambda job: archive)
+    monkeypatch.setattr(outputs, "artifact_archive_path", lambda job: archive)
     # The comparison service uses the Worker proxy. Simulate deterministic model outputs
     # here while exercising the deployment and route transaction against real SQL tables.
-    monkeypatch.setattr(
-        routes,
-        "_runtime",
-        AsyncMock(
-            side_effect=lambda session, cluster, model, **_: SimpleNamespace(
-                generation=f"running-{model.id}"
-            )
-        ),
+    runtime = AsyncMock(
+        side_effect=lambda session, cluster, model, **_: SimpleNamespace(
+            generation=f"running-{model.id}"
+        )
     )
+    monkeypatch.setattr(comparisons, "_runtime", runtime)
+    monkeypatch.setattr(routes, "_runtime", runtime)
+    monkeypatch.setattr(
+        comparisons,
+        "async_session",
+        lambda: AsyncSession(engine, expire_on_commit=False),
+    )
+    monkeypatch.setattr(envs, "POST_TRAINING_COMPARE_CONCURRENCY", _HELD_OUT)
     monkeypatch.setattr(routes.model_routes, "_notify_ai_proxy_models", AsyncMock())
     monkeypatch.setattr(routes.model_routes, "_refresh_route_lb_mode", AsyncMock())
     async with AsyncSession(engine, expire_on_commit=False) as session:
@@ -227,6 +245,336 @@ def _change(view):
     return CandidateRouteChange(version=view.version, route_version=view.route_version)
 
 
+async def _claim(run_id, *, runner="test-runner", seconds=0):
+    async with comparisons.async_session() as session:
+        run = await session.get(PostTrainingCandidateComparison, run_id)
+        now = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        claim = await claim_lease(
+            session,
+            ClaimableWork(
+                PostTrainingCandidateComparison, run_id, run.state, run.run_token
+            ),
+            runner,
+            now,
+            120,
+        )
+        await session.commit()
+        return claim
+
+
+async def _score_comparison(session, ctx, stage, version):
+    queued = await routes.compare_candidate(
+        4, CandidateCompare(stage=stage, version=version), session, ctx
+    )
+    run, lease = await _claim(queued.comparison_run.id)
+    await comparisons.CandidateComparisonExecutor(AsyncMock()).execute(run, lease)
+    return await routes.get_candidate(4, session, ctx)
+
+
+@pytest.mark.asyncio
+async def test_compare_enqueues_over_http(workflow, monkeypatch):
+    session, ctx = workflow
+    view = await routes.bind_candidate(
+        4, CandidateBind(baseline_model_id=10, route_target_id=30), session, ctx
+    )
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(routes.router, prefix="/post-training")
+    app.dependency_overrides.update(
+        {
+            get_session: lambda: session,
+            get_tenant_context: lambda: ctx,
+            routes._require_enabled: lambda: None,
+            routes._require_user: lambda: None,
+        }
+    )
+    score = AsyncMock(return_value=[])
+    monkeypatch.setattr(comparisons, "score_cases", score)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        path = "/post-training/jobs/4/candidate"
+        response = await client.post(
+            path + "/compare", json={"stage": "baseline", "version": view.version}
+        )
+        assert response.status_code == 202
+        queued = response.json()
+        run = queued["comparison_run"]
+        assert queued["version"] == view.version
+        assert not queued["baseline_evaluated"]
+        assert not queued["can_publish"] and not queued["can_rollback"]
+        assert (run["stage"], run["state"]) == ("baseline", "queued")
+        assert (run["completed_cases"], run["case_count"]) == (0, _HELD_OUT)
+        score.assert_not_called()
+        assert (await client.get(path)).json()["comparison_run"] == run
+        duplicate = await client.post(
+            path + "/compare", json={"stage": "baseline", "version": view.version}
+        )
+        assert duplicate.status_code == 409
+        cancelled = await client.post(
+            path + "/compare/cancel", json={"version": view.version}
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["comparison_run"]["state"] == "cancelled"
+        assert cancelled.json()["version"] == view.version
+        inactive = await client.post(
+            path + "/compare/cancel", json={"version": view.version}
+        )
+        assert inactive.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_comparison_submissions_queue_only_one_run(workflow):
+    session, ctx = workflow
+    view = await routes.bind_candidate(
+        4, CandidateBind(baseline_model_id=10, route_target_id=30), session, ctx
+    )
+
+    async def queue():
+        async with comparisons.async_session() as other_session:
+            return await routes.compare_candidate(
+                4,
+                CandidateCompare(stage="baseline", version=view.version),
+                other_session,
+                ctx,
+            )
+
+    results = await asyncio.gather(queue(), queue(), return_exceptions=True)
+    accepted = [item for item in results if not isinstance(item, Exception)]
+    conflicts = [item for item in results if isinstance(item, ConflictException)]
+    assert len(accepted) == len(conflicts) == 1
+    assert accepted[0].comparison_run.state == "queued"
+
+
+@pytest.mark.parametrize("action", ["publish", "rollback"])
+@pytest.mark.parametrize("version_offset", [0, 1])
+@pytest.mark.asyncio
+async def test_active_comparison_blocks_route_changes(workflow, action, version_offset):
+    session, ctx = workflow
+    view = await routes.bind_candidate(
+        4, CandidateBind(baseline_model_id=10, route_target_id=30), session, ctx
+    )
+    view = await routes.compare_candidate(
+        4, CandidateCompare(stage="baseline", version=view.version), session, ctx
+    )
+    assert not view.can_publish and not view.can_rollback
+    assert view.blocker == "候选对比正在运行"
+    route_change = getattr(routes, f"{action}_candidate")
+    payload = _change(view)
+    payload.version += version_offset
+    with pytest.raises(ConflictException) as error:
+        await route_change(4, payload, session, ctx)
+    assert error.value.message == view.blocker
+    assert error.value.details["blocker"] == view.blocker
+
+
+@pytest.mark.asyncio
+async def test_active_comparison_cancellation_fences_the_runner(workflow):
+    session, ctx = workflow
+    bind = CandidateBind(baseline_model_id=10, route_target_id=30)
+    bound = await routes.bind_candidate(4, bind, session, ctx)
+    queued = await routes.compare_candidate(
+        4, CandidateCompare(stage="baseline", version=bound.version), session, ctx
+    )
+    run, lease = await _claim(queued.comparison_run.id)
+    view = await routes.cancel_candidate_comparison(
+        4, CandidateComparisonCancel(version=bound.version), session, ctx
+    )
+    assert view.version == bound.version
+    assert view.comparison_run.state == "cancelled"
+    assert view.comparison_run.id == run.id
+    with pytest.raises(EvaluationInterrupted):
+        await comparisons.CandidateComparisonExecutor(AsyncMock()).execute(run, lease)
+    async with comparisons.async_session() as inspection:
+        stored = await inspection.get(PostTrainingCandidateComparison, run.id)
+        assert stored.run_token is None and stored.lease_expires_at is None
+        assert stored.results == [] and stored.generation is None
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+@pytest.mark.asyncio
+async def test_duplicate_bind_preserves_an_active_comparison(workflow, state):
+    session, ctx = workflow
+    payload = CandidateBind(baseline_model_id=10, route_target_id=30)
+    bound = await routes.bind_candidate(4, payload, session, ctx)
+    queued = await routes.compare_candidate(
+        4, CandidateCompare(stage="baseline", version=bound.version), session, ctx
+    )
+    run_id = queued.comparison_run.id
+    run_token = None
+    if state == "running":
+        _, lease = await _claim(run_id)
+        run_token = lease.run_token
+
+    with pytest.raises(ConflictException) as error:
+        await routes.bind_candidate(4, payload, session, ctx)
+    assert error.value.message == "This training job already has a candidate"
+    await session.rollback()
+
+    view = await routes.get_candidate(4, session, ctx)
+    assert (view.id, view.model_id, view.version) == (
+        bound.id,
+        bound.model_id,
+        bound.version,
+    )
+    assert (view.comparison_run.id, view.comparison_run.state) == (run_id, state)
+    run = await session.get(PostTrainingCandidateComparison, run_id)
+    assert run.run_token == run_token
+
+
+@pytest.mark.asyncio
+async def test_run_checkpoints_resume_and_store_the_same_evidence(
+    workflow, monkeypatch
+):
+    session, ctx = workflow
+    first_row = _row("Held-out prompt 0") | {"critical": True}
+    dataset = await session.get(PostTrainingDataset, 3)
+    dataset.evaluation_rows = [first_row, *dataset.evaluation_rows[1:]]
+    await session.commit()
+    bound = await routes.bind_candidate(
+        4, CandidateBind(baseline_model_id=10, route_target_id=30), session, ctx
+    )
+    queued = await routes.compare_candidate(
+        4, CandidateCompare(stage="baseline", version=bound.version), session, ctx
+    )
+    run, lease = await _claim(queued.comparison_run.id)
+    comparison = comparisons.CandidateComparisonExecutor(AsyncMock())
+    monkeypatch.setattr(envs, "POST_TRAINING_COMPARE_CONCURRENCY", 5)
+    second_batch = asyncio.Event()
+    resume_stale = asyncio.Event()
+    completed_prompts = []
+
+    async def score(runtime, cases, sandbox):
+        return [dict(output=case.messages[-1]["content"], valid=True) for case in cases]
+
+    async def score_with_pause(runtime, cases, sandbox):
+        if completed_prompts:
+            second_batch.set()
+            await resume_stale.wait()
+        reports = await score(runtime, cases, sandbox)
+        completed_prompts.extend(item["output"] for item in reports)
+        return reports
+
+    monkeypatch.setattr(comparisons, "score_cases", score_with_pause)
+    old_runner = asyncio.create_task(comparison.execute(run, lease))
+    try:
+        await asyncio.wait_for(second_batch.wait(), timeout=5)
+        view = await routes.get_candidate(4, session, ctx)
+        assert view.comparison_run.completed_cases == len(completed_prompts) == 5
+        assert view.version == queued.version
+        assert not view.baseline_evaluated
+        recovered, new_lease = await _claim(run.id, runner="takeover", seconds=121)
+    finally:
+        resume_stale.set()
+    with pytest.raises(EvaluationInterrupted):
+        await old_runner
+    monkeypatch.setattr(comparisons, "score_cases", score)
+    await comparison.execute(recovered, new_lease)
+    view = await routes.get_candidate(4, session, ctx)
+    assert view.comparison_run.state == "succeeded"
+    assert view.comparison_run.completed_cases == _HELD_OUT
+    assert view.version == bound.version + 1
+    baseline = await session.get(Model, bound.baseline_model_id)
+    candidate = await session.get(PostTrainingCandidate, bound.id)
+    updated = await session.get(
+        PostTrainingCandidateComparison, run.id, populate_existing=True
+    )
+    expected_results = [
+        {"output": f"Held-out prompt {index}", "valid": True}
+        for index in range(_HELD_OUT)
+    ]
+    assert candidate.baseline_evidence == {
+        "case_digest": run.case_digest,
+        "model_version": comparisons._model_version(baseline),
+        "generation": f"running-{baseline.id}",
+        "results": expected_results,
+        "critical_cases": [1],
+    }
+    assert candidate.compared_by == ctx.user.id
+    assert updated.results == expected_results
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "generation",
+        "case_digest",
+        "candidate_version",
+        "served_model",
+        "job_attempt",
+        "job_state",
+        "candidate_state",
+        "runtime_unready",
+    ],
+)
+@pytest.mark.asyncio
+async def test_comparison_fails_when_inputs_change_during_scoring(
+    workflow, monkeypatch, change
+):
+    session, ctx = workflow
+    bound = await routes.bind_candidate(
+        4, CandidateBind(baseline_model_id=10, route_target_id=30), session, ctx
+    )
+    queued = await routes.compare_candidate(
+        4, CandidateCompare(stage="baseline", version=bound.version), session, ctx
+    )
+    run, lease = await _claim(queued.comparison_run.id)
+    monkeypatch.setattr(envs, "POST_TRAINING_COMPARE_CONCURRENCY", 5)
+
+    async def change_during_batch(runtime, cases, sandbox):
+        if change == "served_model":
+            raise service.ServedModelMismatch()
+        if change == "generation":
+            comparisons._runtime.side_effect = None
+            comparisons._runtime.return_value = SimpleNamespace(generation="restarted")
+        elif change == "runtime_unready":
+            comparisons._runtime.side_effect = None
+            comparisons._runtime.return_value = None
+        elif change == "case_digest":
+            dataset = await session.get(PostTrainingDataset, 3)
+            dataset.evaluation_rows = [
+                _row("Replaced prompt"),
+                *dataset.evaluation_rows[1:],
+            ]
+            await session.commit()
+        elif change == "candidate_version":
+            candidate = await session.get(PostTrainingCandidate, bound.id)
+            candidate.version += 1
+            await session.commit()
+        elif change == "candidate_state":
+            candidate = await session.get(PostTrainingCandidate, bound.id)
+            candidate.state = "rolled_back"
+            await session.commit()
+        else:
+            job = await session.get(PostTrainingJob, 4)
+            if change == "job_state":
+                job.state = "running"
+            else:
+                job.attempt += 1
+            await session.commit()
+        return [dict(output="2", valid=True) for _ in cases]
+
+    score = AsyncMock(side_effect=change_during_batch)
+    monkeypatch.setattr(comparisons, "score_cases", score)
+    await comparisons.CandidateComparisonExecutor(AsyncMock()).execute(run, lease)
+    view = await routes.get_candidate(4, session, ctx)
+    assert view.comparison_run.state == "failed"
+    expected = {
+        "generation": "changed during scoring",
+        "case_digest": "changed during scoring",
+        "candidate_version": "Candidate changed",
+        "served_model": "unexpected served model",
+        "job_attempt": "The candidate is no longer bound to the completed attempt",
+        "job_state": "The candidate is no longer bound to the completed attempt",
+        "candidate_state": "This candidate can no longer be scored",
+        "runtime_unready": "Wait for the baseline inference deployment to be ready",
+    }
+    assert expected[change] in view.comparison_run.error
+    assert view.comparison_run.completed_cases == (0 if change == "served_model" else 5)
+    assert not view.baseline_evaluated
+    score.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("candidate_passes", [True, False])
 async def test_bind_compare_promote_and_restore_route(
@@ -267,7 +615,7 @@ async def test_bind_compare_promote_and_restore_route(
         else list(report)
     )
     monkeypatch.setattr(
-        routes, "score_cases", AsyncMock(side_effect=[report, candidate_report])
+        comparisons, "score_cases", AsyncMock(side_effect=[report, candidate_report])
     )
     with pytest.raises(ConflictException) as error:
         await routes.compare_candidate(
@@ -275,13 +623,9 @@ async def test_bind_compare_promote_and_restore_route(
         )
     assert 'Score the current baseline' in error.value.message
     await session.rollback()
-    view = await routes.compare_candidate(
-        4, CandidateCompare(stage="baseline", version=1), session, ctx
-    )
+    view = await _score_comparison(session, ctx, "baseline", 1)
     assert view.baseline_evaluated and view.version == 2 and view.comparison is None
-    view = await routes.compare_candidate(
-        4, CandidateCompare(stage="candidate", version=2), session, ctx
-    )
+    view = await _score_comparison(session, ctx, "candidate", 2)
     assert view.state == "evaluated" and view.comparison.evaluated == _HELD_OUT
     assert view.comparison.paired == _HELD_OUT
     if not candidate_passes:
@@ -340,6 +684,29 @@ async def test_candidate_does_not_cross_tenant_scope(workflow):
 
 
 @pytest.mark.asyncio
+async def test_comparison_run_is_visible_only_with_its_job(workflow):
+    session, ctx = workflow
+    view = await routes.bind_candidate(
+        4, CandidateBind(baseline_model_id=10, route_target_id=30), session, ctx
+    )
+    payload = CandidateCompare(stage="baseline", version=view.version)
+    view = await routes.compare_candidate(4, payload, session, ctx)
+    ctx.current_principal_id = 2
+    with pytest.raises(NotFoundException):
+        await routes.compare_candidate(4, payload, session, ctx)
+    with pytest.raises(NotFoundException):
+        await routes.cancel_candidate_comparison(
+            4, CandidateComparisonCancel(version=view.version), session, ctx
+        )
+    with pytest.raises(NotFoundException):
+        await routes.get_candidate(4, session, ctx)
+    ctx.current_principal_id = 1
+    assert (
+        await routes.get_candidate(4, session, ctx)
+    ).comparison_run.state == "queued"
+
+
+@pytest.mark.asyncio
 async def test_worker_scoring_sends_only_the_prompt_and_rejects_wrong_model(
     monkeypatch,
 ):
@@ -371,15 +738,15 @@ async def test_worker_scoring_sends_only_the_prompt_and_rejects_wrong_model(
             transport=httpx.MockTransport(request_handler), **kwargs
         ),
     )
-    [report] = await service.score_cases(runtime, [case])
+    [report] = await service.score_cases(runtime, [case], AsyncMock())
     assert (report["output"], report["correct"], report["method"]) == (
         "2",
         True,
         "text",
     )
     assert report["latency_ms"] >= 0
-    with pytest.raises(ConflictException):
-        await service.score_cases(runtime, [case])
+    with pytest.raises(service.ServedModelMismatch):
+        await service.score_cases(runtime, [case], AsyncMock())
 
 
 def _paired(*, both=0, neither=0, b=0, c=0, invalid=0):
@@ -536,18 +903,12 @@ async def test_publish_requires_the_latest_comparison_to_pass(workflow, monkeypa
     baseline, improved = _paired(both=_HELD_OUT - 12, c=12)
     _, tied = _paired(both=_HELD_OUT - 12, neither=12)
     monkeypatch.setattr(
-        routes, "score_cases", AsyncMock(side_effect=[baseline, improved, tied])
+        comparisons, "score_cases", AsyncMock(side_effect=[baseline, improved, tied])
     )
-    view = await routes.compare_candidate(
-        4, CandidateCompare(stage="baseline", version=view.version), session, ctx
-    )
-    view = await routes.compare_candidate(
-        4, CandidateCompare(stage="candidate", version=view.version), session, ctx
-    )
+    view = await _score_comparison(session, ctx, "baseline", view.version)
+    view = await _score_comparison(session, ctx, "candidate", view.version)
     assert view.comparison.passed and view.can_publish
-    view = await routes.compare_candidate(
-        4, CandidateCompare(stage="candidate", version=view.version), session, ctx
-    )
+    view = await _score_comparison(session, ctx, "candidate", view.version)
     assert not view.comparison.passed and not view.can_publish
     with pytest.raises(ConflictException) as error:
         await routes.publish_candidate(4, _change(view), session, ctx)
@@ -608,7 +969,7 @@ async def test_one_failed_case_is_unscored_without_voiding_the_comparison(
         )
 
     _transport(monkeypatch, handler)
-    reports = await service.score_cases(runtime, cases)
+    reports = await service.score_cases(runtime, cases, AsyncMock())
     assert [report["valid"] for report in reports] == [True, False, False, False]
     assert [report.get("error") for report in reports] == [
         None,
@@ -621,19 +982,34 @@ async def test_one_failed_case_is_unscored_without_voiding_the_comparison(
 
 
 @pytest.mark.asyncio
-async def test_comparison_over_its_time_budget_fails_explicitly(monkeypatch):
+async def test_comparison_uses_request_timeouts_without_a_total_budget(monkeypatch):
     runtime = _scoring_runtime()
     cases = [service.HeldOutCase(_row("Slow question")["messages"], "2")]
 
     async def handler(request: httpx.Request):
-        await asyncio.sleep(5)
+        await asyncio.sleep(0.02)
+        timeouts = request.extensions["timeout"]
+        assert timeouts["connect"] == 30.0
+        assert timeouts["read"] == 513.0
+        return httpx.Response(
+            200,
+            json={
+                "model": runtime.served_name,
+                "choices": [{"message": {"content": "2"}}],
+            },
+        )
 
-    monkeypatch.setattr(envs, "POST_TRAINING_COMPARE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setenv("GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS", "1")
+    monkeypatch.setattr(
+        envs, "POST_TRAINING_COMPARE_TIMEOUT_SECONDS", 0.001, raising=False
+    )
+    monkeypatch.setattr(envs, "POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS", 45)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_BASE", 1.0)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_PER_TOKEN", 1.0)
+    monkeypatch.setattr(envs, "POST_TRAINING_EVAL_TIMEOUT_MAX", 600.0)
     _transport(monkeypatch, handler)
-    with pytest.raises(ConflictException) as error:
-        await service.score_cases(runtime, cases)
-    assert "0.05s limit after scoring 0 of 1 cases" in error.value.message
-    assert "GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS" in error.value.message
+    [report] = await service.score_cases(runtime, cases, AsyncMock())
+    assert report["valid"] and report["correct"]
 
 
 def test_held_out_set_over_the_comparison_limit_is_rejected(monkeypatch):

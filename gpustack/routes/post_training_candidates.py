@@ -1,11 +1,9 @@
 """Isolated deployment, held-out scoring and explicit route promotion."""
 
 import sys
-from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
-from sqlmodel import col, select
+from fastapi import APIRouter, Depends, Query, status
 from starlette.concurrency import run_in_threadpool
 
 from gpustack import envs
@@ -18,7 +16,6 @@ from gpustack.api.exceptions import (
 from gpustack.api.tenant import assert_resource_visible
 from gpustack.routes import model_routes, models
 from gpustack.routes.post_training import (
-    _archive_path,
     _require_enabled,
     _require_user,
     _visible_job,
@@ -30,106 +27,66 @@ from gpustack.schemas.model_routes import (
     ModelRouteTarget,
     ModelRouteTargetUpdateItem,
 )
-from gpustack.schemas.models import (
-    BackendEnum,
-    Model,
-    ModelConfigSnapshot,
-    ModelCreate,
-    ModelInstance,
-    ModelInstanceLaunchIdentity,
-    SourceEnum,
-    get_backend,
-)
-from gpustack.schemas.post_training import PostTrainingDataset, PostTrainingJob
+from gpustack.schemas.models import Model, ModelCreate, SourceEnum
+from gpustack.schemas.post_training import PostTrainingJob
 from gpustack.schemas.post_training_candidates import (
     CandidateBind,
     CandidateCompare,
+    CandidateComparisonCancel,
+    CandidateComparisonRunPublic,
     CandidateEvaluationPublic,
     CandidateGateThresholds,
     EvaluationOutcome,
     CandidatePublic,
     CandidateRouteChange,
     PostTrainingCandidate,
+    PostTrainingCandidateComparison,
 )
-from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.post_training_candidate_comparisons import (
+    COMPARISON_ACTIVE,
+    _MODEL_CONFIG,
+    _assert_train_attempt,
+    _assert_version,
+    _candidate,
+    _cases,
+    _get_models,
+    _has_candidate_routes,
+    _is_base_target,
+    _lora_name,
+    _model_version,
+    _owner,
+    _record,
+    _route_contract,
+    _route_target,
+    _runtime,
+    _validate_baseline,
+    _verify_adapter,
+    active_comparison,
+    cancel_comparison,
+    comparison_inputs,
+    comparison_is_active,
+    latest_comparison,
+    update_candidate,
+)
 from gpustack.server.post_training_candidates import (
     CANDIDATE_WORKER_LABEL,
     GATE_POLICY,
-    MINIMUM_CASES,
-    ScoringInstance,
     StagedAdapter,
-    adapter_fingerprint,
     bind_minimum_cases,
     candidate_root,
     case_digest,
     document_digest,
     maximum_cases,
     release_gate,
-    score_cases,
     stage_adapter,
 )
-from gpustack.server.post_training_dataset_store import (
-    held_out_cases_for,
-    resolve_job_version,
-)
 from gpustack.server.post_training_evaluation import evaluation_page
-from gpustack.server.post_training_inference import worker_scoring_endpoint
+from gpustack.server.post_training_outputs import training_artifact_archive
 from gpustack.server.services import ModelRouteService
-from gpustack.utils.command import flatten_to_argv, is_parameter_key
-from gpustack.utils.model_instance_workers import model_instance_endpoints
 
 router = APIRouter(dependencies=[Depends(_require_enabled), Depends(_require_user)])
 _PATH = "/jobs/{job_id}/candidate"
-_MODEL_CONFIG = {
-    "name",
-    "owner_principal_id",
-    "cluster_id",
-    "source",
-    "local_path",
-    "lora_list",
-    "env",
-    "backend",
-    "backend_parameters",
-    "backend_version",
-    "image_name",
-    "run_command",
-    "roles",
-    "disaggregation",
-    "extended_kv_cache",
-    "speculative_config",
-    "gpu_selector",
-    "gpu_type_selector",
-    "worker_selector",
-    "distributed_inference_across_workers",
-    "gather",
-    "scaling_schedule",
-}
-_TARGET_CONFIG = {
-    "id",
-    "name",
-    "route_id",
-    "route_name",
-    "model_id",
-    "provider_id",
-    "weight",
-    "overridden_model_name",
-    "fallback_status_codes",
-    "max_running_requests",
-}
-_ROUTE_CONFIG = {"id", "name", "owner_principal_id", "access_policy", "generic_proxy"}
-_UNSAFE_FLAGS = {
-    "model",
-    "served-model-name",
-    "tokenizer",
-    "tokenizer-revision",
-    "revision",
-    "lora-modules",
-    "enable-lora",
-    "model-impl",
-    "hf-overrides",
-    "trust-remote-code",
-}
 
 
 def gate_thresholds() -> CandidateGateThresholds:
@@ -151,33 +108,6 @@ async def get_candidate_capabilities():
     }
 
 
-def _model_version(model: Model) -> str:
-    return document_digest(model.model_dump(mode="json", include=_MODEL_CONFIG))
-
-
-def _lora_name(model: Model) -> str:
-    return f"{model.name}:trained"
-
-
-def _owner(resource, owner: int, label: str):
-    if (
-        resource is None
-        or resource.deleted_at is not None
-        or resource.owner_principal_id != owner
-    ):
-        raise NotFoundException(message=f"{label} not found")
-    return resource
-
-
-async def _record(session: SessionDep, entity, id: int, *, lock: bool = False):
-    query = (
-        select(entity).where(entity.id == id).execution_options(populate_existing=True)
-    )
-    if lock:
-        query = query.with_for_update()
-    return (await session.exec(query)).first()
-
-
 async def _cluster(
     session: SessionDep, ctx: TenantContextDep, job: PostTrainingJob
 ) -> Cluster:
@@ -191,66 +121,6 @@ async def _cluster(
     ):
         raise NotFoundException(message="Training cluster not found")
     return cluster
-
-
-async def _candidate(
-    session: SessionDep, job: PostTrainingJob, cluster: Cluster, *, lock: bool = False
-) -> PostTrainingCandidate:
-    query = (
-        select(PostTrainingCandidate)
-        .where(PostTrainingCandidate.job_id == job.id)
-        .execution_options(populate_existing=True)
-    )
-    if lock:
-        query = query.with_for_update()
-    candidate = (await session.exec(query)).first()
-    return _owner(candidate, cluster.owner_principal_id, "Post-training candidate")
-
-
-async def _route_target(
-    session: SessionDep, target_id: int, owner: int, *, lock: bool = False
-):
-    target = await _record(session, ModelRouteTarget, target_id)
-    if target is None or target.deleted_at is not None:
-        raise NotFoundException(message="Model route target not found")
-    route = _owner(
-        await _record(session, ModelRoute, target.route_id), owner, "Model route"
-    )
-    query = (
-        select(ModelRouteTarget)
-        .where(
-            ModelRouteTarget.route_id == route.id,
-            col(ModelRouteTarget.deleted_at).is_(None),
-        )
-        .order_by(col(ModelRouteTarget.id))
-        .execution_options(populate_existing=True)
-    )
-    if lock:
-        query = query.with_for_update()
-    targets = (await session.exec(query)).all()
-    if len(targets) != 1 or targets[0].id != target_id:
-        raise ConflictException(
-            message="Choose a route with exactly one local model target"
-        )
-    if lock:
-        route = _owner(
-            await _record(session, ModelRoute, route.id, lock=True),
-            owner,
-            "Model route",
-        )
-    target = targets[0]
-    if target.model_id is None or target.provider_id is not None:
-        raise ConflictException(message="The route target must be a local model")
-    return route, target
-
-
-def _route_contract(route: ModelRoute, target: ModelRouteTarget) -> str:
-    return document_digest(
-        {
-            "route": route.model_dump(mode="json", include=_ROUTE_CONFIG),
-            "target": target.model_dump(mode="json", include=_TARGET_CONFIG),
-        }
-    )
 
 
 def _route_version(route: ModelRoute, target: ModelRouteTarget) -> str:
@@ -267,189 +137,10 @@ def _route_version(route: ModelRoute, target: ModelRouteTarget) -> str:
     )
 
 
-def _is_base_target(target: ModelRouteTarget, baseline_model_id: int) -> bool:
-    return target.model_id == baseline_model_id and target.overridden_model_name is None
-
-
-def _validate_baseline(model: Model, job: PostTrainingJob, cluster_id: int) -> None:
-    if (
-        model.cluster_id != cluster_id
-        or get_backend(model) != BackendEnum.VLLM
-        or model.roles
-        or model.disaggregation
-        or model.lora_list
-        or model.replicas > 1
-    ):
-        raise InvalidException(
-            message="Choose a single-replica vLLM baseline in the training cluster"
-        )
-    if (
-        model.source != SourceEnum.LOCAL_PATH
-        or not model.local_path
-        or not Path(model.local_path).is_absolute()
-        or model.local_path != job.model_id
-    ):
-        raise InvalidException(
-            message="The baseline must use the same mounted model snapshot as training"
-        )
-    for arg in flatten_to_argv(model.backend_parameters or []):
-        option = arg.split("=", 1)[0].lstrip("-").replace("_", "-")
-        if is_parameter_key(arg) and option in _UNSAFE_FLAGS:
-            raise InvalidException(
-                message="The baseline overrides its model, tokenizer or LoRA configuration"
-            )
-    if model.image_name or model.run_command:
-        raise InvalidException(message="A candidate requires the standard vLLM runner")
-
-
-def _matching_launch(
-    instance: ModelInstance, model: Model, candidate: PostTrainingCandidate | None
-) -> bool:
-    snapshot = instance.model_config_snapshot
-    if (
-        snapshot is None
-        or snapshot.launch_identity is None
-        or snapshot.launch_identity
-        != ModelInstanceLaunchIdentity.from_instance(instance)
-    ):
-        return False
-    expected = ModelConfigSnapshot.model_validate(model, from_attributes=True)
-    if snapshot.model_dump(exclude={"launch_identity"}) != expected.model_dump(
-        exclude={"launch_identity"}
-    ):
-        return False
-    mounted = instance.mounted_loras or []
-    if candidate is None:
-        return not mounted
-    return (
-        len(mounted) == 1
-        and mounted[0].lora_name == _lora_name(model)
-        and mounted[0].path == candidate.adapter_path
-    )
-
-
-async def _runtime(
-    session: SessionDep,
-    cluster: Cluster,
-    model: Model,
-    *,
-    candidate: PostTrainingCandidate | None = None,
-) -> ScoringInstance | None:
-    if model.replicas != 1 or not cluster.registration_token:
-        return None
-    instances = (
-        await session.exec(
-            select(ModelInstance)
-            .where(
-                ModelInstance.model_id == model.id,
-                ModelInstance.cluster_id == cluster.id,
-                col(ModelInstance.deleted_at).is_(None),
-            )
-            .execution_options(populate_existing=True)
-        )
-    ).all()
-    eligible = [
-        (instance, model_instance_endpoints(instance)) for instance in instances
-    ]
-    serving = [
-        (instance, endpoints[0])
-        for instance, endpoints in eligible
-        if len(endpoints) == 1
-    ]
-    if len(serving) != 1:
-        return None
-    instance, endpoint = serving[0]
-    if (
-        instance.owner_principal_id != model.owner_principal_id
-        or instance.resolved_path != model.local_path
-    ):
-        return None
-    if not _matching_launch(instance, model, candidate):
-        return None
-    worker = await _record(session, Worker, endpoint.worker_id)
-    if (
-        worker is None
-        or worker.deleted_at is not None
-        or worker.cluster_id != cluster.id
-        or worker.state != WorkerStateEnum.READY
-        or worker.unreachable
-    ):
-        return None
-    if candidate and (worker.labels or {}).get(CANDIDATE_WORKER_LABEL) != "enabled":
-        return None
-    url = worker_scoring_endpoint(worker)
-    if url is None:
-        return None
-    return ScoringInstance(
-        endpoint=url,
-        registry_name=f"{endpoint.registry_name}.dns",
-        registration_token=cluster.registration_token,
-        served_name=_lora_name(model) if candidate else model.name,
-        generation=document_digest(
-            {
-                "model": _model_version(model),
-                "instance_id": instance.id,
-                "worker_id": worker.id,
-                "pid": instance.pid,
-                "restart_count": instance.restart_count,
-                "backend_version": instance.backend_version,
-                "port": endpoint.port,
-            }
-        ),
-    )
-
-
-async def _has_candidate_routes(session: SessionDep, model_id: int) -> bool:
-    return (
-        await session.exec(
-            select(ModelRouteTarget.id)
-            .where(
-                ModelRouteTarget.model_id == model_id,
-                col(ModelRouteTarget.deleted_at).is_(None),
-            )
-            .limit(1)
-        )
-    ).first() is not None
-
-
-async def _cases(
-    session: SessionDep,
-    job: PostTrainingJob,
-    *,
-    minimum: int = MINIMUM_CASES,
-    maximum: int | None = None,
-):
-    dataset = await _record(session, PostTrainingDataset, job.dataset_id)
-    dataset = _owner(dataset, job.owner_principal_id, "Training dataset")
-    view = await resolve_job_version(session, job, dataset=dataset)
-    return await held_out_cases_for(
-        view, recipe=job.recipe, minimum=minimum, maximum=maximum
-    )
-
-
-def _assert_version(candidate: PostTrainingCandidate, expected: int) -> None:
-    if candidate.version != expected:
-        raise ConflictException(
-            message="Candidate changed. Refresh it before trying again"
-        )
-
-
 async def _commit_candidate_change(
     session: SessionDep, candidate: PostTrainingCandidate, **changes
 ) -> None:
-    table = PostTrainingCandidate.__table__
-    # Also fence the write on engines where FOR UPDATE is a no-op.
-    statement = (
-        table.update()
-        .where(table.c.id == candidate.id, table.c.version == candidate.version)
-        .values(version=candidate.version + 1, **changes)
-    )
-    result = await session.exec(statement)
-    if result.rowcount != 1:
-        await session.rollback()
-        raise ConflictException(
-            message="Candidate changed. Refresh it before trying again"
-        )
+    await update_candidate(session, candidate, **changes)
     await session.commit()
     await session.refresh(candidate)
 
@@ -478,26 +169,6 @@ def _comparison(candidate: PostTrainingCandidate) -> dict | None:
         alpha=thresholds.alpha,
         max_invalid_ratio=thresholds.max_invalid_ratio,
     )
-
-
-async def _get_models(
-    session: SessionDep, candidate: PostTrainingCandidate, *, lock: bool = False
-):
-    baseline = _owner(
-        await _record(session, Model, candidate.baseline_model_id, lock=lock),
-        candidate.owner_principal_id,
-        "Baseline model",
-    )
-    model = _owner(
-        await _record(session, Model, candidate.model_id, lock=lock),
-        candidate.owner_principal_id,
-        "Candidate model",
-    )
-    if baseline.cluster_id != model.cluster_id:
-        raise ConflictException(
-            message="The baseline and candidate must belong to the same cluster"
-        )
-    return baseline, model
 
 
 def _publication_blocker(
@@ -632,6 +303,10 @@ async def _view(
             can_publish = blocker is None
     except (ConflictException, NotFoundException) as error:
         blocker = error.message
+    run = await latest_comparison(session, candidate)
+    if comparison_is_active(run):
+        blocker = COMPARISON_ACTIVE
+        can_publish = can_rollback = False
     return CandidatePublic.model_validate(
         candidate.model_dump()
         | dict(
@@ -641,6 +316,11 @@ async def _view(
             baseline_ready=baseline_ready,
             baseline_evaluated=candidate.baseline_evidence is not None,
             comparison=comparison,
+            comparison_run=(
+                CandidateComparisonRunPublic.model_validate(run, from_attributes=True)
+                if run is not None
+                else None
+            ),
             blocker=blocker,
             can_publish=can_publish,
             can_rollback=can_rollback,
@@ -724,13 +404,14 @@ async def bind_candidate(
     _validate_baseline(baseline, job, cluster.id)
     if not _is_base_target(target, baseline.id):
         raise ConflictException(message="The route must point directly to the baseline")
+    archive = await training_artifact_archive(session, job)
     artifact = await run_in_threadpool(
         stage_adapter,
         root=candidate_root(),
         job_id=job.id,
         attempt=job.attempt,
         model_id=job.model_id,
-        archive=_archive_path(job),
+        archive=archive,
     )
     name = f"post-training-{job.id}-{job.attempt}"
     spec = ModelCreate.model_validate(
@@ -777,121 +458,70 @@ async def bind_candidate(
     return await _view(session, cluster, candidate)
 
 
-def _assert_train_attempt(
-    candidate: PostTrainingCandidate, job: PostTrainingJob
-) -> None:
-    if job.state != "succeeded" or not job.artifact or candidate.attempt != job.attempt:
-        raise ConflictException(
-            message="The candidate is no longer bound to the completed attempt"
-        )
-
-
-async def _verify_adapter(candidate: PostTrainingCandidate):
-    try:
-        digest = await run_in_threadpool(
-            adapter_fingerprint, Path(candidate.adapter_path)
-        )
-    except OSError as exc:
-        raise ConflictException(
-            message="The staged candidate adapter is unavailable"
-        ) from exc
-    if digest != candidate.adapter_sha256:
-        raise ConflictException(message="The staged candidate adapter changed")
-
-
-async def _comparison_inputs(session, ctx, job_id, payload, *, lock: bool):
-    job = await _visible_job(session, ctx, job_id, lock=lock)
-    cluster = await _cluster(session, ctx, job)
-    candidate = await _candidate(session, job, cluster, lock=lock)
-    _assert_train_attempt(candidate, job)
-    _assert_version(candidate, payload.version)
-    if candidate.state in ("published", "rolled_back"):
-        raise ConflictException(message="This candidate can no longer be scored")
-    route, target = await _route_target(
-        session, candidate.route_target_id, candidate.owner_principal_id
-    )
-    if route.id != candidate.route_id or not _is_base_target(
-        target, candidate.baseline_model_id
-    ):
-        raise ConflictException(
-            message="The route no longer points to the original baseline"
-        )
-    if await _has_candidate_routes(session, candidate.model_id):
-        raise ConflictException(
-            message="The candidate already has a route outside this workflow"
-        )
-    baseline, model = await _get_models(session, candidate, lock=lock)
-    _validate_baseline(baseline, job, cluster.id)
-    if _model_version(model) != candidate.model_version:
-        raise ConflictException(message="The bound candidate configuration changed")
-    cases = await _cases(session, job)
-    if payload.stage == "baseline":
-        scoring_model = baseline
-        runtime = await _runtime(session, cluster, scoring_model)
-    else:
-        evidence = candidate.baseline_evidence
-        if (
-            evidence is None
-            or evidence["case_digest"] != case_digest(cases)
-            or evidence["model_version"] != _model_version(baseline)
-        ):
-            raise ConflictException(
-                message="Score the current baseline on the held-out data first"
-            )
-        await _verify_adapter(candidate)
-        scoring_model = model
-        runtime = await _runtime(session, cluster, scoring_model, candidate=candidate)
-    if runtime is None:
-        raise ConflictException(
-            message=f"Wait for the {payload.stage} inference deployment to be ready"
-        )
-    return cluster, candidate, scoring_model, runtime, cases
-
-
-@router.post(_PATH + "/compare", response_model=CandidatePublic)
+@router.post(
+    _PATH + "/compare",
+    response_model=CandidatePublic,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def compare_candidate(
     job_id: int, payload: CandidateCompare, session: SessionDep, ctx: TenantContextDep
-):
-    _, _, _, runtime, cases = await _comparison_inputs(
-        session, ctx, job_id, payload, lock=False
-    )
-    identity = case_digest(cases)
-    # Inference can take minutes. Do not hold any control-plane row lock or DB connection.
-    await session.rollback()
-    results = await score_cases(runtime, cases)
-    cluster, candidate, model, current_runtime, current_cases = (
-        await _comparison_inputs(session, ctx, job_id, payload, lock=True)
-    )
-    if (
-        current_runtime.generation != runtime.generation
-        or case_digest(current_cases) != identity
-    ):
+) -> CandidatePublic:
+    job = await _visible_job(session, ctx, job_id, lock=True)
+    cluster = await _cluster(session, ctx, job)
+    candidate = await _candidate(session, job, cluster, lock=True)
+    if await active_comparison(session, candidate) is not None:
         raise ConflictException(
-            message="The inference deployment or held-out dataset changed during scoring"
+            message=COMPARISON_ACTIVE, details={"blocker": COMPARISON_ACTIVE}
         )
-    evidence = dict(
-        case_digest=identity,
-        model_version=_model_version(model),
-        generation=runtime.generation,
-        results=results,
-        critical_cases=[index for index, row in enumerate(cases, 1) if row.critical],
+    inputs = await comparison_inputs(
+        session, job_id, payload.stage, payload.version, lock=True
     )
-    if payload.stage == "baseline":
-        changes = dict(
-            baseline_evidence=evidence, candidate_evidence=None, state="bound"
+    session.add(
+        PostTrainingCandidateComparison(
+            candidate_id=candidate.id,
+            job_id=job.id,
+            owner_principal_id=candidate.owner_principal_id,
+            stage=payload.stage,
+            candidate_version=candidate.version,
+            case_digest=case_digest(inputs.cases),
+            case_count=len(inputs.cases),
+            created_by=ctx.user.id,
         )
-    else:
-        changes = dict(candidate_evidence=evidence, state="evaluated")
-    await _commit_candidate_change(
-        session, candidate, compared_by=ctx.user.id, **changes
     )
-    return await _view(session, cluster, candidate)
+    await session.flush()
+    view = await _view(session, cluster, candidate)
+    await session.commit()
+    return view
+
+
+@router.post(_PATH + "/compare/cancel", response_model=CandidatePublic)
+async def cancel_candidate_comparison(
+    job_id: int,
+    payload: CandidateComparisonCancel,
+    session: SessionDep,
+    ctx: TenantContextDep,
+) -> CandidatePublic:
+    job = await _visible_job(session, ctx, job_id, lock=True)
+    cluster = await _cluster(session, ctx, job)
+    candidate = await _candidate(session, job, cluster, lock=True)
+    _assert_version(candidate, payload.version)
+    run = await active_comparison(session, candidate)
+    if run is None:
+        raise ConflictException(message="There is no active candidate comparison")
+    await cancel_comparison(session, run)
+    view = await _view(session, cluster, candidate)
+    await session.commit()
+    return view
 
 
 async def _change_route(job_id, payload, session, ctx, *, rollback: bool):
     job = await _visible_job(session, ctx, job_id, lock=True)
     cluster = await _cluster(session, ctx, job)
     candidate = await _candidate(session, job, cluster, lock=True)
+    if await active_comparison(session, candidate) is not None:
+        raise ConflictException(
+            message=COMPARISON_ACTIVE, details={"blocker": COMPARISON_ACTIVE}
+        )
     _assert_train_attempt(candidate, job)
     _assert_version(candidate, payload.version)
     expected_state = "published" if rollback else "evaluated"

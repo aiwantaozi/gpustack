@@ -7,12 +7,11 @@ import re
 import shutil
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from decimal import Decimal
-from hashlib import file_digest, sha256
-from math import isfinite
+from hashlib import file_digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from typing import TYPE_CHECKING
 from zipfile import BadZipFile, ZipFile
 from zlib import error as DeflateError
 
@@ -23,6 +22,18 @@ from gpustack.api.exceptions import ConflictException, InvalidException
 from gpustack.gateway.utils import router_header_key
 from gpustack.schemas.post_training import PostTrainingDataset, TrainingRecord
 from gpustack.server.post_training_eval_stats import paired_binary_test
+from gpustack.server.post_training_scorers import (
+    _decimal_answer,
+    _strict_json_object,
+    document_digest,
+)
+from gpustack.server.post_training_scorers import (  # noqa: F401
+    _grade_json,
+    _grade_numeric,
+)
+
+if TYPE_CHECKING:
+    from gpustack.server.post_training_scoring_sandbox import ScoringSandbox
 
 CANDIDATE_WORKER_LABEL = "post-training-candidates"
 # Structural floor for a held-out set. Stored comparisons over this many rows
@@ -39,13 +50,6 @@ _ADAPTER_FILES = {_ADAPTER_CONFIG: 65536, _ADAPTER_WEIGHTS: 256 * 1024**2}
 def candidate_root() -> Path | None:
     path = Path(os.getenv("GPUSTACK_POST_TRAINING_CANDIDATE_ROOT", ""))
     return path if path.is_absolute() else None
-
-
-def document_digest(value) -> str:
-    document = json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    return sha256(document.encode()).hexdigest()
 
 
 def file_sha256(path: Path) -> str:
@@ -349,31 +353,6 @@ def _case_snapshot(case: HeldOutCase) -> dict:
     return snapshot
 
 
-def _strict_json_object(value: str) -> dict | None:
-    def unique_pairs(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("JSON contains duplicate keys")
-        return result
-
-    def finite_number(text):
-        number = float(text)
-        if not isfinite(number):
-            raise ValueError("JSON numbers must be finite")
-        return number
-
-    try:
-        result = json.loads(
-            value,
-            object_pairs_hook=unique_pairs,
-            parse_constant=finite_number,
-            parse_float=finite_number,
-        )
-        return result if isinstance(result, dict) else None
-    except (ValueError, RecursionError):
-        return None
-
-
 def _reference_method(expected: str) -> str:
     return "json" if _strict_json_object(expected) is not None else "text"
 
@@ -386,73 +365,6 @@ def matches_reference(response: str, expected: str) -> bool:
     return document_digest(_strict_json_object(response)) == document_digest(
         expected_object
     )
-
-
-_DECIMAL = re.compile(
-    r"[+-]?(?:[0-9]{1,256}(?:\.[0-9]{0,256})?|\.[0-9]{1,256})(?:[eE][+-]?[0-9]{1,3})?"
-)
-_FINAL_BOX = re.compile(r"\\boxed\s*\{([^{}]*)\}\s*(?:\\[)\]]|\${1,2})?\s*\.?$")
-
-
-def _decimal_answer(answer: str) -> Decimal | None:
-    value = answer.strip()
-    box = _FINAL_BOX.search(value)
-    if box is not None:
-        value = box.group(1).strip()
-    if _DECIMAL.fullmatch(value) is None:
-        return None
-    return Decimal(value)
-
-
-def _grade_numeric(output: str, expected: str) -> dict:
-    value = _decimal_answer(output)
-    return {
-        "output": output,
-        "correct": value is not None and value == _decimal_answer(expected),
-        "metrics": {"answer_extracted": int(value is not None)},
-        "detail": {"extracted_answer": None if value is None else str(value)},
-    }
-
-
-def _grade_json(output: str, expected: str) -> dict:
-    reference = _strict_json_object(expected)
-    if reference is None:
-        raise ValueError("A JSON assessment requires an object reference")
-    value = _strict_json_object(output)
-    actual = value if value is not None else {}
-    missing = reference.keys() - actual.keys()
-    unexpected = actual.keys() - reference.keys()
-    common = reference.keys() & actual.keys()
-    incorrect = {
-        key
-        for key in common
-        if document_digest(reference[key]) != document_digest(actual[key])
-    }
-    correct = value is not None and not (missing or unexpected or incorrect)
-    schema_valid = (
-        value is not None
-        and not (missing or unexpected)
-        and all(type(actual[key]) is type(reference[key]) for key in common)
-    )
-    correct_fields = len(common - incorrect)
-    return {
-        "output": output,
-        "correct": correct,
-        "metrics": {
-            "json_valid": int(value is not None),
-            "schema_valid": int(schema_valid),
-            "fields_correct": correct_fields,
-            "fields_total": len(reference),
-            "field_accuracy": (
-                correct_fields / len(reference) if reference else float(correct)
-            ),
-        },
-        "detail": {
-            "missing_fields": sorted(missing),
-            "unexpected_fields": sorted(unexpected),
-            "incorrect_fields": sorted(incorrect),
-        },
-    }
 
 
 @dataclass(frozen=True)
@@ -509,7 +421,9 @@ async def _evaluate_preference(complete, case: HeldOutCase) -> dict:
     }
 
 
-async def _grade_case(complete, case: HeldOutCase, method: str) -> dict:
+async def _grade_case(
+    complete, case: HeldOutCase, method: str, sandbox: "ScoringSandbox"
+) -> dict:
     if method == "tool":
         from gpustack.server.post_training_candidate_tools import evaluate_tool_case
 
@@ -531,10 +445,8 @@ async def _grade_case(complete, case: HeldOutCase, method: str) -> dict:
         "numeric": max(_NUMERIC_OUTPUT_TOKENS, budget),
     }[method]
     answer = _completion_text(await complete(case.messages, max_tokens=max_tokens))
-    if method == "json":
-        return _grade_json(answer, case.expected)
-    if method == "numeric":
-        return _grade_numeric(answer, case.expected)
+    if method in ("json", "numeric"):
+        return await sandbox.call(f"grade_{method}", answer, case.expected)
     return {
         "output": answer,
         "correct": answer.strip() == case.expected,
@@ -552,14 +464,26 @@ async def _predict(
     runtime: ScoringInstance,
     headers: dict,
     case: HeldOutCase,
+    sandbox: "ScoringSandbox",
 ) -> dict:
+    from gpustack.server.post_training_inference import (
+        _CONNECT_TIMEOUT,
+        buffered_read_timeout,
+    )
+    from gpustack.server.post_training_scoring_sandbox import ScorerError
+
     start = perf_counter()
     usage_totals = {"requests": 0}
 
     async def complete(messages: list[dict], **options) -> dict:
+        timeout = max(
+            envs.POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS,
+            buffered_read_timeout(options["max_tokens"]),
+        )
         result = await client.post(
             runtime.endpoint,
             headers=headers,
+            timeout=httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT),
             json=dict(
                 model=runtime.served_name,
                 messages=messages,
@@ -589,19 +513,20 @@ async def _predict(
 
     method = case.method or _reference_method(case.expected)
     try:
-        report = await _grade_case(complete, case, method)
-    except _CASE_ERRORS as exc:
+        report = await _grade_case(complete, case, method, sandbox)
+    except (*_CASE_ERRORS, ScorerError) as exc:
         # One failed case is recorded as unscored instead of voiding the run;
         # the release gate bounds how many such cases a comparison may have.
+        category = _error_category(exc)
         return {
             "output": "",
             "correct": False,
             "valid": False,
-            "error": _error_category(exc),
+            "error": category,
             "method": method,
             "latency_ms": round((perf_counter() - start) * 1000, 3),
             "metrics": usage_totals,
-            "detail": {"error": _error_category(exc)},
+            "detail": {"error": category},
         }
     return {
         **report,
@@ -630,69 +555,48 @@ def _error_category(exc: Exception) -> str:
     return "invalid_response"
 
 
-async def score_cases(runtime: ScoringInstance, cases: list[HeldOutCase]) -> list[dict]:
-    """Score every held-out case on one inference deployment.
+async def score_cases(
+    runtime: ScoringInstance,
+    cases: list[HeldOutCase],
+    sandbox: "ScoringSandbox",
+) -> list[dict]:
+    """Score a batch of held-out cases on one inference deployment.
 
     A case whose request fails or returns an unusable completion is reported
-    with ``valid: False``. The whole run fails only when the Worker answers
-    for a different model or the total time budget runs out.
+    with ``valid: False``.
 
     Args:
         runtime: The deployment to score.
         cases: Held-out cases, scored in order.
+        sandbox: Grader for JSON and numeric references.
 
     Returns:
         One result per case, aligned with ``cases``.
 
     Raises:
-        ConflictException: The run cannot produce a trustworthy result.
+        ServedModelMismatch: The Worker answered for a different model.
     """
     headers = {
         "Authorization": f"Bearer {runtime.registration_token}",
         router_header_key: runtime.registry_name,
     }
     concurrency = envs.POST_TRAINING_COMPARE_CONCURRENCY
-    budget = envs.POST_TRAINING_COMPARE_TIMEOUT_SECONDS
     limits = httpx.Limits(
         max_connections=concurrency, max_keepalive_connections=concurrency
     )
-    semaphore = asyncio.Semaphore(concurrency)
-    completed = 0
-
-    async def predict(client: httpx.AsyncClient, case: HeldOutCase) -> dict:
-        nonlocal completed
-        async with semaphore:
-            report = await _predict(client, runtime, headers, case)
-        completed += 1
-        return report
-
-    tasks: list[asyncio.Task] = []
-    try:
-        async with (
-            asyncio.timeout(budget),
-            httpx.AsyncClient(
-                limits=limits,
-                timeout=envs.POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS,
-                trust_env=False,
-                follow_redirects=False,
-            ) as client,
-        ):
-            tasks = [asyncio.create_task(predict(client, case)) for case in cases]
+    async with httpx.AsyncClient(
+        limits=limits, trust_env=False, follow_redirects=False
+    ) as client:
+        tasks = [
+            asyncio.create_task(_predict(client, runtime, headers, case, sandbox))
+            for case in cases
+        ]
+        try:
             return list(await asyncio.gather(*tasks))
-    except ServedModelMismatch as exc:
-        raise ConflictException(
-            message="The inference Worker answered for an unexpected served model"
-        ) from exc
-    except TimeoutError as exc:
-        raise ConflictException(
-            message=f"Held-out comparison exceeded its {budget}s limit after "
-            f"scoring {completed} of {len(cases)} cases. Reduce the held-out rows "
-            "or raise GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS"
-        ) from exc
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def result_is_valid(result: dict) -> bool:

@@ -213,6 +213,26 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_BENCHMARK_DATASET_SHAREGPT_PATH` | 当 `dataset_name` 设置为 `ShareGPT` 时，基准测试容器使用的 ShareGPT 数据集路径。默认镜像已包含该数据集。 | `/workspace/benchmark-runner/sharegpt_data/ShareGPT_V3_unfiltered_cleaned_split.json` | Worker     |
 | `GPUSTACK_BENCHMARK_REQUEST_TIMEOUT`       | 每个基准测试请求的超时时间，单位为秒。                                                                                                   | `3600`                                                                                | Worker     |
 
+### 后训练评测与候选对比 { #post-training-evaluation-and-candidate-comparison }
+
+请在每个服务端副本上设置这些变量。启用后训练后，每个副本都会启动一个评测 runner，共享评测和候选对比队列。
+
+| 变量 | 说明 | 默认值 |
+| -------- | ----------- | ------- |
+| `GPUSTACK_POST_TRAINING_EVAL_RUNNER_SLOTS` | 单个 runner 并发执行的评测和对比数量。 | `4` |
+| `GPUSTACK_POST_TRAINING_EVAL_MAX_RUNNING_PER_OWNER` | 每个所有者在所有副本上并发执行的评测和对比数量。设为 `0` 表示不限。 | `2` |
+| `GPUSTACK_POST_TRAINING_EVAL_LEASE_SECONDS` | 租约时长，单位为秒，最小值为 30。 | `120` |
+| `GPUSTACK_POST_TRAINING_EVAL_RUNNER_POLL_SECONDS` | runner 有空闲槽位时的队列轮询间隔，单位为秒。 | `2` |
+| `GPUSTACK_POST_TRAINING_SCORER_PROCESSES` | 每个 runner 的评分进程数。 | CPU 核数，最多 `2`，无法获取时取 `1` |
+| `GPUSTACK_POST_TRAINING_SCORER_MEMORY_MB` | Linux 上每个评分进程的地址空间上限，单位为 MiB。 | `2048` |
+| `GPUSTACK_POST_TRAINING_SCORER_TIMEOUT_SECONDS` | 评分请求派发后的执行时限，单位为秒。 | `10` |
+| `GPUSTACK_POST_TRAINING_SCORER_MAX_CALLS` | 评分进程被替换前可处理的调用次数。 | `1000` |
+| `GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES` | 每次对比的留出用例数上限。 | `1000` |
+| `GPUSTACK_POST_TRAINING_COMPARE_CONCURRENCY` | 每次对比同时进行的请求数上限。 | `4` |
+| `GPUSTACK_POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS` | 每个请求的最短读取超时，单位为秒。更大的生成预算可延长该超时。 | `45` |
+
+`GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS` 已弃用，设置该变量不会生效。候选对比异步执行，每个请求有独立的超时。
+
 ### 模型部署配置 { #model-deployment-configuration }
 
 !!! note

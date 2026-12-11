@@ -62,6 +62,10 @@ def setup_logging(debug: bool = False):
         logger = logging.getLogger(logger_name)
         logger.disabled = True
 
+    # The S3 SDK can include authorization headers and signatures in wire logs.
+    for logger_name in ("boto3", "botocore", "s3transfer"):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+
     # Third-party loggers to print on debug
     debug_logger_names = [
         "alembic.runtime.migration",

@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import (
     FileResponse,
     PlainTextResponse,
+    RedirectResponse,
     Response,
     StreamingResponse,
 )
@@ -68,6 +69,10 @@ from gpustack.schemas.post_training import (
     PostTrainingJobCreate,
     PostTrainingJobPublic,
     PostTrainingMetric,
+    PostTrainingOutputComplete,
+    PostTrainingOutputPublic,
+    PostTrainingOutputRegister,
+    PostTrainingOutputUploads,
     PostTrainingRecipe,
     PostTrainingWorkerReport,
     TrainingGPUAssignment,
@@ -116,6 +121,18 @@ from gpustack.server.post_training_dataset_versions import (
     write_inline_splits,
 )
 from gpustack.server.post_training_lease import ACTIVE_STATES, WORKER_LOST_ERROR
+from gpustack.server.post_training_outputs import (
+    accept_reported_checkpoint,
+    artifact_archive_path,
+    artifact_download_url,
+    checkpoint_portable,
+    checkpoint_source,
+    complete_output,
+    list_outputs,
+    purge_checkpoints,
+    ready_artifact,
+    register_output,
+)
 from gpustack.server.post_training_sizing import compute_job_estimate
 from gpustack.utils.gpu import compare_compute_capability
 from gpustack.utils.post_training import (
@@ -950,12 +967,15 @@ async def cancel_training_job(
 @router.post("/jobs/{job_id}/resume", response_model=PostTrainingJobPublic)
 async def resume_training_job(job_id: int, session: SessionDep, ctx: TenantContextDep):
     job = await _visible_job(session, ctx, job_id, lock=True)
-    if job.state == "queued" and job.checkpoint and job.worker_id:
+    if job.state == "queued" and job.checkpoint:
         return job
+    portable = job.state in ("failed", "cancelled") and await checkpoint_portable(
+        session, job
+    )
     if (
         job.state not in ("failed", "cancelled")
         or not job.checkpoint
-        or not job.worker_id
+        or not (job.worker_id or portable)
     ):
         raise ConflictException(
             message="A stopped job with a committed checkpoint is required"
@@ -974,7 +994,10 @@ async def resume_training_job(job_id: int, session: SessionDep, ctx: TenantConte
     job.assigned_gpus = None
     job.heartbeat_at = None
     job.started_at = None
-    # Checkpoints are on the previous Worker's persistent volume.
+    # A stored checkpoint resumes on any Worker; otherwise it is on the
+    # previous Worker's persistent volume.
+    if portable:
+        job.worker_id = None
     return await _saved(session, job)
 
 
@@ -984,6 +1007,15 @@ async def get_training_metrics(job_id: int, session: SessionDep, ctx: TenantCont
     statement = select(PostTrainingMetric).where(PostTrainingMetric.job_id == job_id)
     statement = statement.order_by(PostTrainingMetric.attempt, PostTrainingMetric.seq)
     return (await session.exec(statement)).all()
+
+
+@router.get("/jobs/{job_id}/outputs", response_model=list[PostTrainingOutputPublic])
+async def list_training_outputs(
+    job_id: int, session: SessionDep, ctx: TenantContextDep
+):
+    """List the job's stored checkpoints and artifacts, newest first."""
+    job = await _visible_job(session, ctx, job_id)
+    return await list_outputs(session, job)
 
 
 def _trajectory_directory(job_id: int) -> Path:
@@ -1133,6 +1165,8 @@ async def _claim_payload(session: SessionDep, job: PostTrainingJob) -> dict:
         "dataset_version": (await job_version_numbers(session, [job])).get(job.id),
         # Presigned URLs are signed again for every claim response.
         "dataset": await training_dataset_payload(session, job),
+        "output_storage": "s3" if get_object_store() is not None else None,
+        "checkpoint_source": await checkpoint_source(session, job),
     }
 
 
@@ -1730,6 +1764,7 @@ async def report_training_job(
     if (
         report.state == "succeeded"
         and job.state != "cancelling"
+        and await ready_artifact(session, job) is None
         and not _archive_path(job).is_file()
     ):
         raise InvalidException(
@@ -1748,8 +1783,12 @@ async def report_training_job(
         await run_in_threadpool(
             _save_training_log, _training_log_path(job.id, job.attempt), report.logs
         )
-    if report.checkpoint is not None:
+    accepted = None
+    if report.checkpoint is not None and get_object_store() is None:
         job.checkpoint = report.checkpoint
+    elif report.checkpoint is not None:
+        # Only a checkpoint stored and ready in S3 may become the resume point.
+        accepted = await accept_reported_checkpoint(session, job, report.checkpoint)
     if job.state == "cancelling":
         if report.state in _TERMINAL:
             job.state = "cancelled"
@@ -1769,7 +1808,20 @@ async def report_training_job(
             **job.assigned_gpu,
             "calibration_runtime": report.calibration_runtime.model_dump(),
         }
-    return await _saved(session, job)
+    job = await _saved(session, job)
+    if job.state == "succeeded" or accepted is not None:
+        # Objects are deleted only after the job stops referencing them.
+        await _purge_superseded_checkpoints(session, job, accepted)
+    return job
+
+
+async def _purge_superseded_checkpoints(
+    session: SessionDep, job: PostTrainingJob, accepted
+) -> None:
+    keep = None if job.state == "succeeded" else accepted
+    if await purge_checkpoints(session, job, keep=keep):
+        await session.commit()
+        await session.refresh(job)
 
 
 # Headroom over the larger of the previous floor and the measured peak.
@@ -1877,8 +1929,10 @@ async def _handle_oom(
     floor = math.ceil(base * _OOM_FLOOR_GROWTH)
     if capacity is not None:
         floor = max(floor, math.ceil(capacity) + 1)
-    # Without a checkpoint the next attempt may start on any Worker.
-    pinned = job.worker_id if job.checkpoint else None
+    # Without a checkpoint, or with one in shared storage, the next attempt
+    # may start on any Worker.
+    portable = await checkpoint_portable(session, job)
+    pinned = job.worker_id if job.checkpoint and not portable else None
     if floor > _MAX_GPU_FLOOR_GIB or not await _larger_gpus_exist(
         session, job, floor, pinned
     ):
@@ -1897,7 +1951,9 @@ async def _handle_oom(
     note = f"Out of GPU memory on {where}; requeued with a {floor} GiB per-GPU floor"
     if peak is not None:
         note += f" (measured peak {peak:.1f} GiB reserved)"
-    if job.checkpoint:
+    if job.checkpoint and portable:
+        note += f"; resumes from {job.checkpoint} in shared storage"
+    elif job.checkpoint:
         note += f"; resumes from {job.checkpoint} on the same worker"
     job.state = "queued"
     job.worker_id = pinned
@@ -1928,8 +1984,54 @@ def _reported_category(report: PostTrainingWorkerReport) -> Optional[str]:
 
 
 def _archive_path(job: PostTrainingJob) -> Path:
-    root = Path(get_global_config().data_dir) / "post-training-artifacts"
-    return root / str(job.id) / f"{job.attempt}.zip"
+    return artifact_archive_path(job)
+
+
+async def _output_assignment(
+    session: SessionDep, principal: Principal, worker_id: int, job_id: int, attempt: int
+) -> PostTrainingJob:
+    worker = await _worker(session, principal, worker_id)
+    job = await _job(session, job_id, lock=True)
+    _assert_assignment(job, worker, attempt)
+    return job
+
+
+@worker_router.post(
+    "/worker/outputs", response_model=PostTrainingOutputUploads, status_code=201
+)
+async def register_training_output(
+    payload: PostTrainingOutputRegister,
+    session: SessionDep,
+    principal: _WorkerPrincipal,
+):
+    """Register a checkpoint or artifact and hand out presigned upload URLs.
+
+    The response holds credentials: it is returned only to this Worker.
+    """
+    if get_object_store() is None:
+        raise ConflictException(message="Output storage is not configured")
+    job = await _output_assignment(
+        session, principal, payload.worker_id, payload.job_id, payload.attempt
+    )
+    return await register_output(session, job, payload)
+
+
+@worker_router.post(
+    "/worker/outputs/{output_id}/complete", response_model=PostTrainingOutputPublic
+)
+async def complete_training_output(
+    output_id: int,
+    payload: PostTrainingOutputComplete,
+    session: SessionDep,
+    principal: _WorkerPrincipal,
+):
+    """Verify the uploaded objects of a registered output and mark it ready."""
+    if get_object_store() is None:
+        raise ConflictException(message="Output storage is not configured")
+    job = await _output_assignment(
+        session, principal, payload.worker_id, payload.job_id, payload.attempt
+    )
+    return await complete_output(session, job, output_id, payload)
 
 
 def _promote_archive(temporary: Path, destination: Path) -> int:
@@ -2005,8 +2107,18 @@ async def download_training_artifact(
     job_id: int, session: SessionDep, ctx: TenantContextDep
 ):
     job = await _visible_job(session, ctx, job_id)
+    if job.state != "succeeded" or not job.artifact:
+        raise NotFoundException(message="Training artifact not found")
+    stored = await ready_artifact(session, job)
+    if stored is not None:
+        # The presigned URL goes only to this caller and is never logged.
+        return RedirectResponse(
+            artifact_download_url(job, stored),
+            status_code=307,
+            headers={"Cache-Control": "private, no-store"},
+        )
     path = _archive_path(job)
-    if job.state != "succeeded" or not job.artifact or not path.is_file():
+    if not path.is_file():
         raise NotFoundException(message="Training artifact not found")
     return FileResponse(
         path,

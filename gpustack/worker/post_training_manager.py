@@ -1,6 +1,5 @@
 """Run training attempts as short-lived workloads on an opted-in worker."""
 
-import hashlib
 import json
 import logging
 import os
@@ -10,7 +9,6 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from zipfile import ZIP_STORED, ZipFile
 from pathlib import Path
 
 import httpx
@@ -48,6 +46,26 @@ from gpustack.utils.post_training import (
 )
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.worker.container_logs import _read_runtime_logs
+from gpustack.worker.post_training_outputs import (
+    ARTIFACT_FILE,
+    CheckpointChecksumError,
+    DownloadCancelled as _DownloadCancelled,
+    OutputSealed,
+    OutputSnapshotError,
+    UploadCancelled,
+    checkpoint_committed as _checkpoint_committed,
+    checkpoint_reusable,
+    checkpoint_source,
+    checkpoint_step,
+    download_verified,
+    file_sha256,
+    manifest_files,
+    restore_checkpoint,
+    snapshot_checkpoint,
+    transfer_reason as _download_reason,
+    upload_output,
+    write_artifact_zip,
+)
 from gpustack.worker.post_training_tokenizer_preview import TrainingTokenizerPreview
 from gpustack.schemas.post_training_calibration import TrainingCalibrationRuntime
 from gpustack.utils.post_training_calibration import (
@@ -96,29 +114,32 @@ TRAINING_TERMINATION_GRACE_SECONDS = (
 REPORT_STATE_FILE = "report-state.json"
 ERROR_FILE_LIMIT = 4096
 WORKLOAD_NAME = re.compile(r"^gpustack-training-(\d+)-(\d+)-(\d+)$")
-ATTEMPT_DIRECTORY = re.compile(r"^(?:attempt|scratch)-(\d+)$")
+ATTEMPT_DIRECTORY = re.compile(r"^(?:attempt|scratch|upload|restore)-(\d+)$")
 JOB_FILE = "job.json"
 # Only these splits reach the trainer; the held-out evaluation split never does.
 DATASET_SPLITS = ("train", "validation")
 DATASET_SPLIT_FIELDS = ("sha256", "size_bytes", "row_count")
 DATASET_SHA256 = re.compile(r"^[a-f0-9]{64}$")
-DATASET_CHUNK_BYTES = 1024 * 1024
 DATASET_DOWNLOAD_TRIES = 3
 DATASET_RETRY_DELAY_SECONDS = 10
 DATASET_TIMEOUT_SECONDS = 60.0
+OUTPUT_UPLOAD_TRIES = 3
+OUTPUT_RETRY_DELAY_SECONDS = 10
+FINAL_UPLOAD_SECONDS = 900.0
+CHECKPOINT_CHECKSUM_ERROR = "The stored checkpoint failed its checksum."
 
 
 class DatasetInputError(ValueError):
     """The dataset in the claim, or a downloaded split, is not usable."""
 
 
-class _DownloadCancelled(Exception):
-    """The attempt ended while its dataset was downloading."""
+class OutputUploadError(ValueError):
+    """The output upload failed with a message safe to report."""
 
 
 @dataclass
-class _DatasetDownload:
-    """Download progress of one attempt's dataset splits.
+class _InputDownload:
+    """Download progress of one attempt's dataset splits and stored checkpoint.
 
     Kept in memory: a Worker restart forgets the failure count, so an attempt
     gets at most three more tries per restart, and files already verified on
@@ -134,6 +155,38 @@ class _DatasetDownload:
     error: tuple[str, str] | None = None
 
 
+@dataclass
+class _OutputUploads:
+    """Object-storage uploads of one attempt, mutated by one thread at a time.
+
+    ``uploaded`` is the newest checkpoint the store holds for the job, as far
+    as this attempt knows; it starts at the claim's recorded checkpoint or the
+    progress file's, so a Worker restart does not upload a checkpoint again.
+    """
+
+    uploaded: str | None = None
+    thread: threading.Thread | None = None
+    kind: str | None = None
+    stop: threading.Event = field(default_factory=threading.Event)
+    given_up: set[int] = field(default_factory=set)
+    # Set once the server refuses outputs for the attempt (HTTP 409).
+    sealed: bool = False
+    # Monotonic time after which the terminal report stops waiting for uploads.
+    deadline: float | None = None
+    artifact: str | None = None
+    artifact_error: str | None = None
+
+    @property
+    def uploaded_step(self) -> int:
+        return checkpoint_step(self.uploaded) or 0
+
+    def busy(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def cancel(self) -> None:
+        self.stop.set()
+
+
 def _dataset_file(split: str) -> str:
     return f"dataset-{split}.jsonl"
 
@@ -144,6 +197,19 @@ def _dataset_timeout() -> float:
         return max(1.0, float(value)) if value else DATASET_TIMEOUT_SECONDS
     except ValueError:
         return DATASET_TIMEOUT_SECONDS
+
+
+def _final_upload_seconds() -> float:
+    value = os.getenv("GPUSTACK_POST_TRAINING_FINAL_UPLOAD_SECONDS")
+    try:
+        return max(0.0, float(value)) if value else FINAL_UPLOAD_SECONDS
+    except ValueError:
+        return FINAL_UPLOAD_SECONDS
+
+
+def _output_storage(job) -> bool:
+    """Whether the attempt keeps its checkpoints and artifact in object storage."""
+    return job.get("output_storage") == "s3"
 
 
 def _valid_split(meta) -> bool:
@@ -188,9 +254,16 @@ def _dataset_splits(job, warn: bool = False) -> dict | None:
 def _job_document(job, splits: dict | None) -> dict:
     """The job as the trainer reads it: split files by path, never by URL.
 
-    The presigned URL is a credential and changes with every claim, so it is
-    neither written to disk nor part of the runner's input identity.
+    The presigned URLs of splits and of the stored checkpoint are credentials
+    and change with every claim, so they are neither written to disk nor part
+    of the runner's input identity. The runner reads the restored checkpoint
+    by the job's ``checkpoint`` name.
     """
+    job = {
+        key: value
+        for key, value in job.items()
+        if key not in ("checkpoint_source", "output_storage")
+    }
     if splits is None:
         return job
     return {
@@ -208,16 +281,6 @@ def _job_document(job, splits: dict | None) -> dict:
     }
 
 
-def _file_matches(path: Path, size: int, digest: str) -> bool:
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
-        return False
-    hasher = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(DATASET_CHUNK_BYTES), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest() == digest
-
-
 def _download_split(http, name: str, meta: dict, inputs: Path, cancel) -> None:
     """Stream one split to ``inputs``, bounded by and verified against ``meta``.
 
@@ -225,54 +288,36 @@ def _download_split(http, name: str, meta: dict, inputs: Path, cancel) -> None:
         DatasetInputError: The content exceeds or does not match the metadata.
         _DownloadCancelled: The attempt ended meanwhile.
     """
-    target = inputs / _dataset_file(name)
-    size, digest = meta["size_bytes"], meta["sha256"]
-    if _file_matches(target, size, digest):
+
+    def mismatch(larger: bool) -> Exception:
+        if larger:
+            return DatasetInputError(
+                f"The dataset {name} split is larger than its recorded size."
+            )
+        return DatasetInputError(
+            f"The dataset {name} split does not match its checksum."
+        )
+
+    size = meta["size_bytes"]
+    started = time.monotonic()
+    downloaded = download_verified(
+        http,
+        meta["url"],
+        inputs / _dataset_file(name),
+        size,
+        meta["sha256"],
+        cancel,
+        mismatch,
+    )
+    if not downloaded:
         logger.info("Reusing the verified %s dataset split (%d bytes)", name, size)
         return
-    started = time.monotonic()
-    partial = inputs / f".{target.name}.part"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    hasher, received = hashlib.sha256(), 0
-    try:
-        with (
-            os.fdopen(os.open(partial, flags, 0o600), "wb") as stream,
-            http.stream("GET", meta["url"]) as response,
-        ):
-            response.raise_for_status()
-            for chunk in response.iter_bytes(DATASET_CHUNK_BYTES):
-                if cancel.is_set():
-                    raise _DownloadCancelled()
-                received += len(chunk)
-                if received > size:
-                    raise DatasetInputError(
-                        f"The dataset {name} split is larger than its recorded size."
-                    )
-                hasher.update(chunk)
-                stream.write(chunk)
-        if received != size or hasher.hexdigest() != digest:
-            raise DatasetInputError(
-                f"The dataset {name} split does not match its checksum."
-            )
-        os.replace(partial, target)
-    finally:
-        partial.unlink(missing_ok=True)
     logger.info(
         "Downloaded the %s dataset split (%d bytes) in %.1fs",
         name,
         size,
         time.monotonic() - started,
     )
-
-
-def _download_reason(exc: Exception) -> str:
-    """Describe a download failure without the URL that httpx messages carry."""
-    response = getattr(exc, "response", None)
-    if isinstance(exc, httpx.HTTPStatusError) and response is not None:
-        return f"HTTP {response.status_code}"
-    if isinstance(exc, OSError) and exc.strerror:
-        return exc.strerror
-    return type(exc).__name__
 
 
 class TrainingDeviceError(RuntimeError):
@@ -285,6 +330,10 @@ class _AttemptPaths:
     inputs: Path
     scratch: Path
     output: Path
+    # Checkpoint snapshots and the artifact ZIP awaiting object storage.
+    upload: Path
+    # A stored checkpoint being downloaded before the launch.
+    restore: Path
 
 
 def _workload_log_tail(name: str) -> str | None:
@@ -462,28 +511,21 @@ def _contained_path(root: Path, value: str) -> Path:
     return path
 
 
-def _checkpoint_committed(path: Path, step: int) -> bool:
-    """Whether the runner committed this checkpoint after every rank saved it.
-
-    The runner writes ``.complete`` only after verifying the files that the
-    attempt's backend needs (per-rank RNG state for DDP, ``global_step*``
-    shards for ZeRO), so the marker, not a fixed file list, decides.
-    """
-    marker = path / ".complete"
-    if marker.is_symlink() or not marker.is_file():
-        return False
+def _committed_since(path: Path, since: float | None) -> bool:
+    if since is None:
+        return True
     try:
-        committed = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return (path / ".complete").stat().st_mtime >= since
+    except OSError:
         return False
-    return (
-        isinstance(committed, dict)
-        and committed.get("step") == step
-        and (path / "trainer_state.json").is_file()
-    )
 
 
-def _checkpoint(output: Path) -> str | None:
+def _checkpoint(output: Path, since: float | None = None) -> str | None:
+    """The newest committed checkpoint, relative to ``output``.
+
+    Args:
+        since: Only consider checkpoints committed at or after this time.
+    """
     checkpoints = output / "checkpoints"
     if not checkpoints.is_dir():
         return None
@@ -494,6 +536,7 @@ def _checkpoint(output: Path) -> str | None:
             number.isdigit()
             and _checkpoint_committed(path, int(number))
             and path.resolve().is_relative_to(output.resolve())
+            and _committed_since(path, since)
         ):
             candidates[int(number)] = path
     if candidates:
@@ -513,6 +556,9 @@ def _load_progress(path: Path, attempt: int) -> dict:
                 value = stored.get(key)
                 if isinstance(value, int) and value >= 0:
                     progress[key] = value
+            uploaded = stored.get("uploaded_checkpoint")
+            if checkpoint_step(uploaded) is not None:
+                progress["uploaded_checkpoint"] = uploaded
     except (OSError, ValueError, AttributeError):
         logger.warning("Ignoring unreadable training report progress at %s", path)
     return progress
@@ -548,7 +594,10 @@ class PostTrainingManager:
         ).lower() in ("1", "true", "yes")
         self._directory = Path(config.data_dir) / "post-training"
         # Dataset downloads by workload name; only the sync thread mutates it.
-        self._downloads: dict[str, _DatasetDownload] = {}
+        self._downloads: dict[str, _InputDownload] = {}
+        # Object-storage uploads by workload name; their threads only set
+        # fields, and only the sync thread adds or removes entries.
+        self._uploads: dict[str, _OutputUploads] = {}
         self._tokenizer_preview = (
             TrainingTokenizerPreview(config, self._image, self._directory)
             if self._image
@@ -619,6 +668,8 @@ class PostTrainingManager:
             inputs=root / f"attempt-{attempt}",
             scratch=root / f"scratch-{attempt}",
             output=root / "output",
+            upload=root / f"upload-{attempt}",
+            restore=root / f"restore-{attempt}",
         )
 
     def _attempt_paths(self, worker_id: int, job) -> _AttemptPaths:
@@ -653,7 +704,8 @@ class PostTrainingManager:
 
     def _remove_attempt_files(self, paths: _AttemptPaths) -> None:
         self._forget_download(paths.name)
-        for directory in (paths.inputs, paths.scratch):
+        self._forget_uploads(paths.name)
+        for directory in (paths.inputs, paths.scratch, paths.upload, paths.restore):
             if directory.is_dir() and not directory.is_symlink():
                 shutil.rmtree(directory, ignore_errors=True)
 
@@ -662,12 +714,18 @@ class PostTrainingManager:
         if download is not None:
             download.cancel.set()
 
+    def _forget_uploads(self, name: str) -> None:
+        uploads = self._uploads.pop(name, None)
+        if uploads is not None:
+            uploads.cancel()
+
     def _remove_inactive(self, worker_id: int, attempts: list[dict]) -> None:
         active = {(int(job["id"]), int(job["attempt"])) for job in attempts}
-        for name in list(self._downloads):
+        for name in list(self._downloads) + list(self._uploads):
             match = WORKLOAD_NAME.match(name)
             if match and (int(match.group(2)), int(match.group(3))) not in active:
                 self._forget_download(name)
+                self._forget_uploads(name)
         for workload in list_workloads(labels={"type": "post-training"}) or []:
             if (workload.labels or {}).get("type") != "post-training":
                 continue
@@ -702,11 +760,18 @@ class PostTrainingManager:
                 delete_workload(paths.name)
                 if get_workload(paths.name) is not None:
                     return
+            # The runner saved a checkpoint on SIGTERM; store it first.
+            if self._final_upload_pending(client, worker.id, job, paths):
+                return
+            if logs is None and _output_storage(job):
+                logs = _file_tail(paths.output / "training.log", TRAINING_LOG_LIMIT)
             self._report(client, worker.id, job, "cancelled", paths.output, logs=logs)
             return
         if workload is None:
             # Inputs may hold dataset downloads; job.json marks a launch.
             if (paths.inputs / JOB_FILE).exists():
+                if self._final_upload_pending(client, worker.id, job, paths):
+                    return
                 self._report(
                     client,
                     worker.id,
@@ -717,7 +782,7 @@ class PostTrainingManager:
                     error_category="unknown",
                 )
                 return
-            splits = self._prepared_datasets(client, worker, job, paths)
+            splits = self._prepared_inputs(client, worker, job, paths)
             if splits is False:
                 return
             try:
@@ -743,6 +808,8 @@ class PostTrainingManager:
                 self._downloads.pop(paths.name, None)
             return
         if workload.state not in TERMINAL_WORKLOAD_STATES:
+            if _output_storage(job):
+                self._sync_checkpoint_upload(client, worker.id, job, paths)
             self._report(
                 client,
                 worker.id,
@@ -754,79 +821,113 @@ class PostTrainingManager:
             return
         self._finish(client, worker.id, job, workload, paths.name, paths.output)
 
-    def _prepared_datasets(self, client, worker, job, paths: _AttemptPaths):
-        """Download the attempt's split files without blocking the sync loop.
+    def _restore_source(self, job, paths: _AttemptPaths) -> dict | None:
+        """The stored checkpoint to download, or None when none is needed.
+
+        Raises:
+            ValueError: The claim's stored checkpoint is malformed.
+        """
+        source = checkpoint_source(job)
+        if source is None or checkpoint_reusable(paths.output, source):
+            return None
+        return source
+
+    def _prepared_inputs(self, client, worker, job, paths: _AttemptPaths):
+        """Download the attempt's inputs without blocking the sync loop.
+
+        The inputs are the dataset split files and, when the job continues a
+        checkpoint kept in object storage that this Worker does not hold, that
+        checkpoint.
 
         Returns:
-            The verified splits, None for an inline dataset, or False while the
+            The verified splits, None for an inline dataset, or False while a
             download is pending, will be retried, or has failed the attempt.
         """
         try:
             splits = _dataset_splits(job, warn=paths.name not in self._downloads)
         except DatasetInputError as exc:
-            self._report(
-                client,
-                worker.id,
-                job,
-                "failed",
-                paths.output,
-                error=str(exc),
-                error_category="input",
-            )
+            self._fail_before_launch(client, worker, job, paths, "input", str(exc))
             return False
-        if splits is None:
+        try:
+            source = self._restore_source(job, paths)
+        except ValueError as exc:
+            self._fail_before_launch(client, worker, job, paths, "executor", str(exc))
+            return False
+        if splits is None and source is None and paths.name not in self._downloads:
             return None
-        download = self._downloads.setdefault(paths.name, _DatasetDownload())
+        download = self._downloads.setdefault(paths.name, _InputDownload())
         if download.thread is not None and download.thread.is_alive():
             return False
         if download.ready:
             return splits
         if download.error is not None:
             category, message = download.error
-            self._report(
-                client,
-                worker.id,
-                job,
-                "failed",
-                paths.output,
-                error=message,
-                error_category=category,
-            )
+            self._fail_before_launch(client, worker, job, paths, category, message)
             return False
         if time.monotonic() < download.retry_at:
             return False
         paths.inputs.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Each try uses this claim's URLs; a later claim renews expired ones.
         download.thread = threading.Thread(
-            target=self._download_datasets,
-            args=(download, job, splits, paths.inputs),
-            name=f"{paths.name}-dataset",
+            target=self._download_inputs,
+            args=(download, job, splits, source, paths),
+            name=f"{paths.name}-inputs",
             daemon=True,
         )
         download.thread.start()
         return False
 
+    def _fail_before_launch(self, client, worker, job, paths, category, message):
+        self._report(
+            client,
+            worker.id,
+            job,
+            "failed",
+            paths.output,
+            error=message,
+            error_category=category,
+        )
+
     @staticmethod
-    def _download_datasets(download: _DatasetDownload, job, splits, inputs) -> None:
+    def _download_inputs(
+        download: _InputDownload, job, splits, source, paths: _AttemptPaths
+    ) -> None:
         attempt = f"attempt {job.get('attempt')} of training job {job.get('id')}"
+        stage = "the dataset"
         try:
             with httpx.Client(timeout=_dataset_timeout()) as http:
-                for name, meta in splits.items():
+                for name, meta in (splits or {}).items():
                     if download.cancel.is_set():
                         return
-                    _download_split(http, name, meta, inputs, download.cancel)
+                    _download_split(http, name, meta, paths.inputs, download.cancel)
+                if source is not None:
+                    stage = "the stored checkpoint"
+                    started = time.monotonic()
+                    restore_checkpoint(
+                        http, source, paths.output, paths.restore, download.cancel
+                    )
+                    logger.info(
+                        "Restored %s of %s from object storage in %.1fs",
+                        source["name"],
+                        attempt,
+                        time.monotonic() - started,
+                    )
             download.ready = not download.cancel.is_set()
         except _DownloadCancelled:
             return
         except DatasetInputError as exc:
             logger.warning("The dataset of %s is invalid: %s", attempt, exc)
             download.error = ("input", str(exc))
+        except CheckpointChecksumError:
+            logger.warning("The stored checkpoint of %s failed its checksum", attempt)
+            download.error = ("executor", CHECKPOINT_CHECKSUM_ERROR)
         except Exception as exc:
             # Never log the exception itself: httpx messages include the URL.
             download.failures += 1
             reason = _download_reason(exc)
             logger.warning(
-                "Could not download the dataset of %s (%s), try %d of %d",
+                "Could not download %s of %s (%s), try %d of %d",
+                stage,
                 attempt,
                 reason,
                 download.failures,
@@ -834,13 +935,213 @@ class PostTrainingManager:
             )
             if download.failures >= DATASET_DOWNLOAD_TRIES:
                 category = "executor" if isinstance(exc, OSError) else "network"
+                subject = (
+                    "training dataset"
+                    if stage == "the dataset"
+                    else "stored checkpoint"
+                )
                 download.error = (
                     category,
-                    f"The training dataset could not be downloaded after "
+                    f"The {subject} could not be downloaded after "
                     f"{download.failures} tries ({reason}).",
                 )
             else:
                 download.retry_at = time.monotonic() + DATASET_RETRY_DELAY_SECONDS
+
+    def _output_uploads(self, job, paths: _AttemptPaths) -> _OutputUploads:
+        uploads = self._uploads.get(paths.name)
+        if uploads is None:
+            uploaded = job.get("checkpoint")
+            if checkpoint_step(uploaded) is None:
+                uploaded = None
+            stored = _load_progress(
+                paths.inputs / REPORT_STATE_FILE, int(job["attempt"])
+            ).get("uploaded_checkpoint")
+            if (checkpoint_step(stored) or 0) > (checkpoint_step(uploaded) or 0):
+                uploaded = stored
+            uploads = self._uploads[paths.name] = _OutputUploads(uploaded=uploaded)
+        return uploads
+
+    def _sync_checkpoint_upload(self, client, worker_id, job, paths) -> bool:
+        """Start uploading the attempt's newest checkpoint if the store lacks it.
+
+        Only checkpoints committed after this attempt's launch qualify: older
+        ones on disk were written by an earlier attempt and never accepted.
+
+        Returns:
+            Whether an upload was started.
+        """
+        uploads = self._output_uploads(job, paths)
+        if uploads.sealed or uploads.busy():
+            return False
+        try:
+            launched = (paths.inputs / JOB_FILE).stat().st_mtime
+        except OSError:
+            return False
+        name = _checkpoint(paths.output, since=launched)
+        step = checkpoint_step(name)
+        if step is None or step <= uploads.uploaded_step or step in uploads.given_up:
+            return False
+        uploads.stop = threading.Event()
+        uploads.kind = "checkpoint"
+        uploads.thread = threading.Thread(
+            target=self._upload_checkpoint,
+            args=(uploads, uploads.stop, client, _attempt_ids(worker_id, job)),
+            kwargs={"name": name, "step": step, "paths": paths},
+            name=f"{paths.name}-checkpoint-{step}",
+            daemon=True,
+        )
+        uploads.thread.start()
+        return True
+
+    def _final_upload_pending(self, client, worker_id, job, paths) -> bool:
+        """Whether a terminal report waits for the last checkpoint's upload.
+
+        The wait never blocks the sync loop: the caller returns and asks again
+        on the next sync, until nothing newer is left to store or the final
+        upload deadline has passed.
+        """
+        if not _output_storage(job):
+            return False
+        uploads = self._output_uploads(job, paths)
+        if uploads.sealed:
+            return False
+        now = time.monotonic()
+        if uploads.deadline is None:
+            uploads.deadline = now + _final_upload_seconds()
+        elif now >= uploads.deadline:
+            if uploads.busy() and uploads.kind == "checkpoint":
+                logger.warning(
+                    "Reporting attempt %s of training job %s before its last "
+                    "checkpoint was stored",
+                    job.get("attempt"),
+                    job.get("id"),
+                )
+            uploads.cancel()
+            return False
+        # A started upload is always awaited for at least one sync.
+        started = self._sync_checkpoint_upload(client, worker_id, job, paths)
+        return started or uploads.busy()
+
+    @staticmethod
+    def _upload_checkpoint(uploads, stop, client, ids, name, step, paths) -> None:
+        label = f"{name} of attempt {ids['attempt']} of training job {ids['job_id']}"
+        root = paths.upload / f"checkpoint-{step}"
+        try:
+            shutil.rmtree(root, ignore_errors=True)
+            snapshot_checkpoint(paths.output, name, root)
+            if not _checkpoint_committed(root / name, step):
+                raise OutputSnapshotError("The checkpoint changed while captured")
+            files = manifest_files(root, stop)
+            _upload_with_retries(
+                client, ids, "checkpoint", name, step, root, files, stop, label
+            )
+            if step > uploads.uploaded_step:
+                uploads.uploaded = name
+        except OutputSealed:
+            logger.info("The server no longer accepts outputs of %s", label)
+            uploads.sealed = True
+        except UploadCancelled:
+            return
+        except Exception as exc:
+            if stop.is_set():
+                return
+            logger.warning(
+                "Giving up storing checkpoint %s (%s); it stays on this Worker only",
+                label,
+                _download_reason(exc),
+            )
+            uploads.given_up.add(step)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def _artifact_stored(self, client, worker_id, job, directory, name) -> bool:
+        """Store the deployable adapter; True once the server can serve it.
+
+        Without object storage the archive goes to the server in this call.
+        With it the upload runs in the background and the caller asks again
+        on the next sync.
+
+        Raises:
+            ValueError: An adapter file is not a regular file.
+        """
+        if not _output_storage(job):
+            self._upload_artifact(client, worker_id, job, directory)
+            return True
+        paths = self._attempt_paths(worker_id, job)
+        uploads = self._output_uploads(job, paths)
+        if uploads.artifact == name:
+            return True
+        if uploads.sealed:
+            raise OutputUploadError("The training attempt no longer accepts uploads.")
+        if uploads.artifact_error:
+            raise OutputUploadError(uploads.artifact_error)
+        now = time.monotonic()
+        if uploads.deadline is None:
+            uploads.deadline = now + _final_upload_seconds()
+        elif now >= uploads.deadline:
+            uploads.cancel()
+            raise OutputUploadError(
+                "Uploading the training artifact to shared storage timed out."
+            )
+        if uploads.busy():
+            if uploads.kind == "checkpoint":
+                # A succeeded job keeps no checkpoints.
+                uploads.cancel()
+            return False
+        for item in ("adapter_model.safetensors", "adapter_config.json"):
+            if (directory / item).is_symlink():
+                raise ValueError("Training artifact files must be regular files")
+        uploads.stop = threading.Event()
+        uploads.kind = "artifact"
+        uploads.thread = threading.Thread(
+            target=self._upload_artifact_object,
+            args=(uploads, uploads.stop, client, _attempt_ids(worker_id, job)),
+            kwargs={"name": name, "directory": directory, "paths": paths},
+            name=f"{paths.name}-artifact",
+            daemon=True,
+        )
+        uploads.thread.start()
+        return False
+
+    @staticmethod
+    def _upload_artifact_object(uploads, stop, client, ids, name, directory, paths):
+        label = (
+            f"the artifact of attempt {ids['attempt']} of training job {ids['job_id']}"
+        )
+        root = paths.upload / "artifact"
+        try:
+            shutil.rmtree(root, ignore_errors=True)
+            root.mkdir(parents=True, mode=0o700)
+            archive = root / ARTIFACT_FILE
+            with archive.open("wb") as stream:
+                write_artifact_zip(stream, directory)
+            files = [
+                {
+                    "path": ARTIFACT_FILE,
+                    "size_bytes": archive.stat().st_size,
+                    "sha256": file_sha256(archive, stop),
+                }
+            ]
+            _upload_with_retries(
+                client, ids, "artifact", name, None, root, files, stop, label
+            )
+            uploads.artifact = name
+        except OutputSealed:
+            logger.info("The server no longer accepts outputs of %s", label)
+            uploads.sealed = True
+        except UploadCancelled:
+            pass
+        except OutputUploadError as exc:
+            uploads.artifact_error = str(exc)
+        except Exception as exc:
+            if stop.is_set():
+                return
+            uploads.artifact_error = (
+                f"Training artifact could not be packaged ({_download_reason(exc)})."
+            )
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     def _launch(self, worker, job, paths: _AttemptPaths, splits=None):
         inputs, scratch, output = paths.inputs, paths.scratch, paths.output
@@ -972,7 +1273,10 @@ class PostTrainingManager:
                     or not (directory / "adapter_model.safetensors").is_file()
                 ):
                     raise ValueError("The PEFT adapter is incomplete")
-                self._upload_artifact(client, worker_id, job, directory)
+                if not self._artifact_stored(
+                    client, worker_id, job, directory, result["artifact"]
+                ):
+                    return
                 artifact, state, error = result["artifact"], "succeeded", None
                 category = None
                 if result.get("calibration_runtime"):
@@ -985,12 +1289,19 @@ class PostTrainingManager:
                             "Ignoring invalid training calibration metadata for job %s",
                             job["id"],
                         )
+            except OutputUploadError as exc:
+                error = str(exc)
+                category = "executor"
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error = message or f"Training artifact could not be verified: {exc}"
                 category = category or "executor"
         else:
             error = message or error
             category = category or "executor"
+        if state != "succeeded" and self._final_upload_pending(
+            client, worker_id, job, self._attempt_paths(worker_id, job)
+        ):
+            return
         # Upload/read the terminal state before removing diagnostic data.
         self._report(
             client,
@@ -1008,16 +1319,8 @@ class PostTrainingManager:
 
     @staticmethod
     def _upload_artifact(client, worker_id, job, directory):
-        names = ("adapter_model.safetensors", "adapter_config.json")
         with tempfile.TemporaryFile() as stream:
-            with ZipFile(stream, "w", compression=ZIP_STORED) as bundle:
-                for name in names:
-                    item = directory / name
-                    if item.is_symlink():
-                        raise ValueError(
-                            "Training artifact files must be regular files"
-                        )
-                    bundle.write(item, arcname=name)
+            write_artifact_zip(stream, directory)
             size = stream.tell()
             stream.seek(0)
             response = client.post(
@@ -1074,6 +1377,15 @@ class PostTrainingManager:
                 continue
             break
         trajectories = _trajectories(output / "trajectories.jsonl", attempt)
+        if _output_storage(job):
+            # Only a checkpoint in the store can resume elsewhere; until one
+            # is, the claim's value keeps the server's record unchanged.
+            uploads = self._output_uploads(job, paths)
+            checkpoint = uploads.uploaded or job.get("checkpoint")
+            if uploads.uploaded:
+                progress["uploaded_checkpoint"] = uploads.uploaded
+        else:
+            checkpoint = _checkpoint(output)
         image_digest = training_image_digest(self._image)
         payload = {
             **base,
@@ -1083,7 +1395,7 @@ class PostTrainingManager:
             "trajectories": (
                 trajectories if len(trajectories) > progress["trajectories"] else []
             ),
-            "checkpoint": _checkpoint(output),
+            "checkpoint": checkpoint,
             "artifact": artifact,
             "error": error,
             "logs": logs,
@@ -1111,6 +1423,56 @@ class PostTrainingManager:
             "/post-training/worker/report", json={**payload, "metrics": metrics}
         )
         response.raise_for_status()
+
+
+def _attempt_ids(worker_id, job) -> dict:
+    return {"worker_id": worker_id, "job_id": job["id"], "attempt": int(job["attempt"])}
+
+
+def _upload_with_retries(client, ids, kind, name, step, root, files, stop, label):
+    """Upload one output, retrying failures that a new upload may fix.
+
+    Raises:
+        OutputSealed: The server refuses outputs of the attempt.
+        UploadCancelled: ``stop`` was set during a transfer.
+        OutputUploadError: An upload failed after all retries.
+    """
+    started = time.monotonic()
+    for tries in range(1, OUTPUT_UPLOAD_TRIES + 1):
+        if stop.is_set():
+            raise UploadCancelled()
+        try:
+            # A plain client: the server's credentials never reach the store.
+            with httpx.Client(timeout=_dataset_timeout()) as http:
+                upload_output(client, http, ids, kind, name, step, root, files, stop)
+        except (OutputSealed, UploadCancelled):
+            raise
+        except Exception as exc:
+            if stop.is_set():
+                raise UploadCancelled() from None
+            # Never log the exception itself: httpx messages include the URL.
+            reason = _download_reason(exc)
+            logger.warning(
+                "Could not store %s (%s), try %d of %d",
+                label,
+                reason,
+                tries,
+                OUTPUT_UPLOAD_TRIES,
+            )
+            if tries == OUTPUT_UPLOAD_TRIES:
+                raise OutputUploadError(
+                    f"Training {kind} could not be uploaded to shared storage ({reason})."
+                ) from None
+            stop.wait(OUTPUT_RETRY_DELAY_SECONDS)
+            continue
+        logger.info(
+            "Stored %s (%d files, %d bytes) in %.1fs",
+            label,
+            len(files),
+            sum(item["size_bytes"] for item in files),
+            time.monotonic() - started,
+        )
+        return
 
 
 def _gpu_assignments(job) -> list[dict]:

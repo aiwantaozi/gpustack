@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -24,6 +24,10 @@ from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import post_training_eval_tasks as routes
 from gpustack.routes.routes import api_router
 from gpustack.schemas.post_training import PostTrainingDataset, TrainingRecord
+from gpustack.schemas.post_training_candidates import (
+    PostTrainingCandidate,
+    PostTrainingCandidateComparison,
+)
 from gpustack.schemas.post_training_eval_tasks import (
     EvaluationTaskCreate,
     PostTrainingEvaluationCase,
@@ -32,6 +36,7 @@ from gpustack.schemas.post_training_eval_tasks import (
 )
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server import post_training_eval_tasks as service
+from gpustack.server import post_training_eval_runner as runner_service
 from gpustack.server import post_training_judge as judging
 from gpustack.server.deps import get_session
 from gpustack.server.post_training_candidates import ScoringInstance
@@ -69,13 +74,54 @@ async def session_factory(monkeypatch):
                 PostTrainingEvaluationTask.__table__,
                 PostTrainingEvaluationCase.__table__,
                 PostTrainingEvaluationLog.__table__,
+                PostTrainingCandidate.__table__,
+                PostTrainingCandidateComparison.__table__,
             ],
         )
     monkeypatch.setattr(service, "async_session", session)
+    monkeypatch.setattr(runner_service, "async_session", session)
     try:
         yield session
     finally:
         await engine.dispose()
+
+
+class FakeSandbox:
+    def __init__(self):
+        self.baseline_score = None
+
+    async def call(self, name, *args):
+        if name == "custom_scores":
+            return service._custom_scores(*args)
+        assert name == "baseline_score" and self.baseline_score is not None
+        return self.baseline_score(*args)
+
+
+@pytest.fixture
+def sandbox():
+    return FakeSandbox()
+
+
+@pytest.fixture
+def runner(session_factory, sandbox):
+    return runner_service.EvalRunner(sandbox, runner_id="eval-tests-1")
+
+
+async def _claim(runner):
+    claimed = await runner.claim()
+    assert claimed is not None
+    return claimed
+
+
+async def _run_next(runner):
+    await runner.execute(*(await _claim(runner)))
+
+
+async def _expire(session_factory, task_id):
+    async with session_factory() as session:
+        task = await session.get(PostTrainingEvaluationTask, task_id)
+        task.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await session.commit()
 
 
 @pytest.mark.parametrize(
@@ -184,7 +230,7 @@ def _reuse(source_id, **options):
 
 @pytest.mark.asyncio
 async def test_rescore_frozen_two_target_outputs_with_coverage(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, sandbox, model_runtime, monkeypatch
 ):
     generate = AsyncMock(
         side_effect=[
@@ -203,8 +249,7 @@ async def test_rescore_frozen_two_target_outputs_with_coverage(
                 baseline_model_id=20, concurrency=1, system_prompt="Frozen prompt"
             ),
         )
-    controller = service.EvaluationTaskController()
-    assert await controller.run_next()
+    await _run_next(runner)
     async with session_factory() as session:
         original = await routes.get_evaluation_cases(source.id, session, _ctx())
         dataset = await session.get(PostTrainingDataset, 1)
@@ -244,13 +289,15 @@ async def test_rescore_frozen_two_target_outputs_with_coverage(
         await session.delete(stored_source)
         await session.commit()
 
-    claim = await controller._claim()
-    cases = await controller._pending_cases(claim, 1)
-    result = await controller._evaluate_batch(
+    executor = service.EvaluationTaskExecutor(sandbox)
+    claim, lease = await _claim(runner)
+    cases = await executor._pending_cases(claim, 1)
+    result = await executor._evaluate_batch(
         None, _reuse(source.id, scorers=["numeric"]), cases, claim.targets, []
     )
-    await controller._save_results(claim, cases, result)
-    assert await service.EvaluationTaskController().run_next()
+    await executor._save_results(claim, lease, cases, result)
+    await _expire(session_factory, claim.id)
+    await _run_next(runner)
     async with session_factory() as session:
         task = await routes.get_evaluation(reused.id, session, _ctx())
         report = await routes.get_evaluation_cases(reused.id, session, _ctx())
@@ -304,7 +351,7 @@ async def test_rescore_requires_a_visible_successful_custom_source(
 
 @pytest.mark.asyncio
 async def test_rescore_judges_only_saved_outputs_using_the_new_frozen_rubric(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, model_runtime, monkeypatch
 ):
     generate = AsyncMock(return_value="0")
     grade = AsyncMock(return_value='{"score":4,"passed":true,"reason":"Accurate"}')
@@ -312,8 +359,7 @@ async def test_rescore_judges_only_saved_outputs_using_the_new_frozen_rubric(
     monkeypatch.setattr(judging, "complete_case", grade)
     async with session_factory() as session:
         source = await _create_custom(session, _request(judge=_judge()), owner=1)
-    controller = service.EvaluationTaskController()
-    assert await controller.run_next()
+    await _run_next(runner)
     async with session_factory() as session:
         missing = await session.get(PostTrainingEvaluationCase, 2)
         missing.results = []
@@ -347,7 +393,7 @@ async def test_rescore_judges_only_saved_outputs_using_the_new_frozen_rubric(
         assert stored.config["judge_runtime"]["generation"] == "generation-31"
         assert stored.config["source_task_id"] == source.id
     grade.return_value = '{"score":4,"passed":false,"reason":"Higher threshold"}'
-    assert await controller.run_next()
+    await _run_next(runner)
     async with session_factory() as session:
         task = await routes.get_evaluation(reused.id, session, _ctx(1))
         report = await routes.get_evaluation_cases(reused.id, session, _ctx(1))
@@ -376,13 +422,12 @@ async def test_rescore_judges_only_saved_outputs_using_the_new_frozen_rubric(
 
 @pytest.mark.asyncio
 async def test_cancel_in_flight_rescore_keeps_only_the_frozen_outputs(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, model_runtime, monkeypatch
 ):
     monkeypatch.setattr(service, "complete_case", AsyncMock(return_value="0"))
     async with session_factory() as session:
         source = await _create_custom(session, _request(concurrency=1))
-    controller = service.EvaluationTaskController()
-    assert await controller.run_next()
+    await _run_next(runner)
 
     started = asyncio.Event()
     stopped = asyncio.Event()
@@ -395,14 +440,14 @@ async def test_cancel_in_flight_rescore_keeps_only_the_frozen_outputs(
             stopped.set()
 
     monkeypatch.setattr(judging, "complete_case", judge)
-    monkeypatch.setattr(service, "_POLL_INTERVAL", 0.01)
+    runner.lease_seconds = 0.03
     async with session_factory() as session:
         task = await routes.create_evaluation(
             _reuse(source.id, scorers=["text"], judge=_judge(), concurrency=1),
             session,
             _ctx(),
         )
-    running = asyncio.create_task(controller.run_next())
+    running = asyncio.create_task(_run_next(runner))
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
         async with session_factory() as session:
@@ -436,13 +481,13 @@ async def test_cancel_in_flight_rescore_keeps_only_the_frozen_outputs(
 
 @pytest.mark.asyncio
 async def test_rescore_api_returns_source_and_coverage_without_generation_fields_in_request(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, model_runtime, monkeypatch
 ):
     monkeypatch.setenv("GPUSTACK_POST_TRAINING_ENABLED", "true")
     monkeypatch.setattr(service, "complete_case", AsyncMock(return_value="0"))
     async with session_factory() as session:
         source = await _create_custom(session, _request(), owner=1)
-    assert await service.EvaluationTaskController().run_next()
+    await _run_next(runner)
 
     async def override_session():
         async with session_factory() as session:
@@ -471,7 +516,7 @@ async def test_rescore_api_returns_source_and_coverage_without_generation_fields
         assert submitted["summary"]["generation_calls"] == 0
         assert submitted["summary"]["models"][0]["available_outputs"] == 2
         assert "judge_runtime" not in submitted
-        assert await service.EvaluationTaskController().run_next()
+        await _run_next(runner)
         case_response = await client.get(f"{path}/{submitted['id']}/cases")
         assert case_response.status_code == 200
         assert case_response.json()["items"][0]["results"][0]["scores"] == {"text": 1.0}
@@ -479,7 +524,7 @@ async def test_rescore_api_returns_source_and_coverage_without_generation_fields
 
 @pytest.mark.asyncio
 async def test_evaluation_logs_record_run_phases_and_paginate(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, model_runtime, monkeypatch
 ):
     monkeypatch.setattr(service, "complete_case", AsyncMock(return_value="candidate"))
     monkeypatch.setattr(
@@ -493,7 +538,7 @@ async def test_evaluation_logs_record_run_phases_and_paginate(
         task = await _create_custom(session, _request(judge=_judge()))
         initial = await routes.get_evaluation_logs(task.id, session, _ctx())
         assert [event.event for event in initial.items] == ["task_submitted"]
-    assert await service.EvaluationTaskController().run_next()
+    await _run_next(runner)
     async with session_factory() as session:
         latest = await routes.get_evaluation_logs(task.id, session, _ctx(), limit=2)
         previous = await routes.get_evaluation_logs(
@@ -538,7 +583,7 @@ async def test_old_completed_task_has_no_synthetic_logs(session_factory):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scorers", [[], ["numeric", "text"]])
 async def test_run_persists_judge_evidence_with_independent_coverage(
-    scorers, session_factory, model_runtime, monkeypatch
+    scorers, session_factory, runner, model_runtime, monkeypatch
 ):
     monkeypatch.setattr(
         service, "complete_case", AsyncMock(side_effect=["0", "0", "1", "1"])
@@ -568,7 +613,7 @@ async def test_run_persists_judge_evidence_with_independent_coverage(
         assert "judge_runtime" not in task.model_dump()
         assert "private-token" not in str(stored.config)
 
-    assert await service.EvaluationTaskController().run_next()
+    await _run_next(runner)
     async with session_factory() as session:
         task = await routes.get_evaluation(task.id, session, _ctx())
         report = await routes.get_evaluation_cases(task.id, session, _ctx())
@@ -596,7 +641,7 @@ async def test_run_persists_judge_evidence_with_independent_coverage(
 
 @pytest.mark.asyncio
 async def test_judge_only_run_keeps_failed_evidence_for_a_reference_free_case(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, model_runtime, monkeypatch
 ):
     monkeypatch.setattr(service, "complete_case", AsyncMock(return_value="Answer"))
     completion = AsyncMock(side_effect=httpx.ReadTimeout("private worker address"))
@@ -608,7 +653,7 @@ async def test_judge_only_run_keeps_failed_evidence_for_a_reference_free_case(
             include_references=False,
         )
 
-    assert await service.EvaluationTaskController().run_next()
+    await _run_next(runner)
     async with session_factory() as session:
         task = await routes.get_evaluation(task.id, session, _ctx())
         report = await routes.get_evaluation_cases(task.id, session, _ctx())
@@ -633,7 +678,7 @@ async def test_judge_only_run_keeps_failed_evidence_for_a_reference_free_case(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("before_batch", [True, False])
 async def test_run_never_commits_judge_evidence_from_a_changed_generation(
-    before_batch, session_factory, model_runtime, monkeypatch
+    before_batch, session_factory, runner, model_runtime, monkeypatch
 ):
     generate = AsyncMock(return_value="0")
     grade = AsyncMock(return_value='{"score":3,"passed":true,"reason":"Correct"}')
@@ -653,7 +698,7 @@ async def test_run_never_commits_judge_evidence_from_a_changed_generation(
         return await resolve(session, model_id, **kwargs)
 
     monkeypatch.setattr(service, "resolve_runtime", resolve_changed)
-    assert await service.EvaluationTaskController().run_next()
+    await _run_next(runner)
     async with session_factory() as session:
         task = await routes.get_evaluation(task.id, session, _ctx())
         report = await routes.get_evaluation_cases(task.id, session, _ctx())
@@ -735,7 +780,7 @@ async def test_judge_preview_is_tenant_scoped_and_reports_safe_validation_errors
 
 @pytest.mark.asyncio
 async def test_custom_run_persists_per_case_results_and_request_options(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, model_runtime, monkeypatch
 ):
     complete = AsyncMock(
         side_effect=[
@@ -762,7 +807,7 @@ async def test_custom_run_persists_per_case_results_and_request_options(
         assert (task.state, task.case_count, task.completed_cases) == ("queued", 2, 0)
         assert "private-token" not in str(task.model_dump())
 
-    assert await service.EvaluationTaskController().run_next()
+    await _run_next(runner)
 
     async with session_factory() as session:
         task = await routes.get_evaluation(task.id, session, _ctx())
@@ -810,7 +855,7 @@ async def test_custom_run_persists_per_case_results_and_request_options(
 
 @pytest.mark.asyncio
 async def test_baseline_run_resumes_without_replaying_committed_cases(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, sandbox, model_runtime, monkeypatch
 ):
     monkeypatch.setattr(
         service, "baseline_catalog", lambda: [{"id": "sample", "version": "v1"}]
@@ -828,9 +873,7 @@ async def test_baseline_run_resumes_without_replaying_committed_cases(
         ]
     )
     monkeypatch.setattr(service, "load_baseline_cases", benchmark_load)
-    monkeypatch.setattr(
-        service, "score_baseline_case", lambda case, _output: {"quality": 1.0}
-    )
+    sandbox.baseline_score = lambda _case, _output: {"quality": 1.0}
     complete = AsyncMock(return_value="second")
     monkeypatch.setattr(service, "complete_case", complete)
 
@@ -845,16 +888,19 @@ async def test_baseline_run_resumes_without_replaying_committed_cases(
             session,
             _ctx(),
         )
-    first = service.EvaluationTaskController()
-    claim = await first._claim()
-    await first._prepare_cases(claim)
+    first = service.EvaluationTaskExecutor(sandbox)
+    claim, lease = await _claim(runner)
+    await first._prepare_cases(claim, lease)
     cases = await first._pending_cases(claim, 1)
     await first._save_results(
         claim,
+        lease,
         cases,
         [[{"model_id": 10, "output": "first", "scores": {"quality": 1.0}}]],
     )
-    await service.EvaluationTaskController().run_next()
+    await _expire(session_factory, claim.id)
+    next_runner = runner_service.EvalRunner(sandbox, runner_id="eval-tests-2")
+    await _run_next(next_runner)
 
     benchmark_load.assert_awaited_once()
     complete.assert_awaited_once()
@@ -866,8 +912,62 @@ async def test_baseline_run_resumes_without_replaying_committed_cases(
 
 
 @pytest.mark.asyncio
+async def test_takeover_resumes_the_first_uncommitted_evaluation_batch(
+    session_factory, runner, sandbox, model_runtime, monkeypatch
+):
+    second_batch_started = asyncio.Event()
+    release_stale_batch = asyncio.Event()
+
+    async def complete(_client, _runtime, messages, _config):
+        if messages[-1]["content"] == "Number 0?":
+            return "0"
+        second_batch_started.set()
+        await release_stale_batch.wait()
+        return "stale"
+
+    monkeypatch.setattr(service, "complete_case", complete)
+    async with session_factory() as session:
+        created = await _create_custom(session, _request(concurrency=1))
+    first = service.EvaluationTaskExecutor(sandbox)
+    claimed, lease = await _claim(runner)
+    # Leaving the heartbeat parked lets a second runner claim the running task.
+    stale = asyncio.create_task(first.execute(claimed, lease))
+    try:
+        await asyncio.wait_for(second_batch_started.wait(), timeout=2)
+        async with session_factory() as session:
+            task = await routes.get_evaluation(created.id, session, _ctx())
+            assert (task.state, task.completed_cases) == ("running", 1)
+        await _expire(session_factory, created.id)
+        replacement = runner_service.EvalRunner(sandbox, runner_id="eval-tests-2")
+        complete_second = AsyncMock(return_value="1")
+        monkeypatch.setattr(service, "complete_case", complete_second)
+        await _run_next(replacement)
+        release_stale_batch.set()
+        with pytest.raises(service.EvaluationInterrupted):
+            await asyncio.wait_for(stale, timeout=2)
+    finally:
+        if not stale.done():
+            stale.cancel()
+            await asyncio.gather(stale, return_exceptions=True)
+
+    complete_second.assert_awaited_once()
+    assert complete_second.await_args.args[2][-1]["content"] == "Number 1?"
+    async with session_factory() as session:
+        task = await routes.get_evaluation(created.id, session, _ctx())
+        report = await routes.get_evaluation_cases(created.id, session, _ctx())
+        logs = await routes.get_evaluation_logs(created.id, session, _ctx())
+    assert (task.state, task.completed_cases) == ("succeeded", 2)
+    assert [item.results[0].output for item in report.items] == ["0", "1"]
+    assert [
+        entry.details["completed"]
+        for entry in logs.items
+        if entry.event == "batch_completed"
+    ] == [1, 2]
+
+
+@pytest.mark.asyncio
 async def test_ifeval_aggregates_prompts_and_instructions_with_their_own_denominators(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, sandbox, model_runtime, monkeypatch
 ):
     monkeypatch.setattr(
         service,
@@ -898,7 +998,7 @@ async def test_ifeval_aggregates_prompts_and_instructions_with_their_own_denomin
             "instruction_level_strict_accuracy": correct,
         }
 
-    monkeypatch.setattr(service, "score_baseline_case", score)
+    sandbox.baseline_score = score
     async with session_factory() as session:
         task = await routes.create_evaluation(
             _request(
@@ -911,7 +1011,7 @@ async def test_ifeval_aggregates_prompts_and_instructions_with_their_own_denomin
             _ctx(),
         )
 
-    await service.EvaluationTaskController().run_next()
+    await _run_next(runner)
 
     async with session_factory() as session:
         task = await routes.get_evaluation(task.id, session, _ctx())
@@ -929,12 +1029,14 @@ async def test_ifeval_aggregates_prompts_and_instructions_with_their_own_denomin
 
 
 @pytest.mark.asyncio
-async def test_cancel_wins_over_late_results(session_factory, model_runtime):
+async def test_cancel_wins_over_late_results(
+    session_factory, runner, sandbox, model_runtime
+):
     async with session_factory() as session:
         task = await _create_custom(session, _request())
-    controller = service.EvaluationTaskController()
-    claim = await controller._claim()
-    cases = await controller._pending_cases(claim, 1)
+    executor = service.EvaluationTaskExecutor(sandbox)
+    claim, lease = await _claim(runner)
+    cases = await executor._pending_cases(claim, 1)
     async with session_factory() as session:
         cancelled = await routes.cancel_evaluation(task.id, session, _ctx())
         assert (cancelled.state, cancelled.completed_cases) == ("cancelled", 0)
@@ -947,15 +1049,18 @@ async def test_cancel_wins_over_late_results(session_factory, model_runtime):
             "cancelled",
         ]
     with pytest.raises(service.EvaluationInterrupted):
-        await controller._save_results(
-            claim, cases, [[{"model_id": 10, "output": "0", "scores": {"text": 1}}]]
+        await executor._save_results(
+            claim,
+            lease,
+            cases,
+            [[{"model_id": 10, "output": "0", "scores": {"text": 1}}]],
         )
-    assert not await controller.run_next()
+    assert await runner.claim() is None
 
 
 @pytest.mark.asyncio
 async def test_resumed_task_with_a_legacy_summary_finishes_with_planned_denominators(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, model_runtime, monkeypatch
 ):
     monkeypatch.setattr(service, "complete_case", AsyncMock(side_effect=["0", "x"]))
     async with session_factory() as session:
@@ -984,7 +1089,7 @@ async def test_resumed_task_with_a_legacy_summary_finishes_with_planned_denomina
         }
         await session.commit()
 
-    assert await service.EvaluationTaskController().run_next()
+    await _run_next(runner)
 
     async with session_factory() as session:
         task = await routes.get_evaluation(created.id, session, _ctx())
@@ -998,7 +1103,7 @@ async def test_resumed_task_with_a_legacy_summary_finishes_with_planned_denomina
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeout_count", [1, 2])
-async def test_inference_timeout_is_retried_once(monkeypatch, timeout_count):
+async def test_inference_timeout_is_retried_once(monkeypatch, sandbox, timeout_count):
     complete = AsyncMock(
         side_effect=[httpx.ReadTimeout("cold start")] * timeout_count + ["ok"]
     )
@@ -1007,7 +1112,7 @@ async def test_inference_timeout_is_retried_once(monkeypatch, timeout_count):
         messages=[{"role": "user", "content": "question"}], reference="ok"
     )
     result = await service._evaluate_target(
-        None, _request(), case, {"model_id": 10}, None
+        sandbox, None, _request(), case, {"model_id": 10}, None
     )
     assert complete.await_count == 2
     if timeout_count == 1:
@@ -1026,7 +1131,7 @@ async def test_custom_rejects_incompatible_reference(session_factory, model_runt
 
 @pytest.mark.asyncio
 async def test_cancelling_in_flight_inference_releases_the_executor(
-    session_factory, model_runtime, monkeypatch
+    session_factory, runner, model_runtime, monkeypatch
 ):
     started = asyncio.Event()
     stopped = asyncio.Event()
@@ -1039,11 +1144,11 @@ async def test_cancelling_in_flight_inference_releases_the_executor(
             stopped.set()
 
     monkeypatch.setattr(service, "complete_case", complete)
-    monkeypatch.setattr(service, "_POLL_INTERVAL", 0.01)
+    runner.lease_seconds = 0.03
     async with session_factory() as session:
         task = await _create_custom(session, _request(concurrency=1))
 
-    running = asyncio.create_task(service.EvaluationTaskController().run_next())
+    running = asyncio.create_task(_run_next(runner))
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
         async with session_factory() as session:

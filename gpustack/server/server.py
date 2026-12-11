@@ -48,10 +48,8 @@ from gpustack.security import (
 from gpustack.server.app import create_app
 from gpustack.extension import plugin_needs_instantiation
 from gpustack.server.passwords import set_password
-from gpustack.server.post_training_eval_tasks import (
-    EvaluationTaskController,
-    evaluation_tasks_enabled,
-)
+from gpustack.server.post_training_eval_runner import RunnerSupervisor
+from gpustack.server.post_training_eval_tasks import evaluation_tasks_enabled
 from gpustack.server.post_training_lease import PostTrainingLeaseController
 from gpustack.server.object_store import check_object_store
 from gpustack.server.services import provision_bootstrap_admin_orgs
@@ -380,10 +378,22 @@ class Server:
             logger.info(serving_api_message)
 
         server = uvicorn.Server(config)
-        self._create_async_task(server.serve())
+        self._create_async_task(self._serve_with_eval_runner(server))
         self._create_async_task(self._check_gateway_startup(server))
 
         await asyncio.gather(*self._async_tasks)
+
+    async def _serve_with_eval_runner(self, server: uvicorn.Server) -> None:
+        if not evaluation_tasks_enabled():
+            await server.serve()
+            return
+        runner = asyncio.create_task(RunnerSupervisor(self._config).run())
+        try:
+            await server.serve()
+        finally:
+            if not runner.cancelling():
+                runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
 
     async def _check_gateway_startup(self, server: uvicorn.Server):
         """Confirm the gateway can load its modules and did come up.
@@ -1720,7 +1730,6 @@ class Server:
         # Controllers
         self._start_controllers()
         if evaluation_tasks_enabled():
-            self._create_async_task(EvaluationTaskController().start())
             self._create_async_task(PostTrainingLeaseController().start())
 
         # Extension plugins' leader-only tasks (reconcilers that need a

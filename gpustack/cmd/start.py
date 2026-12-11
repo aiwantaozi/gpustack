@@ -984,6 +984,13 @@ def _add_post_training_storage_options(group) -> None:
         "storage is enabled. The default is 1073741824 (1 GiB).",
         default=get_gpustack_env("POST_TRAINING_DATASET_MAX_BYTES"),
     )
+    group.add_argument(
+        "--post-training-output-max-bytes",
+        type=int,
+        help="Largest total size in bytes of one post-training checkpoint or "
+        "trained artifact stored in S3. The default is 549755813888 (512 GiB).",
+        default=get_gpustack_env("POST_TRAINING_OUTPUT_MAX_BYTES"),
+    )
 
 
 def parse_args(args: argparse.Namespace) -> Config:

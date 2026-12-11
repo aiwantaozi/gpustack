@@ -1,4 +1,4 @@
-"""S3-compatible object storage used by post-training datasets.
+"""S3-compatible object storage used by post-training datasets and outputs.
 
 GPUStack does not run an object store itself; it connects to one configured by
 the administrator. Every key the server writes lives under the configured
@@ -7,10 +7,13 @@ appears in logs, responses or error messages.
 """
 
 import asyncio
+import hashlib
 import logging
 import threading
+import uuid
 from pathlib import Path
-from typing import AsyncIterator, Dict, Optional, Protocol, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Protocol, Tuple
+from urllib.parse import quote
 
 from gpustack.config.config import Config, get_global_config
 
@@ -18,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 STREAM_CHUNK_BYTES = 1024 * 1024
 _NOT_FOUND_CODES = {"404", "NoSuchKey", "NotFound", "NoSuchBucket"}
+_MISSING_UPLOAD_CODES = {"404", "NoSuchUpload"}
 
 
 class ObjectStoreError(Exception):
@@ -37,7 +41,27 @@ class ObjectStore(Protocol):
 
     async def delete(self, key: str) -> None: ...
 
-    def presign_get(self, key: str, expires_seconds: int) -> str: ...
+    def presign_get(
+        self, key: str, expires_seconds: int, filename: Optional[str] = None
+    ) -> str: ...
+
+    def presign_put(self, key: str, expires_seconds: int) -> str: ...
+
+    async def create_multipart(self, key: str) -> str: ...
+
+    def presign_part(
+        self, key: str, upload_id: str, number: int, expires_seconds: int
+    ) -> str: ...
+
+    async def complete_multipart(
+        self, key: str, upload_id: str, etags: List[str]
+    ) -> None: ...
+
+    async def abort_multipart(self, key: str, upload_id: str) -> None: ...
+
+
+def _attachment(filename: str) -> str:
+    return f'attachment; filename="{filename}"'
 
 
 def _error_code(error: Exception) -> str:
@@ -119,12 +143,74 @@ class S3ObjectStore:
             "delete",
         )
 
-    def presign_get(self, key: str, expires_seconds: int) -> str:
+    def presign_get(
+        self, key: str, expires_seconds: int, filename: Optional[str] = None
+    ) -> str:
+        params = {"Bucket": self.bucket, "Key": key}
+        if filename is not None:
+            params["ResponseContentDisposition"] = _attachment(filename)
         return self._client.generate_presigned_url(
-            "get_object",
+            "get_object", Params=params, ExpiresIn=expires_seconds
+        )
+
+    def presign_put(self, key: str, expires_seconds: int) -> str:
+        return self._client.generate_presigned_url(
+            "put_object",
             Params={"Bucket": self.bucket, "Key": key},
             ExpiresIn=expires_seconds,
         )
+
+    async def create_multipart(self, key: str) -> str:
+        response = await self._call(
+            lambda: self._client.create_multipart_upload(Bucket=self.bucket, Key=key),
+            "start a multipart upload of",
+        )
+        return response["UploadId"]
+
+    def presign_part(
+        self, key: str, upload_id: str, number: int, expires_seconds: int
+    ) -> str:
+        return self._client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": self.bucket,
+                "Key": key,
+                "UploadId": upload_id,
+                "PartNumber": number,
+            },
+            ExpiresIn=expires_seconds,
+        )
+
+    async def complete_multipart(
+        self, key: str, upload_id: str, etags: List[str]
+    ) -> None:
+        parts = [
+            {"ETag": etag, "PartNumber": number} for number, etag in enumerate(etags, 1)
+        ]
+        await self._call(
+            lambda: self._client.complete_multipart_upload(
+                Bucket=self.bucket,
+                Key=key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": parts},
+            ),
+            "complete a multipart upload of",
+        )
+
+    async def abort_multipart(self, key: str, upload_id: str) -> None:
+        from botocore.exceptions import ClientError
+
+        def abort():
+            try:
+                self._client.abort_multipart_upload(
+                    Bucket=self.bucket, Key=key, UploadId=upload_id
+                )
+            except ClientError as error:
+                # An upload that was already completed or aborted is gone.
+                if _error_code(error) not in _MISSING_UPLOAD_CODES:
+                    raise
+
+        await self._call(abort, "abort a multipart upload of")
 
     async def check_bucket(self) -> None:
         await self._call(
@@ -156,6 +242,9 @@ class InMemoryObjectStore:
         self.prefix = prefix.strip("/")
         self.objects: Dict[str, Tuple[bytes, str]] = {}
         self.puts = 0
+        # upload_id -> {part number: bytes}, plus the key each upload targets.
+        self.multipart: Dict[str, Dict[int, bytes]] = {}
+        self.multipart_keys: Dict[str, str] = {}
 
     async def put_file(
         self, key: str, path: Path, *, content_type: str = "application/x-ndjson"
@@ -177,8 +266,69 @@ class InMemoryObjectStore:
     async def delete(self, key: str) -> None:
         self.objects.pop(key, None)
 
-    def presign_get(self, key: str, expires_seconds: int) -> str:
-        return f"https://objects.invalid/{key}?X-Amz-Expires={expires_seconds}"
+    def presign_get(
+        self, key: str, expires_seconds: int, filename: Optional[str] = None
+    ) -> str:
+        url = f"https://objects.invalid/{key}?X-Amz-Expires={expires_seconds}"
+        if filename is not None:
+            url += "&response-content-disposition=" + quote(_attachment(filename))
+        return url
+
+    def presign_put(self, key: str, expires_seconds: int) -> str:
+        return f"https://objects.invalid/{key}?X-Amz-Expires={expires_seconds}&put=1"
+
+    async def create_multipart(self, key: str) -> str:
+        upload_id = uuid.uuid4().hex
+        self.multipart[upload_id] = {}
+        self.multipart_keys[upload_id] = key
+        return upload_id
+
+    def presign_part(
+        self, key: str, upload_id: str, number: int, expires_seconds: int
+    ) -> str:
+        return (
+            f"https://objects.invalid/{key}?X-Amz-Expires={expires_seconds}"
+            f"&uploadId={upload_id}&partNumber={number}"
+        )
+
+    async def complete_multipart(
+        self, key: str, upload_id: str, etags: List[str]
+    ) -> None:
+        parts = self.multipart.get(upload_id)
+        if parts is None or self.multipart_keys.get(upload_id) != key:
+            raise ObjectStoreError(
+                "Object storage could not complete a multipart upload of the "
+                "object (NoSuchUpload)"
+            )
+        expected = [_etag(parts[number]) for number in sorted(parts)]
+        if sorted(parts) != list(range(1, len(parts) + 1)) or expected != etags:
+            raise ObjectStoreError(
+                "Object storage could not complete a multipart upload of the "
+                "object (InvalidPart)"
+            )
+        data = b"".join(parts[number] for number in sorted(parts))
+        self.objects[key] = (data, "application/octet-stream")
+        del self.multipart[upload_id], self.multipart_keys[upload_id]
+
+    async def abort_multipart(self, key: str, upload_id: str) -> None:
+        self.multipart.pop(upload_id, None)
+        self.multipart_keys.pop(upload_id, None)
+
+    def put_bytes(self, key: str, data: bytes) -> None:
+        """Store an object as a Worker's presigned PUT would."""
+        self.objects[key] = (data, "application/octet-stream")
+        self.puts += 1
+
+    def upload_part(self, upload_id: str, number: int, data: bytes) -> str:
+        """Store one part as a Worker's presigned part upload would."""
+        if upload_id not in self.multipart:
+            raise ObjectStoreError("Object storage has no such multipart upload")
+        self.multipart[upload_id][number] = data
+        return _etag(data)
+
+
+def _etag(data: bytes) -> str:
+    return f'"{hashlib.md5(data, usedforsecurity=False).hexdigest()}"'
 
 
 _store_lock = threading.Lock()

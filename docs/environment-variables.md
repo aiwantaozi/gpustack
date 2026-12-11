@@ -224,6 +224,26 @@ These weights and windows apply to deployments that declare roles — a prefill-
 | `GPUSTACK_BENCHMARK_DATASET_SHAREGPT_PATH` | ShareGPT dataset path used by the benchmark container when `dataset_name` is set to `ShareGPT`. The default image already includes this dataset. | `/workspace/benchmark-runner/sharegpt_data/ShareGPT_V3_unfiltered_cleaned_split.json` | Worker     |
 | `GPUSTACK_BENCHMARK_REQUEST_TIMEOUT`       | Timeout for each benchmark request in seconds.                                                                                                   | `3600`                                                                                | Worker     |
 
+### Post-Training Evaluation and Candidate Comparison
+
+Set these variables on every server replica. When post-training is enabled, each replica starts an evaluation runner that shares the evaluation and candidate comparison queues.
+
+| Variable | Description | Default |
+| -------- | ----------- | ------- |
+| `GPUSTACK_POST_TRAINING_EVAL_RUNNER_SLOTS` | Concurrent evaluations and comparisons per runner. | `4` |
+| `GPUSTACK_POST_TRAINING_EVAL_MAX_RUNNING_PER_OWNER` | Concurrent evaluations and comparisons per owner across replicas. Set to `0` for no limit. | `2` |
+| `GPUSTACK_POST_TRAINING_EVAL_LEASE_SECONDS` | Lease duration in seconds, with a minimum of 30. | `120` |
+| `GPUSTACK_POST_TRAINING_EVAL_RUNNER_POLL_SECONDS` | Seconds between queue polls when the runner has free slots. | `2` |
+| `GPUSTACK_POST_TRAINING_SCORER_PROCESSES` | Scoring processes per runner. | CPU count capped at `2`, or `1` if unavailable |
+| `GPUSTACK_POST_TRAINING_SCORER_MEMORY_MB` | Address space limit in MiB for each scorer on Linux. | `2048` |
+| `GPUSTACK_POST_TRAINING_SCORER_TIMEOUT_SECONDS` | Deadline for a scoring call once dispatched. | `10` |
+| `GPUSTACK_POST_TRAINING_SCORER_MAX_CALLS` | Calls a scorer handles before it is replaced. | `1000` |
+| `GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES` | Maximum number of held-out cases per comparison. | `1000` |
+| `GPUSTACK_POST_TRAINING_COMPARE_CONCURRENCY` | Maximum requests in flight per comparison. | `4` |
+| `GPUSTACK_POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS` | Minimum read timeout per request. Larger generation budgets can extend it. | `45` |
+
+`GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS` is deprecated and ignored. Candidate comparisons run asynchronously with per-request timeouts.
+
 ### Model Deployment Configuration
 
 !!! note

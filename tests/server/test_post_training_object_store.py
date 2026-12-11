@@ -32,6 +32,7 @@ _FLAGS = {
     "--post-training-s3-addressing-style": "virtual",
     "--post-training-s3-presign-expires-seconds": "900",
     "--post-training-dataset-max-bytes": "2048",
+    "--post-training-output-max-bytes": "4096",
 }
 _EXPECTED = {
     "post_training_s3_endpoint": "http://127.0.0.1:9",
@@ -42,6 +43,7 @@ _EXPECTED = {
     "post_training_s3_addressing_style": "virtual",
     "post_training_s3_presign_expires_seconds": 900,
     "post_training_dataset_max_bytes": 2048,
+    "post_training_output_max_bytes": 4096,
 }
 
 
@@ -138,6 +140,7 @@ def test_defaults_leave_object_storage_disabled(tmp_path):
     assert config.post_training_s3_verify_tls is True
     assert config.post_training_s3_presign_expires_seconds == 3600
     assert config.post_training_dataset_max_bytes == 1024**3
+    assert config.post_training_output_max_bytes == 512 * 1024**3
 
 
 def test_endpoint_requires_a_bucket(tmp_path):
@@ -306,3 +309,88 @@ async def test_storage_endpoint_reports_only_backend_and_limit(
     text = stored.model_dump_json()
     for secret in (_SECRET, "AKIAEXAMPLE", "127.0.0.1", "datasets"):
         assert secret not in text
+
+
+def test_upload_urls_are_signed_for_put_and_parts_without_the_secret(tmp_path):
+    store = S3ObjectStore(_config(tmp_path))
+    key = "gpustack/post-training/jobs/1/outputs/2/artifact.zip"
+    put = urlparse(store.presign_put(key, 21600))
+    part = urlparse(store.presign_part(key, "upload-1", 3, 21600))
+    download = urlparse(store.presign_get(key, 60, filename="training-1-1.zip"))
+    assert put.path == part.path == f"/datasets/{key}"
+    assert parse_qs(put.query)["X-Amz-Expires"] == ["21600"]
+    assert parse_qs(part.query)["uploadId"] == ["upload-1"]
+    assert parse_qs(part.query)["partNumber"] == ["3"]
+    assert parse_qs(download.query)["response-content-disposition"] == [
+        'attachment; filename="training-1-1.zip"'
+    ]
+    for url in (put, part, download):
+        assert _SECRET not in url.geturl()
+
+
+@pytest.mark.asyncio
+async def test_multipart_uploads_complete_in_part_order_and_abort_idempotently(
+    tmp_path,
+):
+    store = S3ObjectStore(_config(tmp_path))
+    key = "gpustack/post-training/jobs/1/outputs/2/model.safetensors"
+    target = {"Bucket": "datasets", "Key": key}
+    with Stubber(store._client) as stub:
+        stub.add_response(
+            "create_multipart_upload",
+            {"UploadId": "upload-1"},
+            expected_params=target,
+        )
+        stub.add_response(
+            "complete_multipart_upload",
+            {},
+            expected_params={
+                **target,
+                "UploadId": "upload-1",
+                "MultipartUpload": {
+                    "Parts": [
+                        {"ETag": '"a"', "PartNumber": 1},
+                        {"ETag": '"b"', "PartNumber": 2},
+                    ]
+                },
+            },
+        )
+        stub.add_response(
+            "abort_multipart_upload",
+            {},
+            expected_params={**target, "UploadId": "upload-2"},
+        )
+        stub.add_client_error(
+            "abort_multipart_upload",
+            service_error_code="NoSuchUpload",
+            http_status_code=404,
+            expected_params={**target, "UploadId": "upload-2"},
+        )
+        stub.add_client_error(
+            "abort_multipart_upload",
+            service_error_code="AccessDenied",
+            http_status_code=403,
+        )
+        assert await store.create_multipart(key) == "upload-1"
+        await store.complete_multipart(key, "upload-1", ['"a"', '"b"'])
+        await store.abort_multipart(key, "upload-2")
+        await store.abort_multipart(key, "upload-2")
+        with pytest.raises(ObjectStoreError) as error:
+            await store.abort_multipart(key, "upload-3")
+        stub.assert_no_pending_responses()
+    assert "AccessDenied" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_in_memory_multipart_mirrors_s3_part_rules():
+    store = InMemoryObjectStore()
+    upload_id = await store.create_multipart("k")
+    second = store.upload_part(upload_id, 2, b"cd")
+    first = store.upload_part(upload_id, 1, b"ab")
+    with pytest.raises(ObjectStoreError):
+        await store.complete_multipart("k", upload_id, [second, first])
+    await store.complete_multipart("k", upload_id, [first, second])
+    assert store.objects["k"][0] == b"abcd" and store.multipart == {}
+    with pytest.raises(ObjectStoreError):
+        await store.complete_multipart("k", upload_id, [first, second])
+    await store.abort_multipart("k", upload_id)

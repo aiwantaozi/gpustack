@@ -1,12 +1,14 @@
 """Persistence and API contracts for post-training candidate promotion."""
 
-from typing import Literal, Optional, Union
+from datetime import datetime
+from typing import ClassVar, Literal, Optional, Union
 
 from pydantic import BaseModel, Field as InputField, FiniteFloat
-from sqlalchemy import Column, JSON
+from sqlalchemy import Column, JSON, Text
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
+from gpustack.schemas.common import UTCDateTime
 from gpustack.schemas.post_training import EvaluationMethod, TrainingMessage
 
 
@@ -40,6 +42,37 @@ class PostTrainingCandidate(SQLModel, BaseModelMixin, table=True):
     published_contract: Optional[str] = Field(default=None, max_length=64)
 
 
+class PostTrainingCandidateComparison(SQLModel, BaseModelMixin, table=True):
+    __tablename__ = "post_training_candidate_comparisons"
+
+    # The candidate's foreign key owns the comparison's lifecycle.
+    deleted_at: ClassVar[None] = None
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    candidate_id: int = Field(
+        foreign_key="post_training_candidates.id", ondelete="CASCADE", index=True
+    )
+    job_id: int = Field(index=True)
+    owner_principal_id: int
+    stage: str = Field(max_length=16)
+    candidate_version: int
+    state: str = Field(default="queued", max_length=16, index=True)
+    case_digest: str = Field(max_length=64)
+    case_count: int
+    completed_cases: int = 0
+    results: list[dict] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
+    generation: Optional[str] = Field(default=None, max_length=64)
+    error: Optional[str] = Field(default=None, sa_column=Column(Text))
+    run_token: Optional[str] = Field(default=None, max_length=32)
+    runner_id: Optional[str] = Field(default=None, max_length=64)
+    lease_expires_at: Optional[datetime] = Field(
+        default=None, sa_type=UTCDateTime, index=True
+    )
+    created_by: int
+
+
 class CandidateBind(BaseModel):
     baseline_model_id: int = InputField(gt=0)
     route_target_id: int = InputField(gt=0)
@@ -47,6 +80,10 @@ class CandidateBind(BaseModel):
 
 class CandidateCompare(BaseModel):
     stage: Literal["baseline", "candidate"]
+    version: int = InputField(ge=1)
+
+
+class CandidateComparisonCancel(BaseModel):
     version: int = InputField(ge=1)
 
 
@@ -97,6 +134,17 @@ class CandidateGateThresholds(BaseModel):
     max_invalid_ratio: float
 
 
+class CandidateComparisonRunPublic(BaseModel):
+    id: int
+    stage: Literal["baseline", "candidate"]
+    state: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    completed_cases: int
+    case_count: int
+    error: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+
+
 class CandidatePublic(BaseModel):
     id: int
     job_id: int
@@ -114,6 +162,7 @@ class CandidatePublic(BaseModel):
     baseline_ready: bool
     baseline_evaluated: bool
     comparison: Optional[CandidateComparisonPublic]
+    comparison_run: Optional[CandidateComparisonRunPublic] = None
     blocker: Optional[str]
     can_publish: bool
     can_rollback: bool

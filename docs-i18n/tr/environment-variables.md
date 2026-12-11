@@ -210,6 +210,26 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 | `GPUSTACK_BENCHMARK_DATASET_SHAREGPT_PATH` | `dataset_name` `ShareGPT` olarak ayarlandığında kıyaslama kapsayıcısı tarafından kullanılan ShareGPT veri kümesi yolu. Varsayılan görüntü zaten bu veri kümesini içeriyor. | `/workspace/benchmark-runner/sharegpt_data/ShareGPT_V3_unfiltered_cleaned_split.json` | İşçi |
 | `GPUSTACK_BENCHMARK_REQUEST_TIMEOUT`       | Her kıyaslama isteği için saniye cinsinden zaman aşımı. | `3600`                                                                                | İşçi |
 
+### Eğitim Sonrası Değerlendirme ve Aday Karşılaştırması { #post-training-evaluation-and-candidate-comparison }
+
+Bu değişkenleri her sunucu replikasında ayarlayın. Eğitim sonrası işlemler etkinleştirildiğinde her replika, değerlendirme ve aday karşılaştırma kuyruklarını paylaşan bir değerlendirme çalıştırıcısı başlatır.
+
+| Değişken | Açıklama | Varsayılan |
+| -------- | ----------- | ------- |
+| `GPUSTACK_POST_TRAINING_EVAL_RUNNER_SLOTS` | Çalıştırıcı başına eşzamanlı değerlendirme ve karşılaştırma sayısı. | `4` |
+| `GPUSTACK_POST_TRAINING_EVAL_MAX_RUNNING_PER_OWNER` | Tüm replikalarda sahip başına eşzamanlı değerlendirme ve karşılaştırma sayısı. Sınırı kaldırmak için `0` olarak ayarlayın. | `2` |
+| `GPUSTACK_POST_TRAINING_EVAL_LEASE_SECONDS` | Kiralama süresi (saniye). En düşük değer 30'dur. | `120` |
+| `GPUSTACK_POST_TRAINING_EVAL_RUNNER_POLL_SECONDS` | Çalıştırıcıda boş yer varken kuyruğun sorgulanma aralığı (saniye). | `2` |
+| `GPUSTACK_POST_TRAINING_SCORER_PROCESSES` | Çalıştırıcı başına puanlama işlemi sayısı. | En fazla `2` olmak üzere CPU çekirdek sayısı. Sayı bilinmiyorsa `1` |
+| `GPUSTACK_POST_TRAINING_SCORER_MEMORY_MB` | Linux'ta her puanlama işleminin adres alanı sınırı (MiB). | `2048` |
+| `GPUSTACK_POST_TRAINING_SCORER_TIMEOUT_SECONDS` | İşleme alınan bir puanlama çağrısının süre sınırı (saniye). | `10` |
+| `GPUSTACK_POST_TRAINING_SCORER_MAX_CALLS` | Bir puanlama işleminin yenilenmeden önce işleyeceği çağrı sayısı. | `1000` |
+| `GPUSTACK_POST_TRAINING_COMPARE_MAX_CASES` | Bir karşılaştırmada ayrılmış değerlendirme kümesinden kullanılabilecek en fazla örnek sayısı. | `1000` |
+| `GPUSTACK_POST_TRAINING_COMPARE_CONCURRENCY` | Karşılaştırma başına en fazla eşzamanlı istek sayısı. | `4` |
+| `GPUSTACK_POST_TRAINING_COMPARE_REQUEST_TIMEOUT_SECONDS` | Her istek için en düşük okuma zaman aşımı (saniye). Daha büyük bir üretim bütçesi bu süreyi uzatabilir. | `45` |
+
+`GPUSTACK_POST_TRAINING_COMPARE_TIMEOUT_SECONDS` artık kullanılmaz ve ayarlansa bile yok sayılır. Aday karşılaştırmaları eşzamansız çalışır ve her isteğin ayrı bir zaman aşımı vardır.
+
 ### Model Dağıtım Yapılandırması { #model-deployment-configuration }
 
 !!! note

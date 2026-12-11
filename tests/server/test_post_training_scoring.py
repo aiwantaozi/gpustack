@@ -5,6 +5,15 @@ import pytest
 
 from gpustack.api.exceptions import InvalidException
 from gpustack.server import post_training_candidates as scoring
+from gpustack.server.post_training_scoring_sandbox import ScorerTimeout
+
+
+class _LocalSandbox:
+    async def call(self, name, *args):
+        return {
+            "grade_json": scoring._grade_json,
+            "grade_numeric": scoring._grade_numeric,
+        }[name](*args)
 
 
 def _messages(prompt):
@@ -118,7 +127,9 @@ async def test_json_reports_field_mismatches_and_separates_schema_validity(monke
         '{"category":"refund","priority":2}',
         method="json",
     )
-    partial, wrong_type, duplicate = await scoring.score_cases(runtime, [case] * 3)
+    partial, wrong_type, duplicate = await scoring.score_cases(
+        runtime, [case] * 3, _LocalSandbox()
+    )
     assert partial["correct"] is False
     assert partial["metrics"]["json_valid"] == 1
     assert partial["metrics"]["schema_valid"] == 1
@@ -127,6 +138,21 @@ async def test_json_reports_field_mismatches_and_separates_schema_validity(monke
     assert wrong_type["metrics"]["schema_valid"] == 0
     assert duplicate["metrics"]["json_valid"] == 0
     assert requests[0]["messages"] == case.messages
+
+
+@pytest.mark.parametrize("method", ["json", "numeric"])
+@pytest.mark.asyncio
+async def test_sandbox_failure_records_an_unscored_case(monkeypatch, method):
+    runtime, _ = _worker(monkeypatch, ["2"])
+    case = scoring.HeldOutCase(_messages("Question"), "2", method=method)
+
+    class FailingSandbox:
+        async def call(self, name, answer, expected):
+            assert (name, answer, expected) == (f"grade_{method}", "2", "2")
+            raise ScorerTimeout()
+
+    [result] = await scoring.score_cases(runtime, [case], FailingSandbox())
+    assert not result["valid"] and not result["correct"]
 
 
 @pytest.mark.parametrize(
@@ -148,7 +174,7 @@ async def test_numeric_grader_needs_complete_scalar_or_final_box(
 ):
     runtime, _ = _worker(monkeypatch, [response])
     case = scoring.HeldOutCase(_messages("Add"), "4", method="numeric")
-    [result] = await scoring.score_cases(runtime, [case])
+    [result] = await scoring.score_cases(runtime, [case], _LocalSandbox())
     assert result["correct"] is correct
     assert bool(result["metrics"]["answer_extracted"]) is parsed
 
@@ -168,7 +194,7 @@ async def test_preference_demands_preferred_choice_in_both_orders(
         chosen="4",
         rejected="5",
     )
-    [result] = await scoring.score_cases(runtime, [case])
+    [result] = await scoring.score_cases(runtime, [case], _LocalSandbox())
     assert result["correct"] is correct
     assert result["metrics"]["requests"] == 2
     first, second = [request["messages"][-1]["content"] for request in requests]
@@ -203,7 +229,7 @@ async def test_worker_tool_case_includes_native_history_and_measures_all_request
         facts={"order": "confirmed"},
     )
 
-    [result] = await scoring.score_cases(runtime, [case])
+    [result] = await scoring.score_cases(runtime, [case], _LocalSandbox())
 
     assert result["method"] == "tool" and result["correct"]
     assert result["metrics"]["requests"] == 2

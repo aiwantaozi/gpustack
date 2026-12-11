@@ -8,7 +8,6 @@ from contextlib import aclosing
 from collections import Counter, defaultdict
 from math import ceil, isfinite
 from time import perf_counter
-from uuid import uuid4
 
 import httpx
 from pydantic import ValidationError
@@ -41,16 +40,14 @@ from gpustack.server.db import async_session
 from gpustack.server.post_training_benchmarks import (
     baseline_catalog,
     load_baseline_cases,
-    score_baseline_case,
 )
 from gpustack.server.post_training_candidates import (
     ScoringInstance,
     _case_inputs,
-    _grade_json,
-    _grade_numeric,
     _without_completion,
 )
 from gpustack.server.post_training_dataset_store import DatasetVersionView, iter_rows
+from gpustack.server.post_training_eval_lease import EvalLease, EvaluationInterrupted
 from gpustack.server.post_training_eval_stats import (
     DEFAULT_BOOTSTRAP_SEED,
     compare_paired_scores,
@@ -61,9 +58,14 @@ from gpustack.server.post_training_inference import (
     resolve_runtime,
 )
 from gpustack.server.post_training_judge import JudgeError, judge_case
+from gpustack.server.post_training_scorers import (  # noqa: F401
+    _custom_scores,
+    _grade_json,
+    _grade_numeric,
+)
+from gpustack.server.post_training_scoring_sandbox import ScorerTimeout, ScoringSandbox
 
 logger = logging.getLogger(__name__)
-_POLL_INTERVAL = 1
 _JUDGE_DEPLOYMENT_UNAVAILABLE = "Pinned judge deployment changed or is unavailable"
 # Causes of a case an arm could not score. Their counts add up to error_cases.
 _ERROR_KINDS = ("timeout", "inference_error", "unscored", "judge_error")
@@ -577,18 +579,6 @@ def summarize_results(
     return summary
 
 
-def _custom_scores(output: str, reference: str, scorers: list[str]) -> dict[str, float]:
-    scores = {}
-    for scorer in scorers:
-        if scorer == "text":
-            scores[scorer] = float(output.strip() == reference)
-        elif scorer == "numeric":
-            scores[scorer] = float(_grade_numeric(output, reference)["correct"])
-        else:
-            scores[scorer] = float(_grade_json(output, reference)["correct"])
-    return scores
-
-
 async def _complete_with_retry(client, runtime, messages, config) -> str:
     retries = envs.POST_TRAINING_EVAL_RETRIES
     for attempt in range(retries + 1):
@@ -602,7 +592,7 @@ async def _complete_with_retry(client, runtime, messages, config) -> str:
     raise AssertionError("unreachable")
 
 
-async def _evaluate_target(client, config, case, target, runtime) -> dict:
+async def _evaluate_target(sandbox, client, config, case, target, runtime) -> dict:
     result = {"model_id": target["model_id"], "output": None, "scores": {}}
     try:
         result["output"] = await _complete_with_retry(
@@ -623,26 +613,35 @@ async def _evaluate_target(client, config, case, target, runtime) -> dict:
             "error_kind": "inference_error",
         }
 
-    return await _score_output(config, case, result)
+    return await _score_output(sandbox, config, case, result)
 
 
-async def _score_output(config, case, result) -> dict:
+async def _score_output(sandbox, config, case, result) -> dict:
     try:
         output = result["output"]
         if config.mode == "baseline":
-            scores = await asyncio.to_thread(
-                score_baseline_case,
-                {
-                    "id": case.case_key,
-                    "suite": case.suite,
-                    "messages": case.messages,
-                    "reference": case.reference,
-                    "metadata": case.case_metadata,
-                },
-                output,
+            try:
+                scores = await sandbox.call(
+                    "baseline_score",
+                    {
+                        "id": case.case_key,
+                        "suite": case.suite,
+                        "messages": case.messages,
+                        "reference": case.reference,
+                        "metadata": case.case_metadata,
+                    },
+                    output,
+                )
+            except ScorerTimeout:
+                if case.suite != "math-500":
+                    raise
+                scores = {"accuracy": 0.0}
+        elif config.scorers:
+            scores = await sandbox.call(
+                "custom_scores", output, case.reference, config.scorers
             )
         else:
-            scores = _custom_scores(output, case.reference, config.scorers)
+            scores = {}
         if (not scores and config.judge is None) or not all(
             isfinite(score) for score in scores.values()
         ):
@@ -708,76 +707,32 @@ def _outcome(arm: dict) -> dict:
     }
 
 
-class EvaluationInterrupted(Exception):
-    """The task is cancelled or claimed by a different execution."""
+class EvaluationTaskExecutor:
+    """Run one leased evaluation, committing completed batches as evidence."""
 
+    def __init__(self, sandbox: ScoringSandbox):
+        self._sandbox = sandbox
 
-class EvaluationTaskController:
-    """Single leader service with fenced writes and restart-safe progress."""
-
-    async def start(self) -> None:
-        """Process queued and interrupted runs in submission order."""
-        while True:
-            try:
-                if await self.run_next():
-                    continue
-            except Exception as exc:
-                logger.error(
-                    "Evaluation queue processing failed (%s)", type(exc).__name__
-                )
-            await asyncio.sleep(_POLL_INTERVAL)
-
-    async def run_next(self) -> bool:
-        """Run one claim, returning whether a task was found."""
-        task = await self._claim()
-        if task is None:
-            return False
+    async def execute(self, task: PostTrainingEvaluationTask, lease: EvalLease) -> None:
+        """Evaluate remaining cases and finish the task while the lease is held."""
         try:
-            await self._execute(task)
+            await self._execute(task, lease)
         except EvaluationInterrupted:
-            pass
+            raise
         except (ConflictException, InvalidException, NotFoundException) as exc:
-            await self._fail(task, exc.message)
+            await self._fail(lease, exc.message)
         except Exception as exc:
             logger.error("Evaluation task %s failed (%s)", task.id, type(exc).__name__)
-            await self._fail(task, "Evaluation could not be completed")
-        return True
+            await self._fail(lease, "Evaluation could not be completed")
 
-    async def _claim(self) -> PostTrainingEvaluationTask | None:
-        async with async_session() as session:
-            task = (
-                await session.exec(
-                    select(PostTrainingEvaluationTask)
-                    .where(
-                        col(PostTrainingEvaluationTask.state).in_(
-                            ("queued", "running")
-                        ),
-                        col(PostTrainingEvaluationTask.deleted_at).is_(None),
-                    )
-                    .order_by(col(PostTrainingEvaluationTask.id))
-                    .limit(1)
-                    .with_for_update()
-                )
-            ).first()
-            if task is not None:
-                event = "task_resumed" if task.state == "running" else "task_started"
-                task.state = "running"
-                task.run_token = uuid4().hex
-                record_evaluation_log(
-                    session,
-                    task.id,
-                    event,
-                    completed=task.completed_cases,
-                    total=task.case_count,
-                )
-                await session.commit()
-            return task
-
-    async def _active_task(self, session, claim, *, lock=False):
+    async def _active_task(
+        self, session: AsyncSession, lease: EvalLease, *, lock: bool = False
+    ) -> PostTrainingEvaluationTask:
         statement = select(PostTrainingEvaluationTask).where(
-            PostTrainingEvaluationTask.id == claim.id,
+            PostTrainingEvaluationTask.id == lease.id,
             PostTrainingEvaluationTask.state == "running",
-            PostTrainingEvaluationTask.run_token == claim.run_token,
+            PostTrainingEvaluationTask.run_token == lease.run_token,
+            col(PostTrainingEvaluationTask.deleted_at).is_(None),
         )
         if lock:
             statement = statement.with_for_update()
@@ -786,29 +741,17 @@ class EvaluationTaskController:
             raise EvaluationInterrupted()
         return task
 
-    async def _interruptible(self, claim, operation):
-        pending = asyncio.ensure_future(operation)
-        try:
-            while True:
-                done, _ = await asyncio.wait((pending,), timeout=_POLL_INTERVAL)
-                if done:
-                    return pending.result()
-                async with async_session() as session:
-                    await self._active_task(session, claim)
-        finally:
-            if not pending.done():
-                pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
-
     async def _log_stage(
-        self, claim: PostTrainingEvaluationTask, event: EvaluationLogEvent, **details
+        self, lease: EvalLease, event: EvaluationLogEvent, **details
     ) -> None:
         async with async_session() as session:
-            task = await self._active_task(session, claim, lock=True)
+            task = await self._active_task(session, lease, lock=True)
             record_evaluation_log(session, task.id, event, **details)
             await session.commit()
 
-    async def _execute(self, task: PostTrainingEvaluationTask) -> None:
+    async def _execute(
+        self, task: PostTrainingEvaluationTask, lease: EvalLease
+    ) -> None:
         config = EvaluationTaskCreate.model_validate(
             {
                 name: task.config[name]
@@ -816,7 +759,7 @@ class EvaluationTaskController:
                 if name in task.config
             }
         )
-        await self._prepare_cases(task)
+        await self._prepare_cases(task, lease)
         stage = (
             "scoring_started"
             if config.source_task_id is not None
@@ -828,38 +771,37 @@ class EvaluationTaskController:
             limits=limits, trust_env=False, follow_redirects=False
         ) as client:
             while cases := await self._pending_cases(task, config.concurrency):
-                runtimes, judge_runtime = await self._runtimes(task)
+                runtimes, judge_runtime = await self._runtimes(task, lease)
                 window = {
                     "from": task.completed_cases + 1,
                     "to": task.completed_cases + len(cases),
                     "total": task.case_count,
                 }
                 started = perf_counter()
-                await self._log_stage(task, stage, **window)
-                results = await self._interruptible(
-                    task,
-                    self._evaluate_batch(client, config, cases, task.targets, runtimes),
+                await self._log_stage(lease, stage, **window)
+                results = await self._evaluate_batch(
+                    client, config, cases, task.targets, runtimes
                 )
                 if config.judge is not None:
-                    await self._log_stage(task, "judging_started", **window)
-                    await self._interruptible(
-                        task,
-                        self._judge_batch(
-                            client, config.judge, cases, results, judge_runtime
-                        ),
+                    await self._log_stage(lease, "judging_started", **window)
+                    await self._judge_batch(
+                        client, config.judge, cases, results, judge_runtime
                     )
-                _, checked_judge = await self._runtimes(task)
+                _, checked_judge = await self._runtimes(task, lease)
                 if judge_runtime and checked_judge is None:
                     _discard_judge_results(results)
                 await self._save_results(
                     task,
+                    lease,
                     cases,
                     results,
                     elapsed_ms=round((perf_counter() - started) * 1000),
                 )
-        await self._finish(task)
+        await self._finish(task, lease)
 
-    async def _prepare_cases(self, claim: PostTrainingEvaluationTask) -> None:
+    async def _prepare_cases(
+        self, claim: PostTrainingEvaluationTask, lease: EvalLease
+    ) -> None:
         if claim.mode == "custom" or (
             claim.case_count and claim.completed_cases == claim.case_count
         ):
@@ -872,20 +814,17 @@ class EvaluationTaskController:
             raise ConflictException(message="A selected benchmark version changed")
         if claim.case_count:
             return
-        await self._log_stage(claim, "loading_benchmarks")
+        await self._log_stage(lease, "loading_benchmarks")
         try:
-            cases = await self._interruptible(
-                claim,
-                load_baseline_cases(
-                    config["benchmark_ids"], config["sample_percent"], config["seed"]
-                ),
+            cases = await load_baseline_cases(
+                config["benchmark_ids"], config["sample_percent"], config["seed"]
             )
         except (OSError, ValueError) as exc:
             raise InvalidException(
                 message="Could not load the selected benchmarks"
             ) from exc
         async with async_session() as session:
-            task = await self._active_task(session, claim, lock=True)
+            task = await self._active_task(session, lease, lock=True)
             add_cases(session, task, cases)
             record_evaluation_log(
                 session, task.id, "cases_prepared", total=task.case_count
@@ -894,10 +833,10 @@ class EvaluationTaskController:
             claim.case_count = task.case_count
 
     async def _runtimes(
-        self, claim: PostTrainingEvaluationTask
+        self, claim: PostTrainingEvaluationTask, lease: EvalLease
     ) -> tuple[list[ScoringInstance], ScoringInstance | None]:
         async with async_session() as session:
-            await self._active_task(session, claim)
+            await self._active_task(session, lease)
             runtimes = []
             if claim.config.get("source_task_id") is None:
                 runtimes = [
@@ -915,22 +854,23 @@ class EvaluationTaskController:
                     pass
             return runtimes, judge
 
-    @staticmethod
     async def _evaluate_batch(
-        client, config, cases, targets, runtimes
+        self, client, config, cases, targets, runtimes
     ) -> list[list[dict]]:
         async def evaluate(case):
             if config.source_task_id is not None:
                 return [
                     (
-                        await _score_output(config, case, arm)
+                        await _score_output(self._sandbox, config, case, arm)
                         if arm["output"] is not None
                         else arm
                     )
                     for arm in case.results
                 ]
             return [
-                await _evaluate_target(client, config, case, target, runtime)
+                await _evaluate_target(
+                    self._sandbox, client, config, case, target, runtime
+                )
                 for target, runtime in zip(targets, runtimes, strict=True)
             ]
 
@@ -965,10 +905,10 @@ class EvaluationTaskController:
             ).all()
 
     async def _save_results(
-        self, claim, cases, results, *, elapsed_ms: int = 0
+        self, claim, lease: EvalLease, cases, results, *, elapsed_ms: int = 0
     ) -> None:
         async with async_session() as session:
-            task = await self._active_task(session, claim, lock=True)
+            task = await self._active_task(session, lease, lock=True)
             if task.completed_cases != claim.completed_cases:
                 raise EvaluationInterrupted()
             summary = task.summary
@@ -1017,10 +957,10 @@ class EvaluationTaskController:
             await session.commit()
             claim.completed_cases = task.completed_cases
 
-    async def _case_outcomes(self, claim) -> list[dict]:
+    async def _case_outcomes(self, lease: EvalLease) -> list[dict]:
         """Load the committed evidence needed to rebuild the report."""
         async with async_session() as session:
-            await self._active_task(session, claim)
+            await self._active_task(session, lease)
             rows = await session.stream_scalars(
                 select(PostTrainingEvaluationCase)
                 .options(
@@ -1031,7 +971,7 @@ class EvaluationTaskController:
                         PostTrainingEvaluationCase.results,
                     )
                 )
-                .where(PostTrainingEvaluationCase.task_id == claim.id)
+                .where(PostTrainingEvaluationCase.task_id == lease.id)
                 .order_by(col(PostTrainingEvaluationCase.position))
                 .execution_options(yield_per=64)
             )
@@ -1053,8 +993,8 @@ class EvaluationTaskController:
                 await rows.close()
             return cases
 
-    async def _finish(self, claim) -> None:
-        cases = await self._case_outcomes(claim)
+    async def _finish(self, claim, lease: EvalLease) -> None:
+        cases = await self._case_outcomes(lease)
         threshold = envs.POST_TRAINING_EVAL_MIN_COVERAGE
         summary = await asyncio.to_thread(
             summarize_results,
@@ -1064,7 +1004,7 @@ class EvaluationTaskController:
             threshold=threshold,
         )
         async with async_session() as session:
-            task = await self._active_task(session, claim, lock=True)
+            task = await self._active_task(session, lease, lock=True)
             if task.completed_cases != task.case_count or len(cases) != task.case_count:
                 raise ConflictException(message="Evaluation is missing case evidence")
             if "generation_calls" in task.summary:
@@ -1083,6 +1023,8 @@ class EvaluationTaskController:
             else:
                 task.state = "succeeded"
             task.run_token = None
+            task.runner_id = None
+            task.lease_expires_at = None
             if task.error:
                 record_evaluation_log(
                     session, task.id, "failed", level="error", message=task.error
@@ -1104,15 +1046,17 @@ class EvaluationTaskController:
                 )
             await session.commit()
 
-    async def _fail(self, claim, message: str) -> None:
+    async def _fail(self, lease: EvalLease, message: str) -> None:
         async with async_session() as session:
             try:
-                task = await self._active_task(session, claim, lock=True)
+                task = await self._active_task(session, lease, lock=True)
             except EvaluationInterrupted:
                 return
             task.state = "failed"
             task.error = message
             task.run_token = None
+            task.runner_id = None
+            task.lease_expires_at = None
             record_evaluation_log(
                 session, task.id, "failed", level="error", message=message
             )

@@ -126,6 +126,8 @@ SYSTEM_ROUTES = frozenset(
         ("POST", post_training.claim_training_jobs),
         ("POST", post_training.report_training_job),
         ("POST", post_training.upload_training_artifact),
+        ("POST", post_training.register_training_output),
+        ("POST", post_training.complete_training_output),
         ("POST", post_training_tokenizer_preview.claim_tokenizer_preview),
         ("POST", post_training_tokenizer_preview.report_tokenizer_preview),
         ("GET", inference_backend.get_runner_override_entries),

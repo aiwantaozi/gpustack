@@ -164,6 +164,10 @@ class PostTrainingEvaluationTask(SQLModel, BaseModelMixin, table=True):
     error: str | None = Field(default=None, sa_column=Column(Text))
     summary: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
     run_token: str | None = Field(default=None, max_length=32)
+    runner_id: str | None = Field(default=None, max_length=64)
+    lease_expires_at: datetime | None = Field(
+        default=None, sa_type=UTCDateTime, index=True
+    )
 
 
 class PostTrainingEvaluationCase(SQLModel, table=True):

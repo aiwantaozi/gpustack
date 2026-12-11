@@ -191,6 +191,7 @@ class Config(WorkerConfig, BaseSettings):
         post_training_s3_verify_tls: Verify the S3 endpoint's TLS certificate.
         post_training_s3_presign_expires_seconds: Lifetime of presigned dataset URLs handed to training Workers.
         post_training_dataset_max_bytes: Largest uploaded dataset split in bytes when S3 storage is enabled.
+        post_training_output_max_bytes: Largest total size in bytes of one post-training checkpoint or artifact stored in S3.
         pipx_path: Path to the pipx executable, used to install versioned backends.
         system_reserved: Reserved system resources.
         tools_download_base_url: Base URL to download dependency tools.
@@ -410,6 +411,8 @@ class Config(WorkerConfig, BaseSettings):
         default=3600, ge=60, le=7 * 24 * 3600
     )
     post_training_dataset_max_bytes: int = Field(default=1024**3, ge=1)
+    # Largest total size of one checkpoint or artifact a Worker registers in S3.
+    post_training_output_max_bytes: int = Field(default=512 * 1024**3, ge=1)
 
     # Server-wide default for the GPUStack Operator image. Cluster-level
     # ``k8s_options.operator_image`` overrides this when set.

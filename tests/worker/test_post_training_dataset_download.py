@@ -307,7 +307,7 @@ def test_inactive_attempt_cancels_its_download(tmp_path):
     manager = _manager(tmp_path)
     job = _job({"train": _split("train", TRAIN)})
     name = manager._attempt_paths(4, job).name
-    download = post_training_manager._DatasetDownload()
+    download = post_training_manager._InputDownload()
     manager._downloads[name] = download
     with patch(f"{MODULE}.list_workloads", return_value=[]):
         manager._remove_inactive(4, [])

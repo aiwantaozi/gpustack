@@ -27,6 +27,11 @@ def restore_logging_state():
         for name, logger in logging.root.manager.loggerDict.items()
         if isinstance(logger, logging.Logger)
     }
+    saved_levels = {
+        name: logger.level
+        for name, logger in logging.root.manager.loggerDict.items()
+        if isinstance(logger, logging.Logger)
+    }
     try:
         yield
     finally:
@@ -37,6 +42,7 @@ def restore_logging_state():
         for name, logger in logging.root.manager.loggerDict.items():
             if isinstance(logger, logging.Logger):
                 logger.disabled = saved_disabled.get(name, False)
+                logger.setLevel(saved_levels.get(name, logging.NOTSET))
 
 
 @pytest.mark.usefixtures("restore_logging_state")
@@ -49,3 +55,12 @@ def test_setup_logging_keeps_kubernetes_wire_dumps_disabled(debug, logger_name):
     setup_logging(debug=debug)
 
     assert logger.disabled is True
+
+
+@pytest.mark.usefixtures("restore_logging_state")
+def test_debug_logging_does_not_expose_s3_request_credentials(caplog):
+    caplog.set_level(logging.DEBUG)
+    setup_logging(debug=True)
+
+    for name in ("botocore.auth", "botocore.endpoint", "s3transfer.tasks"):
+        assert not logging.getLogger(name).isEnabledFor(logging.DEBUG)

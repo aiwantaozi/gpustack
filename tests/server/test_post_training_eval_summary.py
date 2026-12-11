@@ -267,7 +267,9 @@ async def test_stalled_generation_is_recorded_as_a_timeout(monkeypatch):
         AsyncMock(side_effect=InferenceTimeout("Inference stalled: no new tokens")),
     )
     case = SimpleNamespace(messages=[])
-    result = await service._evaluate_target(None, None, case, {"model_id": 3}, None)
+    result = await service._evaluate_target(
+        None, None, None, case, {"model_id": 3}, None
+    )
     assert result == {
         "model_id": 3,
         "output": None,

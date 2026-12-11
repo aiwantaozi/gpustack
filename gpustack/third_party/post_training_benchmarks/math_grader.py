@@ -1,14 +1,10 @@
-"""Normalized MATH matching and time-limited symbolic answer verification."""
+"""Normalized MATH matching and symbolic answer verification."""
 
-import json
 import re
-import subprocess
-import sys
 
 from .math_normalize import normalize_answer
 
 _MAX_SYMBOLIC_ANSWER = 512
-_SYMBOLIC_TIMEOUT = 4
 _INTEGER = re.compile(r"[+-]?[0-9]+")
 
 
@@ -28,27 +24,14 @@ def equivalent(reference: str, answer: str) -> bool:
     if _INTEGER.fullmatch(gold) and _INTEGER.fullmatch(prediction):
         return int(gold) == int(prediction)
 
-    # Algebraic simplification on model text can take unbounded time.
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", __name__],
-            input=json.dumps([gold, prediction]),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=_SYMBOLIC_TIMEOUT,
-            check=True,
-        )
-    except subprocess.TimeoutExpired:
-        return False
-    return result.stdout == "1\n"
+    return _verify(gold, prediction)
 
 
 def _verify(gold: str, prediction: str) -> bool:
     from math_verify import LatexExtractionConfig, parse, verify
 
-    # Only use the ANTLR LaTeX grammar for untrusted model text. The parent reaps
-    # the subprocess if the parser or symbolic comparison exceeds its deadline.
+    # Only use the ANTLR LaTeX grammar for model text. The scoring sandbox
+    # enforces the deadline for parsing and symbolic comparison.
     options = {
         "extraction_config": (LatexExtractionConfig(),),
         "fallback_mode": "no_fallback",
@@ -57,7 +40,3 @@ def _verify(gold: str, prediction: str) -> bool:
     parsed_gold = parse(f"${gold}$", **options)
     parsed_prediction = parse(f"${prediction}$", **options)
     return verify(parsed_gold, parsed_prediction, timeout_seconds=None)
-
-
-if __name__ == "__main__":
-    print(int(_verify(*json.load(sys.stdin))))

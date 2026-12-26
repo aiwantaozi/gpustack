@@ -22,6 +22,7 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_ENTRY_TOKEN_HEADER,
     GATEWAY_HOP_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
@@ -35,6 +36,9 @@ from gpustack.gateway.client import (
     McpBridgeRegistry,
     WasmPluginMatchRule,
     WasmPluginSpec,
+)
+from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    NetworkingIstioIoV1Alpha3Api,
 )
 from gpustack.gateway.labels_annotations import managed_labels, match_labels
 from gpustack.gateway.utils import (
@@ -50,6 +54,7 @@ from gpustack.gateway.utils import (
     gpustack_generic_proxy_router_name,
     mcp_ingress_equal,
     get_default_mcpbridge_ref,
+    ensure_internal_headers_filter,
     ensure_wasm_plugin,
     router_header_key,
     gpustack_original_path_header,
@@ -515,6 +520,9 @@ def _transformer_base_req_rules() -> List[Dict[str, Any]]:
             HeaderRule(
                 key=GATEWAY_AUTH_TOKEN_HEADER,
             ),
+            HeaderRule(
+                key=GATEWAY_ENTRY_TOKEN_HEADER,
+            ),
             # A caller must not be able to continue an arbitrary trace;
             # the mirror-ingress rule adds the server-derived value.
             HeaderRule(
@@ -838,6 +846,10 @@ def token_usage_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             },
             'header_add': {
                 GATEWAY_AUTH_TOKEN_HEADER: cfg.get_derived_gateway_token(),
+            },
+            # Opens the entries of deployments, and is on no other request.
+            'entry_header_add': {
+                GATEWAY_ENTRY_TOKEN_HEADER: cfg.get_derived_entry_token(),
             },
             # Which request headers land on each usage-detail row as tags.
             # The operator's list when configured, else the client's user
@@ -1235,6 +1247,10 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             )
             await ensure_tls_secret(cfg=cfg, api_client=api_client)
             await ensure_mcp_resources(cfg=cfg, api_client=api_client)
+            await ensure_internal_headers_filter(
+                namespace=cfg.gateway_namespace,
+                networking_istio_api=NetworkingIstioIoV1Alpha3Api(api_client),
+            )
             if cfg.gateway_mode != GatewayModeEnum.incluster:
                 await ensure_gateway_timeout(cfg=cfg, api_client=api_client)
                 await ensure_ingress_resources(cfg=cfg, api_client=api_client)
